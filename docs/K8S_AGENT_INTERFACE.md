@@ -51,6 +51,49 @@ A2A message: the prompt as a TextPart and one DataPart `{"llm": {...}, "options"
 paused task with `{"confirm_pending_action": {"id": "<pending_action.id>"}}`; `proposal_max_age_hours` (default
 24, 0 turns it off) is read from the confirming request's options. No cluster credential is ever sent.
 
+## Calling it, step by step
+
+The agent is an A2A 1.0 server over HTTP+JSON (the same server every ARI agent kind runs). What a caller does,
+in order:
+
+1. **Discover.** `GET /.well-known/agent-card.json` returns the Agent Card: the description and skill text say
+   what the agent does (the same list as "Capabilities" above), for a router or coordinator prompt. No key
+   needed.
+2. **Authenticate.** Every other call sends `x-api-key: <one of the agent's AGENT_API_KEYS>` and
+   `A2A-Version: 1.0`. A missing or wrong key gets 401.
+3. **Send.** `POST /message:send` with `{"message": {"message_id", "role": "ROLE_USER", "parts": [{"text":
+   <request>}, {"data": {"llm": {...}, "options": {...}}}]}, "configuration": {"return_immediately": true}}`.
+   The `llm` block (provider, api_key, model) goes with every message, a confirmation included; the agent has
+   no LLM setting of its own. The response carries the task (`id`, `contextId`).
+4. **Wait.** Poll `GET /tasks/{id}` while the state is `TASK_STATE_SUBMITTED` or `TASK_STATE_WORKING`. A health
+   check or a proposal usually ends within 10–60 s.
+5. **Read the end state.**
+   - `TASK_STATE_COMPLETED`: an answer. Artifacts say what it is: `health_report`, `query_result`, `refusal`
+     (nothing proposed), `action_result` (after a confirmation), or none (a question it answered in text).
+   - `TASK_STATE_INPUT_REQUIRED`: a proposal is waiting for a person (`pending_action`). The status message is
+     the text to show the approver (plain sentences and bullets, safe for email).
+   - `TASK_STATE_FAILED`: the status message says why (for a confirmation: refused, e.g. the target moved).
+   - `TASK_STATE_CANCELED`: cancelled by the caller.
+6. **Approve.** Send a new message on the same task: `task_id` and `context_id` of the paused task, any text, and
+   a data part with `llm` plus `"confirm_pending_action": {"id": <pending_action.id>}`. Only that id approves:
+   text such as "yes" or "approve" without it applies nothing, an id the task did not propose is refused, and
+   another task's id is refused. Then poll as in 4, allowing at least 900 s (the apply step's own limit; the e2e
+   script allows 1200 s): the task ends `COMPLETED` with `action_result` (its `status` says how the rollout
+   went) or `FAILED`.
+7. **Decline.** `POST /tasks/{id}:cancel` on the paused task. Nothing is changed. A paused task left alone
+   stays paused, and its proposal can be approved later until it is older than `proposal_max_age_hours`.
+8. **Follow-ups.** A new request is a new task (no `task_id`). The agent sees only that task's own messages,
+   not earlier tasks (a shared `context_id` does not carry them), so a follow-up names its target again
+   (workload, namespace, pod) or the caller adds what it needs from the earlier answer to the text.
+
+Text and data are for different readers: the status message is the agent's reply, written for people; the
+artifacts are data for programs, and their JSON is not written to be read by people. A listing's rows are only
+in `query_result`; the reply text summarises them and does not repeat them.
+
+What a caller decides for itself (the agent cannot see or enforce it): how it maps a person's reply to step 6
+or 7, how long it waits, and what it shows. The ARI chat findings under "Needed from other repositories" show
+what went wrong when these were left to a model.
+
 ## Artifacts (data parts, in this order)
 
 | Artifact | Step field | When |
@@ -405,6 +448,10 @@ Recorded for their owners; not changed from this repository.
 | eks-fluxcd | When the k8s agent is deployed to stg/prod: check `ariK8sAgent.protection.workloads` against that cluster's names (the defaults are bare names in the release namespace: insightfinder-mcp-service, insightfinder-mcp-service-worker, temporal-*, ari-coordinator) and add whatever runs the approval path there. | The agent and its approval path are protected by name; a name that differs there is not protected. | II-25740 |
 | insightfinder-mcp-service | Render the `query_result` artifact (`columns`, `column_types`, `rows`) for the user; the agent's text only summarises it. The rows are only in the artifact: 100+ rows exceed a model's output limit, and re-typed rows can be altered. | The stg question returns 127 rows on test's `insightfinder` namespace. | II-25740 |
 | insightfinder-mcp-service | Confirm live that a follow-up chat turn ("in table format") can reach the previous turn's agent result, or that the coordinator calls the agent again. | Screenshot of 2026-11-19 (stg): the coordinator answered from memory. | II-25740 |
+| insightfinder-mcp-service | Map a person's reply to a proposal to step 6 (confirm with the `pending_action.id`) or 7 (cancel) in code, not by asking a model. | ARI chat on test, 2026-11-27: a bare "reject" was answered by the coordinator model ("the deletion has been cancelled") without calling the agent; the proposal stayed paused. | II-25740 |
+| insightfinder-mcp-service | After a confirmation, show the person the agent's status message only, not the artifacts rendered for the model. | ARI chat on test, 2026-11-27: the reply to "approve" showed the `action_result` JSON. | II-25740 |
+| insightfinder-mcp-service | Decide what happens to a paused proposal when the person sends something other than an answer (the agent keeps it paused until confirmed or cancelled). | ARI chat on test, 2026-11-27: proposals the person moved on from stayed paused and could still be approved by a later "yes". The local test patch cancelled them on the next message and said so. | II-25740 |
+| insightfinder-mcp-service | A wait that runs out after a confirmation does not undo the change: cancelling the task stops only the agent's checking. The text shown then should not say the change was cancelled. | ARI chat on test, 2026-11-27: "its task ... was cancelled" was shown while the approved change was already applied. | II-25740 |
 
 ## Change log
 
@@ -460,6 +507,10 @@ Recorded for their owners; not changed from this repository.
   disk or start time beyond the agent's limits no longer says to change it in Git, and a Helm/Flux-rendered PVC says
   its size is set in Git rather than telling the reader to change it there (user: say nothing beyond the agent's
   scope). Text only; no field changed.
+- **2026-11-27, II-25740** — new section "Calling it, step by step" (discover, authenticate, send, wait, end
+  states, approve, decline, follow-ups) and four mcp-service rows from the ARI chat e2e (reply mapped to
+  confirm/cancel in code, no artifact JSON in the reply, unanswered proposals, a wait that runs out after a
+  confirmation). Documentation only.
 - **2026-11-27, II-25740** — the reply text no longer suggests kubectl, CI, GitOps or other ways to do what the
   agent does not do, also for a request that ran no steps (a node or Secret request); found live after the refusal
   change, where the reply model still added such advice. Text only; no field changed.
