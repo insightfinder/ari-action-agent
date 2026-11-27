@@ -6923,3 +6923,15 @@ fixtures during its rollout (the agent's revert detection was right); rerun foll
   twice each: old note 7 of 8 replies suggested kubectl/GitOps/CI, new note 0 of 8. A live scale proposal (cancelled,
   e2e-plain still 2) written with the new note keeps the drift notice and persistence line. Suite 1543 passed on
   3.12. Not deployed yet; the interface doc's "Scope of the reply" states it.
+  Deployed and checked live (agent 2611271052-test, 10:55 UTC): node cordon, Secrets, StatefulSet restart,
+  Deployment delete and set image, once each: no reply contains kubectl, `helm upgrade` or `git ` (the
+  check searched the whole task JSON for those strings).
+- Interface doc made complete for any caller (user: whoever uses the k8s agent should be able to match it from
+  the doc alone): new section "Calling it, step by step" (Agent Card, x-api-key, message:send with the llm data
+  part on every message, polling, end states, approve with `confirm_pending_action.id` on the same task,
+  decline by cancel, follow-ups). Checked against the code and live: the card answers 200 without a key,
+  `/tasks/...` 401 without or with a wrong key (2611271052-test); history is the task's own messages only
+  (`_extract_history` reads `current_task.history`), so a new task in the same context does not see earlier
+  turns. Four mcp-service rows added from the ARI chat e2e (reply mapped to confirm/cancel in code, artifact
+  JSON shown after approve, unanswered proposals left paused, "cancelled" text after a wait ran out), taken
+  from the temporary test patch (never committed). Documentation only.
