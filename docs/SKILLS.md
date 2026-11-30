@@ -188,7 +188,7 @@ Bundled and deployment skills are trusted. A deployment skill with the same name
 
 Skills from the target repository and from home directories are **not** trusted by default. opencode is told not to look in any `.claude/skills` or `.agents/skills` folder, and the agents may load only our own skills by name. If a skill with the same name as one of ours exists in the repository or in a home directory, that name is blocked, because opencode does not reliably pick one copy over the other. For a code change the check runs when the repository is cloned; `run_skill` refuses to run a blocked skill at all.
 
-Set `TRUST_REPO_SKILLS=true` to let the change and verify agents load repository skills as well. Names that exist both there and among ours stay blocked, and so does opencode's built-in `customize-opencode` skill.
+Set `TRUST_REPO_SKILLS=true` to let the change and verify agents load repository skills from `.claude/skills` and `.agents/skills` as well. Skills under the repository's `.opencode/skill` or `.opencode/skills` are never loaded, even then: opencode runs with `OPENCODE_DISABLE_PROJECT_CONFIG=1` so that a repository's own `opencode.json` cannot override our provider settings or agent permissions, and that setting also skips the repository's whole `.opencode` folder. Names that exist both there and among ours stay blocked, and so does opencode's built-in `customize-opencode` skill.
 
 ## Settings
 
@@ -197,7 +197,7 @@ Set `TRUST_REPO_SKILLS=true` to let the change and verify agents load repository
 | `SKILLS_ENABLED` | `true` | `false` turns skills off everywhere: no `run_skill`, nothing shown to the planner, nothing loaded by the change agent. |
 | `SKILLS_DIR` | `/var/lib/ari-agent/skills` | Folder of deployment skills. Missing is fine. |
 | `BUNDLED_SKILLS_DIR` | empty | Overrides where the bundled skills are read from. Empty means `skills/` next to the code, then `./skills`, then `/app/skills`. |
-| `TRUST_REPO_SKILLS` | `false` | Lets the change and verify agents use skills shipped inside the target repository, and lets opencode look in `.claude/skills` and `.agents/skills` folders again. |
+| `TRUST_REPO_SKILLS` | `false` | Lets the change and verify agents use skills shipped inside the target repository, and lets opencode look in `.claude/skills` and `.agents/skills` folders again. Skills in the repository's `.opencode` folder are still ignored. |
 
 A skill that fails validation is skipped and logged as `skill_rejected` with the reasons. A folder that cannot be read is skipped too. The agent keeps running either way.
 

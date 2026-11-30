@@ -525,8 +525,9 @@ async def run_opencode(
     # requests on this pod. Cleaned up for free by cleanup_workspace tearing
     # down the workspace — nothing new to garbage-collect. Auth/model
     # config isn't affected either way: opencode reads that from the
-    # per-request opencode.json in --dir (write_config), never from
-    # anything under HOME/XDG_DATA_HOME.
+    # opencode.json the caller names (OPENCODE_CONFIG in `extra_env` for
+    # oncall; the jenkins kind's in --dir), never from anything under
+    # HOME/XDG_DATA_HOME.
     opencode_state_dir = os.path.join(ctx.workspace, ".opencode-state")
     os.makedirs(opencode_state_dir, exist_ok=True)
     skills.prepare(opencode_config_home(ctx.workspace))

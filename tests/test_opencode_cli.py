@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,13 @@ from ari_oncall_agent.tools.opencode_cli import (  # noqa: E402
     run_opencode,
     write_config,
 )
+
+
+@pytest.fixture(autouse=True)
+def _private_config_dirs_under_pytest(monkeypatch, tmp_path_factory):
+    """write_config puts each opencode.json in its own temp dir; keep the
+    ones tests never remove under pytest's own temp root, not /tmp."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path_factory.mktemp("opencode-config")))
 
 
 @pytest.fixture
@@ -58,7 +66,10 @@ def test_write_config_includes_mcp_only_when_pat_present(tmp_path):
     (tmp_path / ".git" / "info").mkdir(parents=True)
 
     with_pat = write_config(
-        str(tmp_path), {"provider": "openai", "api_key": "sk-x", "model": "gpt-5"}, {"url": "https://github.com/x/y", "pat": "ghp_x"}
+        str(tmp_path),
+        {"provider": "openai", "api_key": "sk-x", "model": "gpt-5"},
+        {"url": "https://github.com/x/y", "pat": "ghp_x"},
+        include_github_mcp=True,
     )
     cfg = json.loads(Path(with_pat).read_text())
     assert cfg["mcp"]["github"]["headers"]["Authorization"] == "Bearer ghp_x"
@@ -66,17 +77,39 @@ def test_write_config_includes_mcp_only_when_pat_present(tmp_path):
     assert set(cfg["agent"].keys()) == set(CAPABILITY_AGENTS.values())
 
     without_pat = write_config(
-        str(tmp_path), {"provider": "openai", "api_key": "sk-x", "model": "gpt-5"}, {"url": "https://github.com/x/y"}
+        str(tmp_path),
+        {"provider": "openai", "api_key": "sk-x", "model": "gpt-5"},
+        {"url": "https://github.com/x/y"},
+        include_github_mcp=True,
     )
     cfg2 = json.loads(Path(without_pat).read_text())
     assert "mcp" not in cfg2
 
 
-def test_write_config_git_excludes_itself(tmp_path):
-    (tmp_path / ".git" / "info").mkdir(parents=True)
-    write_config(str(tmp_path), {"provider": "openai", "api_key": "sk-x", "model": "gpt-5"}, {"url": "https://github.com/x/y"})
-    exclude = (tmp_path / ".git" / "info" / "exclude").read_text()
-    assert "opencode.json" in exclude
+def test_write_config_leaves_the_pat_out_unless_asked(tmp_path):
+    # generate_change/verify never need the GitHub MCP server: only
+    # ari-publish has GitHub tools, and nothing runs it any more.
+    path = write_config(
+        str(tmp_path), {"provider": "openai", "api_key": "sk-x", "model": "gpt-5"}, {"url": "https://github.com/x/y", "pat": "ghp_x"}
+    )
+    text = Path(path).read_text()
+    assert "mcp" not in json.loads(text)
+    assert "ghp_x" not in text
+
+
+def test_write_config_writes_outside_the_repo_privately(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".git" / "info").mkdir(parents=True)
+
+    path = Path(write_config(str(repo), {"provider": "openai", "api_key": "sk-x", "model": "gpt-5"}, {"url": "https://github.com/x/y"}))
+    try:
+        assert tmp_path not in path.parents
+        assert not (repo / "opencode.json").exists()
+        assert not (repo / ".git" / "info" / "exclude").exists()
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert path.parent.stat().st_mode & 0o777 == 0o700
+    finally:
+        opencode_cli._remove_config(str(path))
 
 
 def test_every_agent_disables_the_task_delegation_tool():
@@ -122,7 +155,7 @@ async def test_run_opencode_points_verify_at_the_shared_build_cache_home(monkeyp
     fake_run_opencode = AsyncMock(return_value={"text": "ok", "trace": {}})
     monkeypatch.setattr(opencode_cli, "_run_opencode", fake_run_opencode)
 
-    ctx = SimpleNamespace(capability="verify")
+    ctx = _ctx("verify")
     await run_opencode(ctx, "run the test suite")
 
     fake_run_opencode.assert_awaited_once()
@@ -145,11 +178,90 @@ async def test_run_opencode_leaves_home_untouched_for_other_capabilities(monkeyp
     fake_run_opencode = AsyncMock(return_value={"text": "ok", "trace": {}})
     monkeypatch.setattr(opencode_cli, "_run_opencode", fake_run_opencode)
 
-    ctx = SimpleNamespace(capability="generate_change")
+    ctx = _ctx("generate_change")
     await run_opencode(ctx, "investigate and edit")
 
     _, kwargs = fake_run_opencode.await_args
-    assert kwargs.get("extra_env") is None
+    assert "HOME" not in kwargs["extra_env"]
+    assert set(kwargs["extra_env"]) == {"OPENCODE_CONFIG", "OPENCODE_DISABLE_PROJECT_CONFIG"}
+
+
+def _ctx(capability: str, repo_dir: str = "/nonexistent/repo") -> SimpleNamespace:
+    return SimpleNamespace(
+        capability=capability,
+        repo_dir=repo_dir,
+        config={
+            "llm": {"provider": "openai", "api_key": "sk-x", "model": "gpt-5"},
+            "repo": {"url": "https://github.com/x/y", "pat": "ghp_x"},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", ["generate_change", "verify"])
+async def test_change_and_verify_runs_drop_the_service_secrets(monkeypatch, capability):
+    @asynccontextmanager
+    async def fake_reserve_build_cache_home():
+        yield "/fake/build-cache"
+
+    monkeypatch.setattr(opencode_cli, "reserve_build_cache_home", fake_reserve_build_cache_home)
+    fake_run_opencode = AsyncMock(return_value={"text": "ok", "trace": {}})
+    monkeypatch.setattr(opencode_cli, "_run_opencode", fake_run_opencode)
+
+    await run_opencode(_ctx(capability), "go")
+
+    _, kwargs = fake_run_opencode.await_args
+    assert kwargs["drop_env"] == opencode_cli.SERVICE_SECRET_ENV
+    for name in ("AGENT_API_KEYS", "TEMPORAL_API_KEY", "TEMPORAL_PAYLOAD_ENCRYPTION_KEY"):
+        assert name in opencode_cli.SERVICE_SECRET_ENV
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", ["generate_change", "verify"])
+async def test_each_run_gets_a_config_outside_the_repo_that_is_removed_after(monkeypatch, tmp_path, capability):
+    @asynccontextmanager
+    async def fake_reserve_build_cache_home():
+        yield str(tmp_path / "build-cache")
+
+    seen = {}
+
+    async def fake_run_opencode(ctx, instruction, agent, **kwargs):
+        path = Path(kwargs["extra_env"]["OPENCODE_CONFIG"])
+        seen["path"] = path
+        seen["existed"] = path.is_file()
+        seen["config"] = json.loads(path.read_text())
+        seen["env"] = kwargs["extra_env"]
+        return {"text": "ok", "trace": {}}
+
+    monkeypatch.setattr(opencode_cli, "reserve_build_cache_home", fake_reserve_build_cache_home)
+    monkeypatch.setattr(opencode_cli, "_run_opencode", fake_run_opencode)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    await run_opencode(_ctx(capability, str(repo)), "go")
+
+    assert seen["existed"]
+    assert repo not in seen["path"].parents
+    assert seen["env"]["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
+    assert "mcp" not in seen["config"]  # no PAT for change/verify
+    assert not seen["path"].exists()
+    assert not seen["path"].parent.exists()
+    assert list(repo.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_the_config_is_removed_even_when_opencode_fails(monkeypatch, tmp_path):
+    seen = {}
+
+    async def failing_run_opencode(ctx, instruction, agent, **kwargs):
+        seen["path"] = Path(kwargs["extra_env"]["OPENCODE_CONFIG"])
+        raise RuntimeError("opencode (ari-change) failed")
+
+    monkeypatch.setattr(opencode_cli, "_run_opencode", failing_run_opencode)
+    with pytest.raises(RuntimeError):
+        await run_opencode(_ctx("generate_change", str(tmp_path)), "go")
+
+    assert not seen["path"].exists()
 
 
 def test_ari_verify_denies_git_push_unconditionally():

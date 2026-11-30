@@ -37,6 +37,7 @@ import uuid
 from datetime import datetime, timezone
 
 from common.capabilities_base import StepContext
+from common.redaction import redact_secrets
 
 from .publish_pr import plan_pr
 
@@ -124,7 +125,10 @@ def _verification(ctx: StepContext) -> dict:
         return {"status": _VERIFICATION_PASSED, "detail": ""}
     return {
         "status": _VERIFICATION_INCONCLUSIVE if status == "inconclusive" else "failed",
-        "detail": (result.get("failure") or "")[:_MAX_VERIFICATION_DETAIL_CHARS],
+        # Redacted before truncating, so a cut can't split a secret into a
+        # fragment the patterns no longer recognize. This text goes into the
+        # pull request body and the approval email.
+        "detail": redact_secrets(result.get("failure") or "")[:_MAX_VERIFICATION_DETAIL_CHARS],
     }
 
 

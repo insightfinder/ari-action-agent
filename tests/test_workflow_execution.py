@@ -518,3 +518,41 @@ async def test_a_verify_that_never_finished_lets_the_pipeline_continue():
     assert calls["verify"] == 2
     assert calls["propose_pr"] == 1
     assert result["status"] == "needs_approval"
+
+
+@pytest.mark.asyncio
+async def test_a_failure_reason_is_redacted_before_respond_and_the_stored_result():
+    # Runs inside Temporal's real workflow sandbox, which is also the check
+    # that workflow.py's redaction import is sandbox-safe.
+    pat = "ghp_" + "E" * 36
+    leaked = f"git fetch https://x-access-token:{pat}@github.com/x/y failed: 403"
+    plan = {
+        "steps": [
+            {
+                "capability": "clone_repo",
+                "params": {},
+                "retry": {"max_attempts": 1, "backoff_seconds": 0},
+                "on_failure": None,
+                "timeout_seconds": None,
+                "confirmed": True,
+            },
+        ],
+        "rationale": "test",
+    }
+    seen = {}
+
+    @activity.defn(name="execute_step")
+    async def execute_step(payload: dict) -> dict:
+        if payload["capability"] == "clone_repo":
+            raise RuntimeError(leaked)
+        seen["failure_reason"] = payload["params"]["failure_reason"]
+        raise RuntimeError("respond is down too, so the fallback message is used")
+
+    result = await _run_workflow(plan, execute_step)
+
+    assert result["status"] == "failed"
+    assert pat not in seen["failure_reason"]
+    assert "https://[REDACTED]@github.com/x/y" in seen["failure_reason"]
+    assert pat not in result["message"]
+    assert result["message"].startswith("Gave up after exhausting retries: clone_repo failed")
+    assert pat not in str(result["data"])

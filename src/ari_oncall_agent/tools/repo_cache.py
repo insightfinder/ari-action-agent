@@ -60,6 +60,7 @@ import tempfile
 from contextlib import asynccontextmanager
 
 from common.cache_gc import evict_lru_entries_if_low_on_space
+from common.redaction import redact_secrets
 from common.settings import get_settings
 from .git_ops import authed_url
 from .git_ops import branch_exists as git_branch_exists
@@ -76,7 +77,10 @@ def _cache_key(url: str) -> str:
 def _run(args: list[str], cwd: str | None = None, env: dict | None = None) -> None:
     result = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True)
     if result.returncode != 0:
-        raise RuntimeError(f"{' '.join(args[:3])} failed: {result.stderr}")
+        # Both halves redacted: `args` can carry the PAT-embedded fetch URL
+        # (`git fetch https://x-access-token:<pat>@...`), and git echoes that
+        # URL back in its own error text.
+        raise RuntimeError(redact_secrets(f"{' '.join(args[:3])} failed: {result.stderr}"))
 
 
 def _get_inprocess_lock(key: str) -> asyncio.Lock:

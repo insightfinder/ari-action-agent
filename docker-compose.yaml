@@ -13,6 +13,9 @@ services:
     environment:
       PYTHONPATH: /app/src
       PYTHONDONTWRITEBYTECODE: "1"
+      # Local dev only: lets the stack start with TEMPORAL_PAYLOAD_ENCRYPTION_KEY
+      # blank. Has no effect once a key is set.
+      ALLOW_PLAINTEXT_TEMPORAL_PAYLOADS: ${ALLOW_PLAINTEXT_TEMPORAL_PAYLOADS:-true}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -47,6 +50,7 @@ services:
     environment:
       PYTHONPATH: /app/src
       PYTHONDONTWRITEBYTECODE: "1"
+      ALLOW_PLAINTEXT_TEMPORAL_PAYLOADS: ${ALLOW_PLAINTEXT_TEMPORAL_PAYLOADS:-true}
       SANDBOX_ROOT: /var/lib/ari-agent/sandbox
       REPO_CACHE_ROOT: /var/lib/ari-agent/repo-cache
     extra_hosts:

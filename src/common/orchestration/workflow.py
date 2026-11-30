@@ -20,6 +20,10 @@ from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, CancelledError, TimeoutType
 from temporalio.exceptions import TimeoutError as ActivityTimeoutError
 
+# Pure (`re` only, no I/O), so it is deterministic and safe to import inside
+# Temporal's workflow sandbox.
+from common.redaction import redact_secrets
+
 # A ceiling on the whole pipeline, not on any one step.
 #
 # Every per-step bound below is a *per-attempt* bound: the step loop's
@@ -112,11 +116,16 @@ def _activity_failure_detail(exc: ActivityError) -> str:
     `publish_pr`'s "could not find a PR url...", `run_opencode`'s "opencode
     (...) failed...", a raw `git clone failed: ...`) — Temporal wraps it in
     an `ApplicationError` as `exc.cause`, whose `.message` is the original
-    exception's clean `str()` (no "ActivityError: ..." wrapper noise)."""
+    exception's clean `str()` (no "ActivityError: ..." wrapper noise).
+
+    Redacted, because this text is stored as a step result, passed to
+    `respond` as `failure_reason` (into the LLM prompt and Temporal's
+    history) and may end up in the caller's reply: a raw provider or git
+    error can quote a key or a credentialed URL."""
     cause = exc.cause
     if cause is not None and getattr(cause, "message", None):
-        return cause.message
-    return str(cause) if cause is not None else str(exc)
+        return redact_secrets(cause.message)
+    return redact_secrets(str(cause) if cause is not None else str(exc))
 
 
 def _may_have_run(exc: ActivityError) -> bool:
@@ -141,7 +150,7 @@ def _fallback_message(status: str, artifacts: dict[str, Any], failure_reason: st
     and would break Temporal's workflow-sandbox import restrictions if
     called from here (confirmed live — see that activity's docstring)."""
     if status == "failed":
-        return f"Gave up after exhausting retries: {failure_reason}"
+        return f"Gave up after exhausting retries: {redact_secrets(str(failure_reason))}"
     if status == "completed":
         if artifacts:
             return "Completed: " + ", ".join(f"{k}: {v}" for k, v in artifacts.items())
@@ -353,6 +362,8 @@ class AriAgentWorkflow:
                     # `fail_needs_human` is still available and unchanged, for
                     # a step whose failure really should stop everything.
                     failure_reason = step_result.get("failure")
+                    if isinstance(failure_reason, str):
+                        failure_reason = redact_secrets(failure_reason)
                     if on_failure["then"] == "continue":
                         if step_result.get("status") == "inconclusive":
                             i += 1
@@ -421,7 +432,10 @@ class AriAgentWorkflow:
                     "prompt": request["prompt"],
                     "config": config,
                     "capability": "respond",
-                    "params": {"pipeline_status": final_status, "failure_reason": failure_reason},
+                    "params": {
+                        "pipeline_status": final_status,
+                        "failure_reason": redact_secrets(failure_reason) if isinstance(failure_reason, str) else None,
+                    },
                     "results": results,
                     "history": history,
                 },
