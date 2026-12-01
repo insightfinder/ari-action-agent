@@ -4,7 +4,6 @@ from common.capabilities_base import StepContext
 async def run(ctx: StepContext) -> dict:
     ensure_cache_and_clone = ctx.tool("repo_cache_and_clone")
     set_origin = ctx.tool("git_set_origin")
-    write_config = ctx.tool("opencode_config")
 
     repo = ctx.config["repo"]
 
@@ -23,14 +22,11 @@ async def run(ctx: StepContext) -> dict:
     # `origin` right after that clone points at the local cache dir, not
     # the real repo — fix that up so anything inspecting `git remote -v`
     # (a tool, or opencode itself) sees the actual upstream, not an
-    # internal implementation detail of the caching layer.
+    # internal implementation detail of the caching layer. The plain URL,
+    # no credential (see git_ops.set_origin).
     await set_origin(path, repo)
 
-    # Every later opencode call (analyze/generate_change/verify, plus
-    # publish_pr only if it falls back to opencode+MCP — see
-    # tools/opencode_cli.py) runs with --dir <path>, so the per-request
-    # opencode.json (LLM key, GitHub MCP server + PAT, scoped agents) has
-    # to exist here before any of them run.
-    write_config(path, ctx.config["llm"], repo)
-
+    # No opencode.json is written here any more: each opencode call writes
+    # its own outside this checkout and removes it afterwards (see
+    # tools/opencode_cli.py), so the LLM key never sits in the repo.
     return {"cloned_path": path, "ref": ref}

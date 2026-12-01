@@ -286,3 +286,24 @@ class TestRedactedFieldsNeverReachThePrompt:
         await respond.run(ctx)
 
         assert "172.31.63.118" in llm_complete.await_args.args[2]
+
+
+@pytest.mark.asyncio
+async def test_respond_never_puts_a_secret_from_the_failure_reason_in_the_prompt():
+    pat = "ghp_" + "D" * 36
+    llm_complete = AsyncMock(return_value="ok")
+    ctx = _ctx(
+        prompt="fix it",
+        results={},
+        params={
+            "pipeline_status": "failed",
+            "failure_reason": f"clone_repo failed: git fetch https://x-access-token:{pat}@github.com/x/y failed",
+        },
+        tools={"llm_complete": llm_complete},
+    )
+
+    await respond.run(ctx)
+
+    user_prompt = llm_complete.await_args.args[2]
+    assert pat not in user_prompt
+    assert "clone_repo failed" in user_prompt

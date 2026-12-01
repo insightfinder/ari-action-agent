@@ -160,7 +160,9 @@ cd deploy/temporal-dev && docker compose up -d && cd ../..
 
 # 2. This agent
 cp .env.example .env   # set TEMPORAL_HOST=localhost:7233, TEMPORAL_NAMESPACE=default,
-                        # AGENT_API_KEYS, OPENCODE_BIN (path to an installed opencode binary)
+                        # AGENT_API_KEYS, OPENCODE_BIN (path to an installed opencode binary),
+                        # and TEMPORAL_PAYLOAD_ENCRYPTION_KEY (generate one; see .env.example)
+                        # or, local only, ALLOW_PLAINTEXT_TEMPORAL_PAYLOADS=true
 pip install -e .        # the k8s kind's worker: pip install -e ".[k8s]"
 scripts/run_worker.sh  # Temporal worker (executes capabilities)
 scripts/run_api.sh     # FastAPI app (accepts /v1/chat and /v1/tasks)
