@@ -258,7 +258,7 @@ these mean, by rule:
 - `warning_events[]` entries may carry `context`, one plain sentence for wordings that are routinely misread:
   `object "ns"/"name" not registered` and `failed to sync configmap cache` (the kubelet had not loaded the object
   yet; not a missing object, which reads "not found"), `NetworkNotReady` / `cni plugin not initialized` (a new
-  node's network plugin not up yet), `FailedDaemonPod` (the DaemonSet controller replacing its pod on a node), and
+  node's network plugin not up yet), `NodeShutdown` (the pod's node is being removed), `FailedDaemonPod` (the DaemonSet controller replacing its pod on a node), and
   a `FailedScheduling` summary. A `FailedScheduling` entry also carries `scheduling`: `{nodes_total,
   nodes_that_fit, reasons: [{nodes, reason, meaning}], summary}`, `reason` one of `insufficient_cpu`,
   `insufficient_memory`, `too_many_pods`, `taint`, `cordoned`, `affinity`, `pod_affinity`,
@@ -267,16 +267,22 @@ these mean, by rule:
   not a MemoryPressure condition.
 - New `settled_events` (at most 10): event groups the cluster shows are over, each with `settled`, why: the pod it
   is about no longer exists, a start-up event (`FailedScheduling`, `FailedMount`, `NetworkNotReady`,
-  `FailedCreatePodSandBox`, `FailedAttachVolume`) of a pod that is now running and ready, or a node it names
-  (`FailedDaemonPod`, a Node event) that no longer exists. A missing pod counts only when the pod listing was
-  complete. They are no longer in `warning_events`. `summary` adds `warning_events` and `settled_events` counts.
+  `FailedCreatePodSandBox`, `FailedAttachVolume`) last seen before the pod's containers started, on a pod that
+  is now running and ready (one seen after the start, such as a mount failing on a running pod, stays current), or
+  a node it names (`FailedDaemonPod`, a Node event) that no longer exists. A missing pod counts only when the pod
+  listing was complete. A name taken from an event is repeated in `settled` only when it has the shape of a
+  Kubernetes name; otherwise the text says "the pod" or "the node". They are no longer in `warning_events`. `summary` adds `warning_events` and `settled_events` counts.
 - A Pending pod's finding carries `scheduling`: the same parsed counts, plus `cause` (`scaling_up`,
   `autoscaler_cannot_help`, `node_provisioning_failed`, `failed_scheduling`) and `autoscaler` (Cluster
   Autoscaler's event messages, fenced) from its `TriggeredScaleUp` / `NotTriggerScaleUp` events and status
-  ConfigMap (tools `list_scheduling_events`, `get_ca_status`, already granted). With `scaling_up` the finding is
-  `info` with reason `Unschedulable (waiting for a new node)`: CA is adding a node for it.
+  ConfigMap (tools `list_scheduling_events`, `get_ca_status`, already granted). The finding becomes `info` with reason
+  `Unschedulable (waiting for a new node)` only when all three hold: the pod's own `TriggeredScaleUp`
+  (`cause: scaling_up`), CA's status ConfigMap showing a scale-up under way (cluster-wide `InProgress`, or a
+  node group whose target exceeds its registered nodes; an event alone can be written by anything allowed to
+  create events), and the pod Pending for at most 10 minutes. Otherwise it stays `critical` with `scheduling`
+  attached.
 - A Deployment short of replicas only because the missing pods are new (under 10 minutes) and starting with no
-  failure found on them, or waiting for a node CA is adding, gets `ReplicasStarting` (`info`) instead of
+  failure found on them (a usage reading near a limit does not count as one), or waiting for a node CA is adding, gets `ReplicasStarting` (`info`) instead of
   `ReplicasUnavailable`, and is not counted in `summary.deployments_degraded`. Info findings no longer count as
   degraded Deployments.
 - An OOM kill also carries `suggestion` (user decision): `{field: "limits.memory", container, from, to, basis,
@@ -528,6 +534,7 @@ Recorded for their owners; not changed from this repository.
 | insightfinder-mcp-service | `app/a2a/client.py`: `KUBERNETES_CHANGE_ACTIONS` hard-codes three action names. Recognise `action_result.kubernetes_change == true` instead (or as well). | New actions would otherwise be missing from the incident digest. Now needed: `resize_pod`, `restart_rollout`, `delete_pod`, `expand_pvc` and `set_startup_probe` ship with II-25740 (`rollback`, `set_image`, pause/resume and the CronJob actions were removed before shipping). | II-25740 |
 | insightfinder-mcp-service | `config/agents/arik8s.yaml` description and `app/oncall/prompt.py` K1–K4 rules describe health checks and three changes only; "Capabilities" and "Behaviour a caller relies on" above list what the agent now reads, proposes and refuses, and how long an approved change takes (up to 900 s; the chat waits 300 s). | ARI chat on test, 2026-11-27 (docs/MEMORY.md): requests the agent handles never reached it, and an approved change still being verified was reported cancelled after 300 s. | II-25740 |
 | test-fluxcd, eks-fluxcd | Set `ariK8sAgent.protection.admissionPolicy: true` in the ari-k8s HelmRelease values (the chart default `auto` silently leaves the policy out on a cluster without the API). | A missing policy should fail the release, not go unnoticed. | II-25740 |
+| insightfinder-mcp-service | `health_report` (2026-12-01): give the model `settled_events` and each event's `context` / `scheduling` along with `warning_events` (settled ones are past, not current problems); `info` findings (`Unschedulable (waiting for a new node)`, `ReplicasStarting`) are not faults and are not in `summary.pods_unhealthy` / `deployments_degraded`. `settled_events[].message` and a Pending finding's `scheduling.autoscaler` are fenced like `warning_events[].message`. Nothing to change when the whole artifact is passed through. | A prod ARI chat reply read node turnover and a scale-up as faults ("missing config", "memory pressure on 41 nodes"); the report now says what those events mean. | II-25740 |
 | insightfinder-mcp-service | Messages the cluster wrote now come fenced: `health_report` finding `evidence` (from conditions or waiting states) and `warning_events[].message`, `action_result.verification.detail`/`note`, and `pending_action.capacity_outlook` / verification scheduling and Cluster Autoscaler messages are wrapped in `<<<UNTRUSTED CLUSTER MESSAGE ...>>>` / `<<<END UNTRUSTED CLUSTER MESSAGE>>>` lines. Keep the markers in text given to a model; drop the two marker lines in text shown to people. `query_result` `column_types` has a new value `cluster_text` (render as a string). | A workload or controller can write text aimed at a model into an event or a condition (an exec probe's output lands in an Unhealthy event); the fence tells every model reading it that it is data. | II-25740 |
 | test-fluxcd, eks-fluxcd | Upgrade the ari-k8s release to oncallari 0.3.22 (admission policy: Deployment fields and pod deletes narrowed to what the agent writes). | Until then only the worker's code keeps the agent from writing other Deployment fields; the live `admission_policy` scenario fails its "pause denied" check on 0.3.21. | II-25740 |
 | eks-fluxcd | When the k8s agent is deployed to stg/prod: check `ariK8sAgent.protection.workloads` against that cluster's names (the defaults are bare names in the release namespace: insightfinder-mcp-service, insightfinder-mcp-service-worker, temporal-*, ari-coordinator) and add whatever runs the approval path there. | The agent and its approval path are protected by name; a name that differs there is not protected. | II-25740 |

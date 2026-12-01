@@ -251,12 +251,13 @@ async def list_probe_kills(namespace: str | None = None, since_minutes: int = 60
     return sorted(out, key=lambda k: str(k["last_seen"]), reverse=True)
 
 
-async def list_scheduling_events(namespace: str | None = None, since_minutes: int = 30) -> list[dict]:
+async def list_scheduling_events(namespace: str | None = None, since_minutes: int = 30, include_kube_system: bool = True) -> list[dict]:
     """Normal *and* Warning events relevant to scheduling (TriggeredScaleUp is
-    a Normal event), plus Cluster Autoscaler's events in kube-system."""
+    a Normal event), plus Cluster Autoscaler's events in kube-system (unless
+    `include_kube_system` is false: a caller reading several namespaces reads it once)."""
     wanted = {"TriggeredScaleUp", "NotTriggerScaleUp", "FailedScheduling", "FailedToScaleUpGroup", "FailedScaleUp", "ScaleUpFailed"}
     collected = []
-    for ns in {namespace, "kube-system"}:
+    for ns in {namespace, "kube-system" if include_kube_system else None}:
         if ns is None:
             continue
         try:

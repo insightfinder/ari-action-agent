@@ -92,9 +92,9 @@ async def _pending_scheduling(ctx: StepContext, findings: list[dict], pods: list
     except Exception as exc:  # noqa: BLE001 — context for the finding, not the finding itself
         ca = {"available": False, "reason": str(exc)}
     events: dict = {}
-    for ns in namespaces:
+    for i, ns in enumerate(namespaces):
         try:
-            events[ns] = await ctx.tool("list_scheduling_events")(ns)
+            events[ns] = await ctx.tool("list_scheduling_events")(ns, 30, i == 0)
         except Exception as exc:  # noqa: BLE001
             gaps.append(f"scheduling events in {ns} could not be read: {exc}")
             events[ns] = []
@@ -104,11 +104,23 @@ async def _pending_scheduling(ctx: StepContext, findings: list[dict], pods: list
             continue
         pod = by_pod.get((f["namespace"], f["name"])) or {"name": f["name"]}
         groups.setdefault((f["namespace"], governance.deployment_of(pod) or f["name"]), []).append((f, pod))
+    shared = events.get(namespaces[0], []) if namespaces else []
+    kube_system = [e for e in shared if (e.get("involved") or {}).get("namespace") == "kube-system"]
+    # Events can be written by anything allowed to create them, so a TriggeredScaleUp alone never clears a pod:
+    # Cluster Autoscaler's own status ConfigMap must show a scale-up under way.
+    ca_scaling = bool(ca.get("available")) and (
+        str(ca.get("cluster_scale_up_status") or "") == "InProgress"
+        or any((g.get("target") or 0) > (g.get("registered") or 0) for g in ca.get("node_groups") or [] if g.get("registered") is not None)
+    )
+    now = datetime.now(timezone.utc)
     for (ns, _), members in groups.items():
-        verdict = capacity.classify_pending([pod for _, pod in members], events[ns], ca)
-        for finding, _ in members:
+        pool = events[ns] + ([] if ns == namespaces[0] else kube_system)
+        for finding, pod in members:
+            # Per pod: a sibling's scale-up says nothing about a pod that fits no node.
+            verdict = capacity.classify_pending([pod], pool, ca)
             finding["scheduling"] = {**(finding.get("scheduling") or {}), "cause": verdict["cause"], "autoscaler": verdict["detail"]}
-            if verdict["cause"] == "scaling_up":
+            age = _age_seconds(pod.get("created_at"), now)
+            if verdict["cause"] == "scaling_up" and ca_scaling and age is not None and age <= STARTING_GRACE_SECONDS:
                 finding["severity"] = "info"
                 finding["reason"] = "Unschedulable (waiting for a new node)"
                 finding["scheduling"]["meaning"] = (
@@ -120,8 +132,12 @@ def _starting_replicas(findings: list[dict], pods: list[dict], now: datetime) ->
     """A Deployment short of replicas only because its missing pods are new and still starting, or waiting for a node
     Cluster Autoscaler is adding (a scale-up, or a rollout in progress), is not degraded: its ReplicasUnavailable
     finding becomes ReplicasStarting (info)."""
-    flagged = {(f["namespace"], f["name"]) for f in findings if f["kind"] == "Pod" and f["severity"] != "info"}
-    waiting = {(f["namespace"], f["name"]) for f in findings if f["kind"] == "Pod" and (f.get("scheduling") or {}).get("cause") == "scaling_up"}
+    # A usage reading near a limit is not a failure: a JVM starting up runs at its CPU limit for a minute.
+    flagged = {
+        (f["namespace"], f["name"]) for f in findings
+        if f["kind"] == "Pod" and f["severity"] != "info" and f["reason"] not in ("NearCpuLimit", "NearMemoryLimit")
+    }
+    waiting = {(f["namespace"], f["name"]) for f in findings if f["kind"] == "Pod" and f["reason"] == "Unschedulable (waiting for a new node)"}
     for finding in findings:
         if finding["kind"] != "Deployment" or finding["reason"] != "ReplicasUnavailable":
             continue
@@ -129,7 +145,7 @@ def _starting_replicas(findings: list[dict], pods: list[dict], now: datetime) ->
         not_ready = [
             p for p in pods
             if p.get("namespace") == ns and governance.deployment_of(p) == name and not p.get("deleting")
-            and not event_context._ready(p)
+            and not event_context.pod_ready(p)
         ]
         missing = finding.get("missing") or 0
         if not not_ready or len(not_ready) < missing:
@@ -302,6 +318,7 @@ async def run(ctx: StepContext) -> dict:
 
     gaps: list[str] = []
     workload = None
+    workload_incomplete = False
     node = None
     if scope == "node":
         # The pods running on one node, in any namespace, and the node itself.
@@ -321,10 +338,13 @@ async def run(ctx: StepContext) -> dict:
         deployments = []
         selected = await ctx.tool("list_pods")(namespace, workload.get("label_selector") or workload.get("selector") or None)
         pods = [p for p in selected if governance.owned_by(p, target["kind"], target["name"])]
+        workload_incomplete = getattr(selected, "incomplete", False)
     else:
         deployments = await ctx.tool("list_deployment_views")(namespace)
         pods = await ctx.tool("list_pods")(namespace)
-    if getattr(pods, "incomplete", False):
+    # The filtered list of a workload's pods is a plain list: the listing's flag is kept separately.
+    incomplete = getattr(pods, "incomplete", False) or (scope == "workload" and workload_incomplete)
+    if incomplete:
         gaps.append(f"more pods than one listing reads: only the first {len(pods)} were checked")
 
     try:
@@ -422,7 +442,7 @@ async def run(ctx: StepContext) -> dict:
         except Exception as exc:  # noqa: BLE001 — without nodes, no event is called over on a node's account
             gaps.append(f"nodes could not be listed to tell which events are over: {exc}")
     # A missing pod proves it is gone only when every pod of the scope was listed.
-    pod_index = None if getattr(pods, "incomplete", False) else {(p.get("namespace"), p.get("name")): p for p in pods}
+    pod_index = None if incomplete else {(p.get("namespace"), p.get("name")): p for p in pods}
     ongoing, settled = _digest(groups, pod_index, nodes)
     report = {
         "scope": {
