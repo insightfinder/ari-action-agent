@@ -476,8 +476,9 @@ ValidatingAdmissionPolicy (`templates/ari-k8s-agent/ari-k8s-agent-admission-poli
 admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy, Kubernetes >= 1.30, and otherwise leaves it out with
 a warning in the release notes; `true` requires it and fails the render without the API; `false` never renders
 it). From oncallari 0.3.22 the policy also lets the agent's ServiceAccount change on a Deployment only its
-replicas, its containers' `resources` and `startupProbe`, and its pod template's
-`kubectl.kubernetes.io/restartedAt` annotation (every other Deployment, pod template and container field must stay
+replicas, its containers' `resources` and `startupProbe` timing (a startup probe keeps its check; a new one must use
+the container's liveness check, so the agent's account cannot put a command of its own into a probe), and its pod
+template's `kubectl.kubernetes.io/restartedAt` annotation (every other Deployment, pod template and container field must stay
 as it is), and delete or resize only a pod a ReplicaSet controls; checked on kind with Kubernetes 1.30 and 1.37.
 The agent reads a pod's ReplicaSet (`get` on replicasets, already granted for listings) to tell which Deployment
 controls it.
