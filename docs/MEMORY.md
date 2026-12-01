@@ -7613,5 +7613,10 @@ check (exec/httpGet/tcpSocket/grpc) to equal the one it had, or the container's 
 is added (what set_startup_probe copies); only timing fields may differ. kind v1.37.3, server dry runs as the SA:
 13/13 (copying liveness allowed; another command, httpGet over an exec liveness, a changed existing check, a probe
 without liveness denied; timing, replicas, restartedAt, resources allowed; image, liveness, paused denied).
+A second review finding: the pod template's metadata other than labels/annotations (name, generateName, namespace,
+finalizers, ownerReferences) was not compared, and fields newer than the list (pod-level resources,
+hostnameOverride, container restartPolicyRules) were not either. All are compared now. kind v1.37.3 16/16 (adds
+template finalizers, generateName and pod-level resources denied) and v1.30.13 15/15 (pod-level resources is not
+served there).
 Not verified: no image built or deployed, no live run on test, chart 0.3.22 not installed on test (needs the user's
 OK and a test-fluxcd bump).
