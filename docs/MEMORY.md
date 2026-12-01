@@ -7663,3 +7663,29 @@ the near-limit exclusion (its new pod at 100% CPU), after which the same rule ap
 removed nodes (NodeShutdown, FailedDaemonPod) settled. The CA `scaling_up` path (Pending pods) is covered by unit
 tests only: no pod was Pending during the runs. Not verified: the reply model's wording (no LLM key locally;
 the live e2e on test will run it), deployed image.
+
+
+## 2026-12-01 - II-25740 deployed to test: oncallari 0.3.22 and images 2612010328-test
+
+- Images ari-agent-api and ari-k8s-agent-worker `2612010328-test` (built from test `17e0cad`, which carries the
+  branch review fixes, the 0.3.22 doc notes and the health-check event rules). The API rollout had been stuck since
+  03:01 UTC: Recreate strategy, and the old pod sat Terminating on node ip-10-1-21-76, which stopped reporting at
+  03:01 (8 test nodes NotReady at the time, not looked into). The user force-deleted the pod; the new one came up.
+- test-fluxcd `ca4145c0` (pushed by the user) moved ari-k8s to oncallari 0.3.22. The HelmRepository index was still
+  cached without 0.3.22 ("no 'oncallari' chart with version matching '0.3.22'"); `flux reconcile source helm ari-k8s`
+  then `flux reconcile helmrelease ari-k8s` (both --context test) applied it: release v74, policy
+  `ari-k8s-protected` observedGeneration 4, no type-checking warnings.
+- First full live run (`--allow-writes`, kubectl proxy, 04:26 UTC) stopped after 22 scenarios: card and auth passed,
+  every LLM step failed with "anthropic rejected the API key (HTTP 401)": the key in scripts/.env is no longer valid.
+  Card, auth, rbac and pods passed (the rbac check found nothing missing or unexpectedly allowed). No change was
+  proposed or applied; the ari-k8s-e2e fixtures were checked unchanged afterwards. Live run pending a new key.
+- Without the LLM, `check_health.run` was called directly inside the worker pod (`kubectl exec -i ... python -`, the
+  deployed image, Python 3.12, the worker's own ServiceAccount, read only), cluster scope and namespace ari-k8s-e2e.
+  Both returned `warning_events` and `settled_events` with no gaps, so the new kube-system event and CA status reads
+  are allowed. Cluster: 156 Deployments (8 degraded), 30 findings, 83 ongoing and 56 settled event groups. Settled ones
+  included alloy FailedMount "not registered" with its context sentence (one pod gone, one since ready) and
+  FailedScheduling of insightfinder workers that have since started, each with the parsed `scheduling` counts
+  ("9 node(s) have less unrequested memory ... not a MemoryPressure condition"). The e2e Unschedulable fixture
+  stayed critical with cause `autoscaler_cannot_help` (max node group size reached), and the e2e crash, OOM and
+  bad-image fixtures were all found. Still not verified: the reply model's wording and the write scenarios under
+  the 0.3.22 policy (both need the live run).
