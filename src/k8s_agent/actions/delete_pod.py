@@ -63,6 +63,11 @@ class DeletePod(ActionSpec):
     async def load_state(self, ctx, target):
         pod = await ctx.tool("get_pod")(target["namespace"], target["name"])
         owner = governance.workload_of(pod) if pod else None
+        held_by = None
+        if owner and owner[0] == "Deployment":
+            # The ReplicaSet's own controller, not its name, says whose pod it is.
+            confirmed, held_by = await governance.confirmed_deployment_of(ctx, pod)
+            owner = ("Deployment", confirmed) if confirmed else None
         workload = await ctx.tool("get_workload")(owner[0], target["namespace"], owner[1]) if owner else None
         siblings = []
         if workload:
@@ -71,6 +76,7 @@ class DeletePod(ActionSpec):
         return {
             "pod": pod,
             "workload": workload,
+            "held_by": held_by,
             "siblings": siblings,
             **({"deployment": workload} if owner and owner[0] == "Deployment" else {}),
         }
@@ -89,7 +95,7 @@ class DeletePod(ActionSpec):
             return None, refusal(f"{ref} is already being deleted.")
         if w is None or w.get("kind") != "Deployment":
             return None, refusal(
-                f"{ref} is not a Deployment's pod (owner: {pod.get('owner_kind') or 'none'}); this agent deletes only "
+                f"{ref} is not a Deployment's pod (owner: {state.get('held_by') or pod.get('owner_kind') or 'none'}); this agent deletes only "
                 "pods a Deployment recreates."
             )
         kind, wref = w["kind"], f"{w['kind']} {w['namespace']}/{w['name']}"
@@ -164,7 +170,8 @@ class DeletePod(ActionSpec):
         # A proposal made before only Deployment pods were deleted (2026-11-26) may name another kind's pod.
         owner = (state.get("workload") or {}).get("kind")
         if owner != "Deployment" or (proposal.get("workload_kind") or "Deployment") != "Deployment":
-            return [f"pod {name} is a {owner or 'bare'} pod; this agent deletes only a Deployment's pods"]
+            held_by = state.get("held_by") or (f"a {owner} pod" if owner else "a bare pod")
+            return [f"pod {name} is not a Deployment's pod ({held_by}); this agent deletes only a Deployment's pods"]
         if not _ready_others(name, state.get("siblings") or []):
             return [f"no other pod of {proposal.get('workload')} is ready now"]
         return []

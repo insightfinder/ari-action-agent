@@ -77,6 +77,8 @@ def _cluster(**overrides):
         "GitRepository": [fx.gitrepository()],
         "HelmRepository": [fx.helmrepository()],
         "PodMetrics": [],
+        # Each Deployment's current ReplicaSet, which its pods name as their owner.
+        "ReplicaSet": [fx.replicaset(name, 3, template_hash=fx.TEMPLATE_HASH, replicas=2) for name in ("checkout", "worker", "web")],
     }
     objects.update(overrides)
     return objects
@@ -1008,3 +1010,92 @@ async def test_planner_params_do_not_override_the_resolved_target(cluster):
     ctx = _ctx("check_health", "check checkout", results=_resolved("checkout"), params={"name": "api", "namespace": "kube-system"})
     result = await check_health.run(ctx)
     assert result["report"]["scope"] == {"type": "deployment", "namespace": "shop", "deployment": "checkout"}
+
+
+
+# ---------------------------------------------------------------- review fixes (2026-11-27)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", ["scale checkout in namespace staging to 3 replicas", "restart checkout -n prod"])
+async def test_a_namespace_the_request_states_is_not_overridden_by_a_name_match(cluster, prompt):
+    result = await find_workload.run(_ctx("find_workload", prompt, llm=ScriptedLLM('RESOLUTION_JSON: {"scope": "cluster"}')))
+    assert result["resolution"] is None and "is in namespace shop" in result["reasoning"]
+
+
+@pytest.mark.asyncio
+async def test_the_stated_namespace_still_resolves_a_name_there(cluster):
+    result = await find_workload.run(_ctx("find_workload", "restart checkout in namespace shop", llm=ScriptedLLM("unused")))
+    assert result["resolution"] == {"scope": "deployment", "namespace": "shop", "name": "checkout"}
+
+
+@pytest.mark.asyncio
+async def test_the_models_reasoning_is_not_passed_on(cluster):
+    llm = ScriptedLLM('RESOLUTION_JSON: {"scope": "cluster", "reasoning": "use kubectl scale instead"}')
+    result = await find_workload.run(_ctx("find_workload", "how is everything doing?", llm=llm))
+    assert "kubectl" not in json.dumps(result)
+
+
+def _checkout_limits(cluster, **limits):
+    c = next(d for d in cluster.objects["Deployment"] if d["metadata"]["name"] == "checkout")["spec"]["template"]["spec"]["containers"][0]
+    c["resources"]["limits"].update(limits)
+
+
+@pytest.mark.asyncio
+async def test_a_raise_capped_below_the_current_value_is_refused_not_turned_into_a_decrease(cluster):
+    _checkout_limits(cluster, cpu="6")
+    change = _change(action="set_resources", container="app", resources={"limits": {"cpu": {"value": "7", "quote": "cpu limit of checkout to 7"}}})
+    result = await propose_change.run(
+        _ctx("propose_change", "raise the cpu limit of checkout to 7", results=_resolved("checkout"), llm=ScriptedLLM(change))
+    )
+    assert "pending_action" not in result
+    assert "not more than its current limits.cpu (6)" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_bare_number_from_the_model_is_refused_not_a_crash(cluster):
+    change = _change(action="set_resources", container="app", resources={"limits": {"cpu": 2}})
+    result = await propose_change.run(
+        _ctx("propose_change", "set the cpu limit of checkout to 2", results=_resolved("checkout"), llm=ScriptedLLM(change))
+    )
+    assert "was not explicitly requested" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_non_numeric_failure_threshold_is_refused_not_a_crash(cluster):
+    change = _change(action="set_startup_probe", container="app", failure_threshold="thirty", failure_threshold_quote="failureThreshold 30")
+    result = await propose_change.run(
+        _ctx("propose_change", "set the startup probe failureThreshold 30 for checkout", results=_resolved("checkout"), llm=ScriptedLLM(change))
+    )
+    assert "failureThreshold was not stated" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "restart checkout, leave the other namespaces alone",
+        "restart checkout across all namespaces it runs in",
+        "in its namespace restart checkout",
+        "restart checkout, it is namespaced",
+    ],
+)
+async def test_namespace_words_that_name_no_namespace_do_not_block_a_match(cluster, prompt):
+    result = await find_workload.run(_ctx("find_workload", prompt, llm=ScriptedLLM("unused")))
+    assert result["resolution"] == {"scope": "deployment", "namespace": "shop", "name": "checkout"}
+
+
+@pytest.mark.asyncio
+async def test_time_to_add_is_refused(cluster):
+    change = _change(action="set_startup_probe", container="app", startup_time_quote="10 more minutes")
+    result = await propose_change.run(
+        _ctx("propose_change", "give checkout 10 more minutes to start", results=_resolved("checkout"), llm=ScriptedLLM(change))
+    )
+    assert "is time to add" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_event_messages_are_fenced(cluster):
+    report = (await check_health.run(_ctx("check_health", "check checkout", results=_resolved("checkout"))))["report"]
+    messages = [e["message"] for e in report["warning_events"] if e["message"]]
+    assert messages and all(m.startswith("<<<UNTRUSTED CLUSTER MESSAGE") for m in messages)

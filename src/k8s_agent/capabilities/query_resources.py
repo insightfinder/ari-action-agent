@@ -68,7 +68,9 @@ def _in_prompt(value, prompt: str) -> bool:
 
 
 def _word_in_prompt(word: str, prompt: str) -> bool:
-    return bool(word) and re.search(rf"(?<![\w-]){re.escape(word.lower())}(?![\w-])", (prompt or "").lower()) is not None
+    """Whether `word` stands in the request on its own: "in" is not stated by "running", nor 5 by "top 50"."""
+    text = re.sub(r"\s+", " ", str(word or "")).strip().lower()
+    return bool(text) and re.search(rf"(?<![\w.-]){re.escape(text)}(?![\w-]|\.\d)", re.sub(r"\s+", " ", prompt or "").lower()) is not None
 
 
 def _number_text(value) -> str:
@@ -94,16 +96,20 @@ async def run(ctx: StepContext) -> dict:
     notes: list[str] = []
     gaps: list[str] = []
 
-    # ---- namespace: stated in the request, or given by the caller; never the model's guess
+    # ---- namespace: stated in the request, or the caller's default (options.namespace); never a model's guess.
+    # The planner's `namespace` param is a model's reading of the request too: applied only when the request
+    # states it, like the query's own.
     namespaced = kind == catalog.CONTAINER or catalog.get(kind).namespaced
     namespace = None
-    candidate = query.get("namespace")
-    given = ctx.params.get("namespace") or options(ctx).get("namespace")
+    given = options(ctx).get("namespace")
     if namespaced:
-        if candidate and (_word_in_prompt(str(candidate), ctx.prompt) or candidate == ctx.params.get("namespace")):
-            namespace = str(candidate)
-        elif candidate:
-            ignored.append(f"namespace {candidate!r} (not stated in the request)")
+        for candidate in (query.get("namespace"), ctx.params.get("namespace")):
+            if not candidate or namespace:
+                continue
+            if _word_in_prompt(str(candidate), ctx.prompt):
+                namespace = str(candidate)
+            elif f"namespace {candidate!r} (not stated in the request)" not in ignored:
+                ignored.append(f"namespace {candidate!r} (not stated in the request)")
         if namespace is None and given:
             namespace = str(given)
             notes.append(f"namespace {namespace} is the caller's default; the request names none")
@@ -135,7 +141,7 @@ async def run(ctx: StepContext) -> dict:
         column, op, value = f.get("column"), f.get("op"), f.get("value")
         if column not in cols or op not in table.OPS:
             ignored.append(f"filter {column} {op} {value!r} (unknown column or operator)")
-        elif not _in_prompt(_number_text(value), ctx.prompt):
+        elif not _word_in_prompt(_number_text(value), ctx.prompt):
             ignored.append(f"filter {column} {op} {value!r} (the value is not stated in the request)")
         else:
             filters.append({"column": column, "op": op, "value": value})
@@ -148,27 +154,34 @@ async def run(ctx: StepContext) -> dict:
     limit = table.MAX_ROWS
     raw_limit = query.get("limit")
     if isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool) and raw_limit >= 1:
-        if _in_prompt(_number_text(raw_limit), ctx.prompt):
+        if _word_in_prompt(_number_text(raw_limit), ctx.prompt):
             limit = min(int(raw_limit), table.MAX_ROWS)
         else:
             ignored.append(f"limit {raw_limit} (not stated in the request)")
 
     # ---- read
+    listed: list = []
     try:
         if kind == catalog.CONTAINER:
-            pods = await ctx.tool("list_views")("Pod", namespace, selector)
+            listed = await ctx.tool("list_views")("Pod", namespace, selector)
             metrics = await ctx.tool("get_pod_metrics")(namespace)
             if metrics.get("gap"):
                 gaps.append(f"usage columns are empty: {metrics['gap']}")
-            rows = table.container_rows(pods, metrics.get("usage"))
+            rows = table.container_rows(listed, metrics.get("usage"))
             notes.append("one row per container of each pod that is not Succeeded/Failed")
         else:
-            rows = table.rows_from_views(kind, await ctx.tool("list_views")(kind, namespace, selector))
+            listed = await ctx.tool("list_views")(kind, namespace, selector)
+            rows = table.rows_from_views(kind, listed)
     except (read.ReadForbidden, read.KindNotServed) as exc:
         gaps.append(str(exc))
         rows = []
 
     result = table.apply(kind, rows, cols, filters, sort, select, limit)
+    if getattr(listed, "incomplete", False):
+        # The API had more than one read takes: `matched` counts only what was read.
+        source = "Pod" if kind == catalog.CONTAINER else kind
+        gaps.append(f"the cluster has more {source} objects than one listing reads ({len(listed)}); rows and counts cover only those")
+        result["truncated"] = True
     if not rows and not gaps:
         notes.append("nothing of this kind matched" + (f" in namespace {namespace}" if namespace else ""))
     return finish(

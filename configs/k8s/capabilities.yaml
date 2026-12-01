@@ -88,6 +88,7 @@ capabilities:
       - get_pvcs
       - get_flux_chain
       - get_pod
+      - get_replicaset_controller
       - get_resize_support
       - get_workload
       - get_pvc
@@ -115,6 +116,7 @@ capabilities:
       - get_deployment
       - find_autoscaler
       - get_pod
+      - get_replicaset_controller
       - get_resize_support
       - get_workload
       - list_pods

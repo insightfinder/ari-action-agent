@@ -24,6 +24,7 @@ import asyncio
 import time
 from datetime import datetime
 
+from ..stepkit import cluster_message
 from . import capacity, governance, quantities, read
 
 _FAILING_WAIT_REASONS = {
@@ -219,7 +220,7 @@ def assess(dep: dict, target: dict, pods: list[dict], sched_events: list[dict], 
             and cond.get("reason") == "ProgressDeadlineExceeded"
             and _about_this_change(cond, generation_ok, applied_at)
         ):
-            return {"done": True, "status": "rollout_failed", "detail": cond.get("message"), "replicas": counts}
+            return {"done": True, "status": "rollout_failed", "detail": cluster_message(cond.get("message")), "replicas": counts}
 
     new_pods = _new_pods(pods, applied_at)
     failing = _failing(new_pods)
@@ -419,7 +420,7 @@ async def wait_resize(
                 **base,
                 "done": True,
                 "status": "resize_infeasible",
-                "detail": f"The kubelet cannot apply this resize on the pod's node: {pending.get('message') or 'Infeasible'}",
+                "detail": "The kubelet cannot apply this resize on the pod's node: " + (cluster_message(pending.get("message")) or "Infeasible"),
             }
         applied = _status_matches(view, container, resources)
         if applied and failing:
@@ -461,10 +462,10 @@ async def wait_resize(
                     "status": "resize_deferred",
                     "detail": (
                         "The resize is accepted but deferred: the node does not have the room right now; the kubelet "
-                        f"applies it once it does. {pending.get('message') or ''}"
+                        "applies it once it does. " + (cluster_message(pending.get("message")) or "")
                     ).strip(),
                 }
-            note = (in_progress or {}).get("message")
+            note = cluster_message((in_progress or {}).get("message"))
             return {
                 **base,
                 "done": True,

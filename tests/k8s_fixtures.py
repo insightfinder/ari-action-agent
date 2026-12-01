@@ -511,8 +511,6 @@ class FakeClient:
             obj.update(merged)
             if self.auto_rollout and target_kind == "Deployment":
                 self._roll_out(obj)
-            if self.auto_rollout and target_kind in ("StatefulSet", "DaemonSet"):
-                self._roll_out_workload(obj)
             if self.auto_resize and target_kind == "Pod" and subresource == "resize":
                 self._resize(obj, body)
             if self.auto_expand and target_kind == "PersistentVolumeClaim":
@@ -520,22 +518,6 @@ class FakeClient:
         if kind == "Scale":
             return {"metadata": {"name": name}, "spec": {"replicas": merged["spec"]["replicas"]}}
         return copy.deepcopy(merged)
-
-    def _roll_out_workload(self, obj: dict) -> None:
-        spec, kind = obj["spec"], obj["kind"]
-        generation = obj["metadata"]["generation"]
-        if kind == "StatefulSet":
-            replicas = spec.get("replicas", 1)
-            obj["status"] = {
-                "observedGeneration": generation, "replicas": replicas, "readyReplicas": replicas, "availableReplicas": replicas,
-                "updatedReplicas": replicas, "currentRevision": f"rev-{generation}", "updateRevision": f"rev-{generation}",
-            }
-        else:
-            desired = (obj.get("status") or {}).get("desiredNumberScheduled", 0)
-            obj["status"] = {
-                "observedGeneration": generation, "desiredNumberScheduled": desired, "currentNumberScheduled": desired,
-                "numberReady": desired, "updatedNumberScheduled": desired, "numberAvailable": desired,
-            }
 
     async def delete(self, kind, name, namespace, dry_run, grace_period_seconds=None, preconditions=None):
         obj = self._find(kind, name, namespace)
@@ -553,13 +535,10 @@ class FakeClient:
         return result
 
     def _replace_pod(self, old: dict) -> None:
-        """The controller creates a ready replacement at once: same name for a StatefulSet's pod, a new name
-        otherwise; always a new uid."""
+        """The Deployment's ReplicaSet creates a ready replacement at once, under a new name and uid."""
         new = copy.deepcopy(old)
         meta = new["metadata"]
-        owner_kind = (meta.get("ownerReferences") or [{}])[0].get("kind")
-        if owner_kind != "StatefulSet":
-            meta["name"] = f"{meta['name']}-r"
+        meta["name"] = f"{meta['name']}-r"
         meta["uid"] = f"uid-{meta['name']}-new"
         # One second later than "now" so it counts as created after the delete (second precision).
         meta["creationTimestamp"] = (datetime.now(timezone.utc) + timedelta(seconds=1)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -607,7 +586,7 @@ def replicaset(deployment="checkout", revision=1, image="registry.example/checko
             "uid": f"uid-{name}",
             "labels": {"app": deployment, "pod-template-hash": template_hash},
             "annotations": {"deployment.kubernetes.io/revision": str(revision)},
-            "ownerReferences": [{"kind": "Deployment", "name": deployment}],
+            "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": deployment, "uid": f"uid-deploy-{namespace}-{deployment}", "controller": True}],
         },
         "spec": {
             "replicas": replicas,

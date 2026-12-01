@@ -126,6 +126,51 @@ def _names_namespace(prompt: str, name: str) -> bool:
     return any(re.search(p, text) for p in patterns)
 
 
+# Words that stand next to "namespace" without being one: "in the namespace", "namespace is", "every namespace".
+_NOT_A_NAMESPACE = frozenset(
+    "the a an this that these those same its their each every all any which whole entire your my our given other "
+    "is are was of for to in on and or with from by k8s kubernetes".split()
+)
+_NAMESPACE_NAME = r"([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)"
+_NS_WORD = r"(?:namespace|ns)\b"
+
+
+def _stated_namespaces(prompt: str, known: set[str] | frozenset = frozenset()) -> set[str]:
+    """The namespaces the request names as namespaces: "-n prod", "namespace: prod", "in namespace staging", "in the
+    staging namespace", "命名空间 prod"; or "namespace X" without a preposition when X is a namespace the cluster has
+    (`known`), so "in its namespace restart checkout" does not read "restart" as one."""
+    text = prompt.lower()
+    found = set()
+    strong = (
+        rf"(?<![\w-])-n\s+{_NAMESPACE_NAME}(?![\w-])",
+        rf"(?<![\w-]){_NS_WORD}\s*[:=]\s*{_NAMESPACE_NAME}(?![\w-])",
+        rf"\b(?:in|from|of|on|to)\s+(?:the\s+)?{_NS_WORD}\s+{_NAMESPACE_NAME}(?![\w-])",
+        rf"\b(?:in|from|of|on|to)\s+(?:the\s+)?{_NAMESPACE_NAME}\s+(?:namespace\b|命名空间)",
+        rf"命名空间\s*[:：]?\s*{_NAMESPACE_NAME}(?![\w-])",
+    )
+    for pattern in strong:
+        found.update(m.group(1) for m in re.finditer(pattern, text))
+    for m in re.finditer(rf"(?<![\w-]){_NS_WORD}\s+{_NAMESPACE_NAME}(?![\w-])", text):
+        if m.group(1) in known:
+            found.add(m.group(1))
+    return found - _NOT_A_NAMESPACE
+
+
+def _elsewhere(prompt: str, namespace: str | None, what: str, known: set[str] | frozenset = frozenset()) -> dict | None:
+    """No resolution when the request names a namespace and the match lives in another one: a request about
+    `checkout` in namespace staging is not about the `checkout` in shop."""
+    stated = _stated_namespaces(prompt, known)
+    if not stated or not namespace or namespace in stated:
+        return None
+    return finish(
+        {
+            "resolution": None,
+            "candidates": [],
+            "reasoning": f"the request names namespace {', '.join(sorted(stated))}, but {what} is in namespace {namespace}",
+        }
+    )
+
+
 def _shortlist(prompt: str, deployments: list[dict], default_ns: str | None) -> list[dict]:
     words = {w for w in re.findall(r"[a-z0-9][a-z0-9-]{2,}", prompt.lower())}
     scored = []
@@ -193,6 +238,9 @@ async def _pvc_resolution(ctx: StepContext, default_ns: str | None) -> dict | No
     if not hits or not policy.asks_disk_size_change(ctx.prompt, [n for h in hits for n in (h["name"], h["namespace"])]):
         return None
     if len(hits) == 1:
+        elsewhere = _elsewhere(ctx.prompt, hits[0]["namespace"], f"PVC {hits[0]['name']}")
+        if elsewhere:
+            return elsewhere
         return finish(
             {
                 "resolution": {"scope": "pvc", "kind": "PersistentVolumeClaim", "namespace": hits[0]["namespace"], "name": hits[0]["name"]},
@@ -230,6 +278,9 @@ async def run(ctx: StepContext) -> dict:
     # One workload named verbatim settles it without the model, unless the prompt uses that name for a
     # namespace: "the pods in the cert-manager namespace" is not about the cert-manager Deployment alone.
     if len(hits) == 1 and not (hits[0]["name"] in namespaces and _names_namespace(ctx.prompt, hits[0]["name"])):
+        elsewhere = _elsewhere(ctx.prompt, hits[0]["namespace"], f"{hits[0].get('kind') or 'Deployment'} {hits[0]['name']}", namespaces)
+        if elsewhere:
+            return elsewhere
         return finish(
             {
                 "resolution": _resolution(hits[0]),
@@ -285,11 +336,17 @@ async def run(ctx: StepContext) -> dict:
     if node and ((resolution is None and not candidates) or (resolution or {}).get("scope") == "cluster"):
         # No workload found: the node the request names is what it is about ("check node ip-10-1-21-112").
         return _node_resolution(node, "no workload matched; the node's name appears verbatim in the request")
+    if resolution and resolution.get("namespace"):
+        what = f"{resolution.get('kind') or 'Deployment'} {resolution['name']}" if resolution.get("name") else "the match"
+        elsewhere = _elsewhere(ctx.prompt, resolution["namespace"], what, namespaces)
+        if elsewhere:
+            return elsewhere
 
+    # The model's own reasoning is not passed on: it is free text this agent did not write.
     return finish(
         {
             "resolution": resolution,
             "candidates": candidates[:20],
-            "reasoning": str(parsed.get("reasoning") or ("no confident match" if resolution is None else "")),
+            "reasoning": "matched by the model among the cluster's workloads" if resolution else "no confident match",
         }
     )

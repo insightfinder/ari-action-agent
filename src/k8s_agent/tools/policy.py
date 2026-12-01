@@ -22,9 +22,16 @@ _AUTOSCALER_WORDS = re.compile(
 )
 # Wording that asks for an in-place pod resize rather than a Deployment change. A pod name alone is not enough:
 # on-call prompts quote pod names from health findings while asking for the Deployment's memory to change.
+# "Without a restart" counts only when it is about the change itself: the phrase ends there, or names the pods or
+# containers ("without restarting the pod"). "without restarting the job queue" or "no restart loop" is not it.
+_NO_RESTART_TAIL = (
+    r"(?:\s+(?:of\s+)?(?:it|them|the\s+pods?|pods?|the\s+containers?|containers?|the\s+deployment))?"
+    r"(?=\s*(?:[.,;:!?)]|$|\band\b|\bplease\b))"
+)
 _IN_PLACE_WORDS = re.compile(
-    r"(?i)(in[\s-]?place|\bresize\b[^.\n]{0,40}\bpod\b|\bpod\b[^.\n]{0,40}\bresize\b|without\s+(a\s+)?(restart|rollout|recreat\w*|redeploy\w*)"
-    r"|no\s+(rollout|restart|recreat\w*)|原地|不重建|不重启|不滚动)"
+    r"(?i)(in[\s-]?place|\bresize\b[^.\n]{0,40}\bpod\b|\bpod\b[^.\n]{0,40}\bresize\b"
+    rf"|without\s+(?:a\s+|any\s+)?(?:restart(?:ing)?|rollouts?|rolling|recreat\w*|redeploy\w*){_NO_RESTART_TAIL}"
+    rf"|\bno\s+(?:rollouts?|restarts?|recreat\w*){_NO_RESTART_TAIL}|原地|不重建|不重启|不滚动)"
 )
 _DIGIT = re.compile(r"\d")
 _SPACE = re.compile(r"\s+")
@@ -34,42 +41,79 @@ def _normalize(text: str) -> str:
     return _SPACE.sub(" ", text or "").strip().casefold()
 
 
-_AMOUNT = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*([a-zA-Z]*)")
+# A number standing on its own (not part of a name such as "checkout-3"), and the word right after it.
+_AMOUNT = re.compile(r"(?<![A-Za-z0-9_.-])(\d+(?:\.\d+)?)\s*([a-zA-Z]*)")
+# The value a change starts from, not the one it asks for: "from 5", "从 5", "5 to 3", "2Gi -> 4Gi", "5 到 3".
+_FROM_BEFORE = re.compile(r"(?i)(?:\bfrom|从|由)\s*$")
+_TO_AFTER = re.compile(r"(?i)^\s*(?:[a-z]+\s*)??(?:\bto\b|->|→|=>|到|至)\s*\d")
+# Words after a number that make it some other kind of amount. Anything else after it ("to 5 and", "3 now",
+# "cpu limit 2 for app") leaves it a bare number.
+_COUNT_WORDS = {"replica", "replicas", "pod", "pods", "instance", "instances", "copy", "copies", "node", "nodes"}
+_TIME_WORDS = {"s", "sec", "secs", "second", "seconds", "ms", "min", "mins", "minute", "minutes", "h", "hr", "hrs", "hour", "hours", "d", "day", "days"}
+_CPU_WORDS = {"core", "cores", "cpu", "cpus", "vcpu", "vcpus"}
+_MILLICPU_WORDS = {"millicore", "millicores", "millicpu", "millicpus"}
+_QUANTITY_UNIT = re.compile(r"(?i)^(?:[kmgtpe]i?b?|[kmgtpe]ib)$")
 
 
 def _states(quote: str, value, resource: str | None) -> bool:
     """Whether some amount written in `quote` is `value`: a replica count as the same integer, a
-    CPU/memory value as the same quantity however it is written ("2Gi", "2 GiB", "0.5 cores" for 500m)."""
-    for number, unit in _AMOUNT.findall(quote):
-        if resource is None:
-            if float(number) == float(value):
-                return True
+    CPU/memory value as the same quantity however it is written ("2Gi", "2 GiB", "0.5 cores" for 500m). The
+    value a change starts from ("from 5 to 3", "1Gi -> 2Gi") does not count, nor a number that is part of a
+    name ("checkout-3"), nor an amount of something else ("2 replicas" is not 2 CPUs, "2Gi" not 2 replicas)."""
+    for m in _AMOUNT.finditer(quote):
+        number, word = m.group(1), m.group(2).lower()
+        if _FROM_BEFORE.search(quote[: m.start()]) or _TO_AFTER.search(quote[m.end(1) :]):
             continue
-        unit = unit.lower()
-        spellings = [number + unit[:-1] if unit.endswith("ib") else number + unit, number]
-        if unit.endswith("b") and not unit.endswith("ib"):
-            spellings.insert(1, number + unit[:-1])
-        for spelling in spellings:
-            if spelling != number and not unit:
-                continue
-            if spelling == number and unit and resource == "memory":
-                continue  # "2 apples" is not 2 bytes
+        is_unit = bool(word) and (_QUANTITY_UNIT.match(word) is not None or word in _MILLICPU_WORDS or word in _CPU_WORDS)
+        if resource is None:
+            if is_unit or word in _TIME_WORDS:
+                continue  # "2Gi", "2 cores", "10 minutes" are not counts
             try:
-                if quantities.to_units(resource, _k8s_case(spelling)) == quantities.to_units(resource, value):
+                if float(number) == float(value):
+                    return True
+            except (TypeError, ValueError):
+                return False
+            continue
+        if word in _COUNT_WORDS or word in _TIME_WORDS:
+            continue
+        if resource == "cpu" and word in _MILLICPU_WORDS:
+            spellings = [number + "m"]
+        elif resource == "cpu" and (word in _CPU_WORDS or not is_unit):
+            spellings = [number]  # "2 cores", "2", "cpu limit 2 for app"
+        elif not is_unit:
+            continue  # memory needs a unit
+        else:
+            spellings = [number + word[:-1] if word.endswith("ib") else number + word]
+            if word.endswith("b") and not word.endswith("ib"):
+                spellings.append(number + word[:-1])
+        for spelling in spellings:
+            spelled = _k8s_case(spelling, resource)
+            if spelled is None:
+                continue
+            try:
+                if quantities.to_units(resource, spelled) == quantities.to_units(resource, value):
                     return True
             except (ValueError, TypeError):
                 continue
     return False
 
 
-def _k8s_case(spelling: str) -> str:
-    """`2gi` -> `2Gi`, `500m` stays `500m` (millicores), `2g` -> `2G`: Kubernetes suffixes are case-sensitive."""
+def _k8s_case(spelling: str, resource: str) -> str | None:
+    """A unit as people write it, as Kubernetes spells it (its suffixes are case-sensitive): `2gi` -> `2Gi`,
+    `2g`/`2gb` -> `2G`, `1500kb` -> `1500k`; `500m` is millicores for CPU and megabytes for memory ("512M",
+    "512MB": nobody asks for millibytes). None for an exponent-like `e` ("1e3" is not 1 exabyte)."""
     match = re.fullmatch(r"(\d+(?:\.\d+)?)([a-z]*)", spelling)
     if not match:
         return spelling
     number, unit = match.groups()
-    if unit in ("", "m"):
-        return number + unit
+    if unit.startswith("e"):
+        return None
+    if unit == "":
+        return number
+    if unit == "m":
+        return number + ("m" if resource == "cpu" else "M")
+    if unit == "k":
+        return number + "k"
     if unit.endswith("i"):
         return number + unit[0].upper() + "i"
     return number + unit.upper()
@@ -136,7 +180,9 @@ _REPORTED = re.compile(
     r"(?i)((?:\bwhy\b|\bhow\s+(?:often|many|come)\b)(?:(?!\band\b|\bthen\b|,).)*$"
     r"|\b(?:does|did)\s+(?:it|they|the\s+[\w-]+|[\w.-]+)\s*$"
     r"|(?:为什么|为何|怎么)(?:(?!然后|并且|再|和|，|,).)*$"
-    r"|(?:一直|不停地?|不断地?|反复|频繁|持续|总是|老是|经常|正在|(?<!现)在|又|会)\s*$)"
+    r"|(?:一直|不停地?|不断地?|反复|频繁|持续|总是|老是|经常|正在|(?<!现)在|又|会)\s*$"
+    # The verb as a noun about something that happened: "the restart of web failed", "its last restart".
+    r"|\b(?:the|its|this|that|last|previous|recent|earlier)\s*$)"
 )
 _SENTENCE_END = re.compile(r"[.?!。？！\n]")
 
@@ -292,6 +338,27 @@ def stated_duration(quote: str | None, prompt: str) -> int | None:
         return None
     seconds = stated.pop()
     return int(seconds) if seconds >= 1 and seconds == int(seconds) else None
+
+
+# Words right before a duration's number that make it an amount to add to the time a container has now ("add 5
+# minutes", "another 5 minutes", "by 5 minutes", "再加 10 分钟"), or "more" right after the number ("10 more minutes",
+# "10 minutes more"). "add a 10 minute startup probe" or "more time to start: 10 minutes" state the time itself.
+_ADDED_BEFORE = re.compile(r"(?i)(?:\b(?:add(?:ing)?|additional|another|extra|by)|再加|再给|多给|多加|加|再)\s*$")
+_ADDED_MORE = re.compile(r"(?i)\d\s*more\b")
+_MORE_AFTER = re.compile(r"(?i)^\s*more\b")
+
+
+def duration_is_added(quote: str | None, prompt: str) -> bool:
+    """Whether the request states the time as an amount to add rather than the time the container may take."""
+    if not quote:
+        return False
+    if _ADDED_MORE.search(quote):
+        return True
+    text = (prompt or "").casefold()
+    at = text.find(quote.casefold())
+    if at < 0:
+        return False
+    return bool(_ADDED_BEFORE.search(text[max(0, at - 16) : at]) or _MORE_AFTER.search(text[at + len(quote) :]))
 
 
 _TIER_ORDER = ["low", "medium", "high", "critical"]

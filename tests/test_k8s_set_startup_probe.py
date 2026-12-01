@@ -200,7 +200,8 @@ async def test_the_write_itself_refuses_a_check_that_changed_after_the_re_check(
     pa = await ca._approved(cluster, "give checkout 20 minutes to start", _time("20 minutes"))
     spec = get("set_startup_probe")
     _container(cluster)["livenessProbe"]["exec"]["command"] = ["true"]
-    with pytest.raises(RuntimeError, match="changed since the proposal, so it was not copied"):
+    # A refusal, not a failure: a retry would find the same changed check.
+    with pytest.raises(StepRefused, match="changed since the proposal, so it was not copied"):
         await spec.build_operations(cluster, spec.patch_action(pa))
 
 
@@ -237,3 +238,32 @@ async def test_without_the_key_no_check_is_copied(cluster, monkeypatch):
 )
 def test_stated_duration(quote, seconds):
     assert policy.stated_duration(quote, f"give it {quote} to start") == seconds
+
+
+@pytest.mark.asyncio
+async def test_a_readiness_probe_alone_gets_no_startup_probe(cluster):
+    # No startup or liveness probe: nothing restarts the container while it starts, so more time changes nothing,
+    # and a copied readiness check would add restarts (user decision, 2026-11-27).
+    c = _no_startup_probe(cluster, liveness=False)
+    c["readinessProbe"] = {"httpGet": {"path": "/ready", "port": 8080}, "periodSeconds": 10, "failureThreshold": 3}
+    result = await ca._propose("give checkout 20 seconds to start", _time("20 seconds"))
+    assert "pending_action" not in result
+    assert "no liveness or startup probe" in result["refusal"]["reason"] and not cluster.patches
+
+
+@pytest.mark.asyncio
+async def test_a_write_time_read_error_is_redacted(cluster, monkeypatch):
+    from k8s_agent.tools import write
+
+    _no_startup_probe(cluster)
+    pa = await ca._approved(cluster, "give checkout 20 minutes to start", _time("20 minutes"))
+
+    async def get(*_args, **_kwargs):
+        raise fx.api_error(503, f"etcd unavailable token={fx.CANARY}", "ServiceUnavailable")
+
+    monkeypatch.setattr(cluster, "get", get)
+    from k8s_agent.actions import get as spec_of
+
+    with pytest.raises(RuntimeError, match="building the change failed") as failed:
+        await write.patch_workload(spec_of("set_startup_probe").patch_action(pa))
+    assert fx.CANARY not in str(failed.value)

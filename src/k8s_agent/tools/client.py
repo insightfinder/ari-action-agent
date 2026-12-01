@@ -19,7 +19,7 @@ Everything else in this package talks to the cluster only through
 API's own JSON shape) — which is also what the tests' fake implements.
 A kind name resolves to its REST path through `catalog.py`, so there is no
 per-kind dispatch table here: one generic request path serves every kind,
-subresource (`scale`, `eviction`, `resize`) and verb.
+subresource (`scale`, `resize`) and verb.
 """
 
 import asyncio
@@ -54,13 +54,20 @@ CHART_SOURCES = {**FLUX_SOURCES, "HelmRepository": ["HelmRepository", "HelmRepos
 HELMRELEASE_KINDS = ["HelmRelease", "HelmReleaseV2beta2"]
 
 
+class Listing(list):
+    """A list's items. `incomplete` is True when the server had more than the cap allowed (`max_items`): a
+    caller that counts or summarises them says so instead of presenting the first page as everything."""
+
+    incomplete: bool = False
+
+
 def _kind(kind: str | Kind) -> Kind:
     return kind if isinstance(kind, Kind) else catalog.get(kind)
 
 
 class Kube:
     """Async, dict-in/dict-out access to the Kubernetes API by kind name (or a `catalog.Kind` for a custom
-    resource found at run time). Verbs: get, list, patch, delete, create; plus pod_log."""
+    resource found at run time). Verbs: get, list, patch, delete; plus pod_log."""
 
     def __init__(self, api_client: k8s.ApiClient):
         self._api = api_client
@@ -100,9 +107,9 @@ class Kube:
         k = _kind(kind)
         return self._request("GET", k.path(namespace, name))
 
-    def _list_sync(self, kind, namespace, label_selector, field_selector, max_items) -> list[dict]:
+    def _list_sync(self, kind, namespace, label_selector, field_selector, max_items) -> Listing:
         k = _kind(kind)
-        items: list[dict] = []
+        items = Listing()
         token = None
         while True:
             query = [("limit", _PAGE_SIZE)]
@@ -116,7 +123,9 @@ class Kube:
             items.extend(page.get("items") or [])
             token = (page.get("metadata") or {}).get("continue")
             if not token or len(items) >= max_items:
-                return items[:max_items]
+                out = Listing(items[:max_items])
+                out.incomplete = bool(token) or len(items) > max_items
+                return out
 
     def _patch_sync(self, kind, name, namespace, body, content_type, dry_run, subresource) -> dict:
         k = _kind(kind)
@@ -161,7 +170,7 @@ class Kube:
     async def get(self, kind, name: str, namespace: str | None = None) -> dict:
         return await asyncio.to_thread(self._get_sync, kind, name, namespace)
 
-    async def list(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=5000) -> list[dict]:
+    async def list(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=5000) -> Listing:
         return await asyncio.to_thread(self._list_sync, kind, namespace, label_selector, field_selector, max_items)
 
     async def patch(self, kind, name: str, namespace: str | None, body: dict, content_type: str, dry_run: bool, subresource: str | None = None) -> dict:

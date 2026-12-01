@@ -4,8 +4,9 @@ A container whose start takes longer than its probes allow (an index rebuild, a 
 restarted by the kubelet before it is up, forever. A startup probe holds the liveness and readiness probes off
 until it passes once, so the fix is a startup probe with enough time; after the start nothing changes.
 
-- A container without a startup probe gets one whose check is a copy of its liveness probe's (its readiness
-  probe's when it has no liveness probe); with neither it is refused: this agent never makes up a check. The
+- A container without a startup probe gets one whose check is a copy of its liveness probe's. Without a liveness
+  probe it is refused: no probe restarts it while it starts (a readiness probe does not), so more time changes
+  nothing, and this agent never makes up a check (user decision, 2026-11-27: not the readiness check either). The
   check is copied from the live Deployment when the change runs (`build_operations`), never carried in the
   proposal (an exec command can hold a password); the proposal holds its fingerprint, and the copy is refused
   when the check changed since.
@@ -20,9 +21,11 @@ until it passes once, so the fix is a startup probe with enough time; after the 
 
 import math
 
+from common.capabilities_base import StepRefused
+
 from ..stepkit import refusal
 from ..tools import ownership, policy, views
-from .base import DeploymentAction, Operation
+from .base import DeploymentAction, Operation, extracted_int, with_uid
 from .restart_rollout import rollout_blocked, rollout_effects
 from .set_resources import pick_container
 
@@ -79,12 +82,15 @@ class SetStartupProbe(DeploymentAction):
             return None, refusal(blocked)
         probes = _probes_of(containers[name])
         startup = probes["startup"]
-        source = None if startup else ("liveness" if probes["liveness"] else "readiness" if probes["readiness"] else None)
+        source = None if startup else ("liveness" if probes["liveness"] else None)
         if not startup and source is None:
+            # No startup or liveness probe: nothing restarts it while it starts (a readiness probe only marks it not
+            # ready). A startup probe would add restarts it does not have, and copying the readiness check would
+            # restart a container that is only slow to be ready (user decision, 2026-11-27).
             return None, refusal(
-                f"Container {name} of Deployment {dep['namespace']}/{dep['name']} has no liveness, readiness or startup "
-                "probe: no probe restarts it, so more time to start would change nothing, and this agent never makes "
-                "up a check for a new probe. Nothing was proposed."
+                f"Container {name} of Deployment {dep['namespace']}/{dep['name']} has no liveness or startup probe: no "
+                "probe restarts it while it starts, so more time to start would change nothing, and this agent never makes up "
+                "a check for a new probe. Nothing was proposed."
             )
         if source and not probes[source].get("handler"):
             return None, refusal(f"The {source} probe of container {name} has no check to copy. Nothing was proposed.")
@@ -145,8 +151,7 @@ class SetStartupProbe(DeploymentAction):
                 "level": "info",
                 "message": (
                     f"While starting, container {name} is restarted only after {_fmt(new_allowance)} without passing the "
-                    f"check (now: {_fmt(now) if now is not None else 'never, by a probe'}); after it starts, its liveness "
-                    "and readiness probes work as before."
+                    f"check (now: {_fmt(now)}); after it starts, its liveness and readiness probes work as before."
                 ),
             }
         )
@@ -211,13 +216,18 @@ class SetStartupProbe(DeploymentAction):
         period_value = change.get("period_seconds")
         threshold = period = None
         if threshold_value is not None:
-            if not policy.quote_in_prompt(change.get("failure_threshold_quote"), prompt, threshold_value):
+            threshold = extracted_int(threshold_value)
+            if threshold is None or not policy.quote_in_prompt(change.get("failure_threshold_quote"), prompt, threshold):
                 return None, None, None, refusal("failureThreshold was not stated in the request with a value. Nothing was proposed.")
-            threshold = int(threshold_value)
         if period_value is not None:
-            if not policy.quote_in_prompt(change.get("period_seconds_quote"), prompt, period_value):
+            period = extracted_int(period_value)
+            if period is None or not policy.quote_in_prompt(change.get("period_seconds_quote"), prompt, period):
                 return None, None, None, refusal("periodSeconds was not stated in the request with a value. Nothing was proposed.")
-            period = int(period_value)
+        if quote and policy.duration_is_added(quote, prompt):
+            return None, None, None, refusal(
+                f"\"{quote}\" is time to add, not how long the container may take to start. State the total time "
+                "(e.g. \"give it 10 minutes to start\"). Nothing was proposed."
+            )
         if quote and seconds is None:
             return None, None, None, refusal(
                 f"\"{quote}\" does not state one start time with a unit (e.g. \"10 minutes\", \"600s\"). Nothing was proposed."
@@ -260,8 +270,9 @@ class SetStartupProbe(DeploymentAction):
             container = next((c for c in containers if c.get("name") == action["container"]), None)
             copied = (container or {}).get(source)
             if container is None or views.probe_digest(copied) != action.get("check_digest"):
-                raise RuntimeError(
-                    f"the {source} check of container {action['container']} changed since the proposal, so it was not copied"
+                raise StepRefused(
+                    f"the {source} check of container {action['container']} changed since the proposal, so it was not "
+                    "copied. Nothing was changed."
                 )
             probe = {**views.probe_check(copied), "initialDelaySeconds": 0, "timeoutSeconds": (copied or {}).get("timeoutSeconds", 1), **probe}
         # Strategic merge: containers merge by name and the probe's fields merge one by one, so an existing
@@ -273,7 +284,10 @@ class SetStartupProbe(DeploymentAction):
                 resource="Deployment",
                 name=action["deployment"],
                 namespace=action.get("namespace"),
-                body={"spec": {"template": {"spec": {"containers": [{"name": action["container"], "startupProbe": probe}]}}}},
+                body=with_uid(
+                    {"spec": {"template": {"spec": {"containers": [{"name": action["container"], "startupProbe": probe}]}}}},
+                    action.get("deployment_uid"),
+                ),
                 patch_type="strategic",
             )
         ]
@@ -289,6 +303,7 @@ class SetStartupProbe(DeploymentAction):
             **{k: proposal.get(k) for k in ("action", "namespace", "deployment", "container", "copy_check_from", "check_digest", "timeout_seconds")},
             "failure_threshold": int(proposal["failure_threshold"]),
             "period_seconds": int(proposal["period_seconds"]),
+            "deployment_uid": (proposal.get("snapshot") or {}).get("deployment_uid"),
         }
 
     # ------------------------------------------------------------ approval-time checks

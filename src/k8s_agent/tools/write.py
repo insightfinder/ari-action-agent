@@ -17,6 +17,8 @@ other than patch; they are kept because the capability registry and its
 tests pin which capability holds which.)
 """
 
+from common.capabilities_base import StepRefused
+
 from .. import actions
 from ..actions.base import Operation
 from .client import PATCH_MERGE, PATCH_STRATEGIC, get_client, safe_error
@@ -36,7 +38,12 @@ async def _execute(kube, op: Operation, dry_run: bool) -> dict:
 async def _run(action: dict, dry_run: bool) -> dict:
     spec = actions.get(action.get("action"))
     kube = get_client()
-    operations = await spec.build_operations(kube, action)
+    try:
+        operations = await spec.build_operations(kube, action)
+    except StepRefused:
+        raise
+    except Exception as exc:  # noqa: BLE001 — surfaced as a clean, redacted error
+        raise RuntimeError(f"building the change failed: {safe_error(exc)}") from None
     summaries = []
     for op in operations:
         try:

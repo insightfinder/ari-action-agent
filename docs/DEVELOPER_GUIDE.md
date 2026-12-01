@@ -513,14 +513,18 @@ a request never carries cluster credentials.
 ### What it does
 
 - **Health checks** (read-only, never paused): Pod-level findings for a
-  Deployment, a namespace or the whole cluster — crash loops with the
-  previous container's termination reason (OOMKilled vs a failing probe),
+  Deployment, StatefulSet, DaemonSet, CronJob, node, a namespace or the
+  whole cluster — crash loops with the previous container's termination
+  reason and what killed it (OOMKilled, a startup or liveness probe),
   image pull failures, unschedulable pods, restarts, warning events, usage
   near limits — plus the gaps it could not check. Artifact: `health_report`.
+- **Listings** (read-only): any readable kind as a table, filtered,
+  sorted and capped in code. Artifact: `query_result`.
 - **Changes**, always proposed first and applied only after approval, to
-  Deployments only (StatefulSets, DaemonSets, CronJobs and nodes are read
-  only; protected namespaces and workloads are never changed, see
-  docs/K8S_AGENT_INTERFACE.md):
+  Deployments (StatefulSets, DaemonSets, CronJobs and nodes are read only;
+  protected namespaces and workloads are never changed, see
+  docs/K8S_AGENT_INTERFACE.md), plus growing a StatefulSet's claim-template
+  PVC (`expand_pvc`):
   - replica count of a Deployment that no autoscaler manages;
   - min and/or max of the KEDA ScaledObject or HPA that manages a
     Deployment — **only when the request names the autoscaler and the
@@ -529,6 +533,8 @@ a request never carries cluster credentials.
   - CPU and/or memory requests/limits of one container — **only the fields
     the request states values for** — in the template or in place on one
     running pod;
+  - more time for a container to start (`set_startup_probe`), with the
+    time stated in the request;
   - without a stated number, and only when the request's own words ask for
     it (decided in code): a rolling restart, deleting one pod (never the
     only ready one). Full list:
@@ -569,7 +575,7 @@ are `a2a-task:k8s`, `plan_task`, one `capability:<name>` per step (`check_health
 1. `message/send` "scale checkout to 5 replicas" → the task ends in
    `TASK_STATE_INPUT_REQUIRED` with a `pending_action` artifact: `id`,
    `action` (`scale_replicas` | `set_autoscaler_bounds` | `set_resources` |
-   `resize_pod` | `restart_rollout` | `delete_pod` | `expand_pvc`, see
+   `resize_pod` | `restart_rollout` | `delete_pod` | `expand_pvc` | `set_startup_probe`, see
    docs/K8S_AGENT_INTERFACE.md; a restart or pod delete, which takes no
    stated number, is proposed only when the request's own words ask for it;
    `expand_pvc` grows only a StatefulSet's claim-template PVC, to a size
@@ -589,8 +595,9 @@ are `a2a-task:k8s`, `plan_task`, one `capability:<name>` per step (`check_health
    autoscaler added or changed, a rollout since a proposed restart, a
    PVC's size or StorageClass, ...) it refuses and nothing is applied,
    unless the target already holds the approved values (a retried step
-   whose first attempt wrote them), in which case it skips the write and
-   verifies (`applied.changed_since_proposal` lists what differed). A
+   whose first attempt wrote them, as its field manager's ownership of
+   the fields shows), in which case it skips the write and verifies
+   (`applied.changed_since_proposal` lists what differed). A
    proposal older than `options.proposal_max_age_hours` (default 24, from
    the approving request's config; 0 turns it off) is refused the same
    way. It writes at most once and

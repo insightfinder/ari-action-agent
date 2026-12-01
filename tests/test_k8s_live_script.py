@@ -163,3 +163,37 @@ def test_a_restart_needs_no_port_forward_through_the_service_proxy(monkeypatch, 
     if proxied:
         with live._port_forward("insightfinder", "ari-k8s-api") as reached:
             assert reached == url.rstrip("/")
+
+
+
+# ---------------------------------------------------------------- the test cluster only
+
+
+@pytest.mark.parametrize("context", [None, "", "stg", "prod", "eks-fluxcd"])
+def test_kubectl_refuses_any_context_but_test(monkeypatch, context):
+    if context is None:
+        monkeypatch.delenv("KUBE_CONTEXT", raising=False)
+    else:
+        monkeypatch.setenv("KUBE_CONTEXT", context)
+    with pytest.raises(SystemExit, match="KUBE_CONTEXT must be 'test'"):
+        live._kubectl_cmd("get", "pods")
+
+
+def test_kubectl_always_names_the_test_context(monkeypatch):
+    monkeypatch.setenv("KUBE_CONTEXT", "test")
+    assert live._kubectl_cmd("-n", "x", "get", "pods")[:3] == ["kubectl", "--context", "test"]
+
+
+def test_every_kubectl_call_goes_through_the_pinned_command():
+    source = (ROOT / "scripts" / "k8s_agent_live_test.py").read_text()
+    assert source.count('"kubectl"') == 1  # only in _kubectl_cmd
+
+
+def test_main_refuses_before_any_scenario(monkeypatch):
+    monkeypatch.setenv("KUBE_CONTEXT", "stg")
+    monkeypatch.setattr("sys.argv", ["k8s_agent_live_test.py", "health"])
+    ran = []
+    monkeypatch.setitem(live.SCENARIOS, "health", lambda args: ran.append(1) or (True, ""))
+    with pytest.raises(SystemExit, match="KUBE_CONTEXT must be 'test'"):
+        live.main()
+    assert not ran

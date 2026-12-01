@@ -24,8 +24,9 @@ its risks and capacity estimate were read from a cluster that has moved on.
 The write happens at most once. A retried attempt (the worker restarted,
 or a read failed, after the patch landed) finds the cluster already at the
 approved values and skips straight to verification instead of refusing or
-writing again; a patch call that errored is judged the same way, by
-re-reading the target. On the first attempt nothing of this step's own can
+writing again. A write call that errored is judged by re-reading the target
+(`_after_write_error`): not in place, a delete is refused rather than retried;
+in place, its field owner decides as below. On the first attempt nothing of this step's own can
 have been written, so a target already holding the approved result (a pod
 already gone, replicas already at the number, a PVC already that size) was
 put there by someone else: refused, never reported as this agent's change
@@ -85,6 +86,8 @@ def _require_confirmed(ctx: StepContext) -> dict:
 
 
 def _proposed_at(proposal: dict) -> datetime | None:
+    if not proposal.get("created_at"):
+        return None
     try:
         return datetime.fromisoformat(str(proposal.get("created_at")).replace("Z", "+00:00"))
     except ValueError:
@@ -103,9 +106,16 @@ def _max_age_hours(ctx: StepContext) -> float | None:
 
 def _too_old(ctx: StepContext, proposal: dict) -> str | None:
     hours = _max_age_hours(ctx)
-    made = _proposed_at(proposal)
-    if hours is None or made is None:
+    if hours is None:
         return None
+    made = _proposed_at(proposal)
+    if made is None:
+        # Every proposal records when it was made; one whose time is missing or unreadable cannot be shown to be
+        # recent, so the age limit is not silently skipped.
+        return (
+            "apply_approved_change: this proposal does not say when it was made, so whether it is still recent "
+            "cannot be told. Nothing was changed. Ask again so a fresh proposal reflects the current state."
+        )
     if made.tzinfo is None:
         made = made.replace(tzinfo=timezone.utc)
     age = datetime.now(timezone.utc) - made
@@ -224,19 +234,9 @@ async def run(ctx: StepContext) -> dict:
         try:
             applied = await ctx.tool("patch_workload")(action)
         except Exception as exc:  # noqa: BLE001 — the API may have applied it before the call failed
-            state = await spec.load_state(ctx, target)
+            applied = await _after_write_error(ctx, spec, action, proposal, target, exc)
+            state = applied.pop("_state")
             dep = state.get("deployment") or dep
-            if not spec.at_target(action, state):
-                raise
-            # The API answered "not there" (404) or "not that object" (409, a uid precondition): this write did
-            # nothing; someone else got there between the re-check above and the write.
-            # Who set it, when that can be read: a failed read leaves the write's own error as the outcome below.
-            if (ctx.attempt == 1 and _NOT_THERE.search(str(exc))) or (await _writer(ctx, spec, action, proposal))[0] == "other":
-                raise StepRefused(
-                    f"apply_approved_change: {target['kind']} {namespace}/{target['name']} had already been changed "
-                    f"by someone else when this agent's write reached the API ({exc}). Nothing was changed by this agent."
-                ) from None
-            applied = {"applied_despite_error": f"{type(exc).__name__}: {exc}"}
 
     try:
         budget = (ctx.step_deadline_seconds or _DEFAULT_STEP_SECONDS) - _VERIFY_MARGIN_SECONDS
@@ -290,6 +290,56 @@ async def run(ctx: StepContext) -> dict:
         "executed_at": datetime.now(timezone.utc).isoformat(),
     }
     return finish({"action_result": action_result})
+
+
+async def _after_write_error(ctx: StepContext, spec, action: dict, proposal: dict, target: dict, exc: Exception) -> dict:
+    """What a write that raised did, from the target re-read after it: `applied` (with the re-read state under
+    `_state`) when the approved values are in place and nothing says someone else set them; otherwise the step
+    ends here.
+
+    - Not in place: the write did not land. A spec that can be retried before its write re-raises (a retry finds
+      the same state and writes, or reads who set it). One that leaves no owner to read (a delete) is refused:
+      a retry finding the pod gone could not tell this agent's delete from someone else's.
+    - In place after "not there" (404) or "not that object" (409, a uid precondition) on the first attempt, or
+      with the fields owned by another manager: someone else got there between the re-check and the write.
+    - In place with no owner on record for a field this write sets: undecidable, refused as the retry path
+      refuses it.
+    - In place, owned by this agent (or nothing records an owner, a delete, or the owners could not be read):
+      the write's own error is kept beside the outcome (`applied_despite_error`)."""
+    ref = f"{target['kind']} {target['namespace']}/{target['name']}"
+    try:
+        state = await spec.load_state(ctx, target)
+    except Exception as reread:  # noqa: BLE001
+        if spec.retry_before_write:
+            raise exc from None
+        raise StepRefused(
+            f"apply_approved_change: the {ref} write failed ({exc}) and what it did could not be read afterwards "
+            f"({type(reread).__name__}: {reread}). It is not retried: a retry could not tell this agent's own work "
+            "from someone else's. Check the object before asking again."
+        ) from None
+    if not spec.at_target(action, state):
+        if spec.retry_before_write:
+            raise exc
+        raise StepRefused(
+            f"apply_approved_change: the {ref} write failed ({exc}) and the object was still as it was right after. "
+            "It is not retried: a retry could not tell this agent's own work from someone else's. Ask again."
+        ) from None
+    if ctx.attempt == 1 and _NOT_THERE.search(str(exc)):
+        writer = "other"
+    else:
+        writer = (await _writer(ctx, spec, action, proposal))[0]
+    if writer == "other":
+        raise StepRefused(
+            f"apply_approved_change: {ref} had already been changed by someone else when this agent's write "
+            f"reached the API ({exc}). Nothing was changed by this agent."
+        ) from None
+    if writer == "unknown":
+        raise StepRefused(
+            f"apply_approved_change: the {ref} write failed ({exc}); the object now holds what was approved, but the "
+            "cluster records no field manager for it, so this agent cannot tell its own write from someone else's "
+            "and does not report it as applied. Check the object before asking again."
+        ) from None
+    return {"applied_despite_error": f"{type(exc).__name__}: {exc}", "_state": state}
 
 
 async def _writer(ctx: StepContext, spec, action: dict, proposal: dict) -> tuple[str | None, str | None]:

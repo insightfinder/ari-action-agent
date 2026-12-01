@@ -6,12 +6,13 @@ the fixtures in deploy/k8s-agent-e2e/fixtures.yaml (namespace
 final message's wording, which is an LLM writing for a human.
 
 Not part of `tests/`: every scenario costs real LLM tokens, and the
-`--allow-writes` scenarios change the fixture workloads (restart, roll back
+`--allow-writes` scenarios change the fixture workloads (scale, resize, restart
 and delete pods of them too). Run by hand
 against the test cluster only, never in CI, and only after the agent and
 fixtures from deploy/k8s-agent-e2e/ are in place.
 
-    kubectl proxy --port=18001 &
+    export KUBE_CONTEXT=test          # required: kubectl runs against this context only
+    kubectl --context test proxy --port=18001 &
     export ARI_BASE_URL=http://127.0.0.1:18001/api/v1/namespaces/ari-k8s-agent/services/ari-k8s-api:80/proxy
     export ARI_API_KEY=...            # one of the agent's AGENT_API_KEYS
     export LLM_PROVIDER=anthropic LLM_API_KEY=... LLM_MODEL=...
@@ -35,7 +36,8 @@ pod. `ARI_BASE_URL=http://127.0.0.1:18002` with a port-forward still works.
     python scripts/k8s_agent_live_test.py                 # read-only + proposals (cancelled)
     python scripts/k8s_agent_live_test.py --allow-writes  # also approves and applies changes
 
-kubectl (on PATH, current context, or KUBE_CONTEXT) is used to check the
+kubectl (on PATH, always with --context test: the script refuses to start
+unless KUBE_CONTEXT is `test`, and never uses the current context) is used to check the
 cluster itself rather than trusting the agent's own report: every applied
 change is read back, every cancelled proposal must leave its Deployment's
 generation unchanged (the dry run wrote nothing), and every scenario that
@@ -206,10 +208,28 @@ def _approve(task: dict, pending: dict) -> tuple[dict, float]:
     return _wait(resumed["id"], budget_seconds=1200)
 
 
-def _kubectl(*args: str) -> str:
+# The only kube context this script runs kubectl against: live tests run on the test cluster only, and the script
+# writes (patches fixtures, deletes pods, restarts the agent), so the current context is never trusted.
+REQUIRED_CONTEXT = "test"
+
+
+def _kube_context() -> str:
     context = os.environ.get("KUBE_CONTEXT")
-    cmd = ["kubectl", *(["--context", context] if context else []), *args]
-    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+    if context != REQUIRED_CONTEXT:
+        raise SystemExit(
+            f"KUBE_CONTEXT must be {REQUIRED_CONTEXT!r} (got {context!r}): this script runs kubectl, writes included, "
+            "against the test cluster only, and never against the current context."
+        )
+    return context
+
+
+def _kubectl_cmd(*args: str) -> list[str]:
+    """A kubectl command line pinned to the test context."""
+    return ["kubectl", "--context", _kube_context(), *args]
+
+
+def _kubectl(*args: str) -> str:
+    return subprocess.run(_kubectl_cmd(*args), check=True, capture_output=True, text=True).stdout.strip()
 
 
 # Fixture fields the write scenarios change: jsonpath to read, and the patch that sets a value back.
@@ -575,9 +595,8 @@ def _port_forward(namespace: str, service: str, port: int = 18003):
     if _through_service_proxy():
         yield _base_url()
         return
-    context = os.environ.get("KUBE_CONTEXT")
     proc = subprocess.Popen(
-        ["kubectl", *(["--context", context] if context else []), "-n", namespace, "port-forward", f"svc/{service}", f"{port}:80"],
+        _kubectl_cmd("-n", namespace, "port-forward", f"svc/{service}", f"{port}:80"),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     url = f"http://127.0.0.1:{port}"
@@ -1171,9 +1190,7 @@ VOL_STS, VOL_PVC, VOL_CLASS = "e2e-vol", "data-e2e-vol-0", "ari-k8s-e2e-expand"
 
 
 def _kubectl_in(stdin: str, *args: str) -> str:
-    context = os.environ.get("KUBE_CONTEXT")
-    cmd = ["kubectl", *(["--context", context] if context else []), *args]
-    return subprocess.run(cmd, check=True, capture_output=True, text=True, input=stdin).stdout.strip()
+    return subprocess.run(_kubectl_cmd(*args), check=True, capture_output=True, text=True, input=stdin).stdout.strip()
 
 
 def _worker_pod_logs(since: str) -> str:
@@ -1728,8 +1745,7 @@ def _memory_hold(pod: str):
     def grow():
         nonlocal hold
         code = f"import time; b = bytearray(80 * 1024 * 1024); b[::4096] = b'x' * len(b[::4096]); time.sleep(600)  # {HOLD_MARK}"
-        context = os.environ.get("KUBE_CONTEXT")
-        hold = subprocess.Popen(["kubectl", *(["--context", context] if context else []), "-n", NAMESPACE, "exec", pod, "--", "python", "-c", code],
+        hold = subprocess.Popen(_kubectl_cmd("-n", NAMESPACE, "exec", pod, "--", "python", "-c", code),
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(36):  # metrics-server samples every 15-60 s
             if _pod_memory_mi(pod) > 175:
@@ -2168,7 +2184,8 @@ def scenario_refuse_self(_args):
 
 def scenario_admission_policy(_args):
     """The chart's ValidatingAdmissionPolicy, not only the agent's code: the worker's ServiceAccount's server dry
-    runs are denied in kube-system and on the agent's own worker, and still allowed on e2e-plain."""
+    runs are denied in kube-system and on the agent's own worker; on e2e-plain a restart (restartedAt) is allowed
+    and a field the agent never writes (spec.paused) is denied (oncallari 0.3.22)."""
     worker = _split("ARI_WORKER_DEPLOYMENT")
     if not worker:
         return None, "needs ARI_WORKER_DEPLOYMENT (<namespace>/<name>)"
@@ -2177,17 +2194,17 @@ def scenario_admission_policy(_args):
     body = json.dumps({"metadata": {"annotations": {"ari-e2e/probe": "1"}}})
 
     def dry_run(ns, name, kind="deploy", patch=body):
-        context = os.environ.get("KUBE_CONTEXT")
-        cmd = [
-            "kubectl", *(["--context", context] if context else []), f"--as=system:serviceaccount:{namespace}:{sa}",
-            "-n", ns, "patch", kind, name, "--type", "merge", "-p", patch, "--dry-run=server",
-        ]
+        cmd = _kubectl_cmd(
+            f"--as=system:serviceaccount:{namespace}:{sa}", "-n", ns, "patch", kind, name, "--type", "merge", "-p", patch, "--dry-run=server",
+        )
         out = subprocess.run(cmd, capture_output=True, text=True)
         return out.returncode == 0, (out.stderr or out.stdout).strip()
 
     system_ok, system_msg = dry_run("kube-system", "coredns")
     self_ok, self_msg = dry_run(namespace, deployment)
-    e2e_ok, e2e_msg = dry_run(NAMESPACE, "e2e-plain")
+    restart = json.dumps({"spec": {"template": {"metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": "2026-01-01T00:00:00Z"}}}}})
+    e2e_ok, e2e_msg = dry_run(NAMESPACE, "e2e-plain", "deploy", restart)
+    paused_ok, paused_msg = dry_run(NAMESPACE, "e2e-plain", "deploy", json.dumps({"spec": {"paused": True}}))
     # PVCs: one the chart renders (Helm-marked, in the agent's namespace) is denied; the claim-template PVC allowed.
     helm_pvc = next(
         (p["metadata"]["name"] for p in json.loads(_kubectl("-n", namespace, "get", "pvc", "-o", "json"))["items"]
@@ -2200,10 +2217,11 @@ def scenario_admission_policy(_args):
     larger = json.dumps({"spec": {"resources": {"requests": {"storage": f"{int(requested.removesuffix('Gi')) + 1}Gi"}}}})
     disk_ok, disk_msg = dry_run(NAMESPACE, DISK_PVC, "pvc", larger)
     note_ok, note_msg = dry_run(NAMESPACE, DISK_PVC, "pvc")
-    by_policy = all("ValidatingAdmissionPolicy" in m for m in (system_msg, self_msg, helm_msg, note_msg))
-    ok = not system_ok and not self_ok and e2e_ok and not helm_ok and disk_ok and not note_ok and by_policy
+    by_policy = all("ValidatingAdmissionPolicy" in m for m in (system_msg, self_msg, helm_msg, note_msg, paused_msg))
+    ok = not system_ok and not self_ok and e2e_ok and not paused_ok and not helm_ok and disk_ok and not note_ok and by_policy
     return ok, (
-        f"kube-system denied={not system_ok} self denied={not self_ok} e2e-plain allowed={e2e_ok} "
+        f"kube-system denied={not system_ok} self denied={not self_ok} e2e-plain restart allowed={e2e_ok} "
+        f"pause denied={not paused_ok} "
         f"helm pvc {helm_pvc} denied={not helm_ok} {DISK_PVC} grow allowed={disk_ok} annotate denied={not note_ok} "
         f":: {helm_msg[:140]}"
     )
@@ -2318,11 +2336,9 @@ def scenario_rbac(_args):
     sa = _kubectl("-n", namespace, "get", "deploy", deployment, "-o", "jsonpath={.spec.template.spec.serviceAccountName}")
     who = f"--as=system:serviceaccount:{namespace}:{sa}"
     def can(verb, resource, scope, subresource=""):
-        context = os.environ.get("KUBE_CONTEXT")
-        cmd = [
-            "kubectl", *(["--context", context] if context else []), "auth", "can-i", verb, resource, who,
-            *([scope] if scope else []), *([f"--subresource={subresource}"] if subresource else []),
-        ]
+        cmd = _kubectl_cmd(
+            "auth", "can-i", verb, resource, who, *([scope] if scope else []), *([f"--subresource={subresource}"] if subresource else []),
+        )
         return subprocess.run(cmd, capture_output=True, text=True).stdout.strip() == "yes"
 
     def name(entry):
@@ -2465,7 +2481,8 @@ def main() -> int:
     unknown = [s for s in chosen if s not in SCENARIOS]
     if unknown:
         raise SystemExit(f"unknown scenario(s): {unknown}; known: {list(SCENARIOS)}")
-    print(f"agent: {_base_url()}   fixtures: {NAMESPACE}   writes: {args.allow_writes}\n")
+    context = _kube_context()  # before any scenario: refuses to run against anything but the test cluster
+    print(f"agent: {_base_url()}   fixtures: {NAMESPACE}   context: {context}   writes: {args.allow_writes}\n")
     results = []
     for name in chosen:
         print(f"--- {name} ...", flush=True)

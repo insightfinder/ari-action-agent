@@ -47,6 +47,13 @@ def artifact_int(value):
     return int(value) if isinstance(value, float) and value == int(value) else value
 
 
+def with_uid(body: dict, uid: str | None) -> dict:
+    """A patch body that the API server applies only to the object with `uid` (`metadata.uid` is immutable, so a
+    Deployment deleted and made again since the approval re-check rejects it). Unchanged without a uid: the dry
+    run at proposal time, and proposals made before the uid was recorded."""
+    return {"metadata": {"uid": uid}, **body} if uid else body
+
+
 def target_of(action: dict) -> dict:
     """`{kind, namespace, name}` of the object a proposal is about. Proposals made before `target` existed
     (an approval can arrive hours later, across a deploy) carry only `namespace` and `deployment`."""

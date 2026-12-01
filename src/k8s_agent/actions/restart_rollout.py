@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from ..stepkit import refusal
 from ..tools import policy
 from ..tools.views import RESTARTED_AT
-from .base import ActionSpec, Operation
+from .base import ActionSpec, Operation, with_uid
 
 
 def rollout_blocked(w: dict, what: str) -> str | None:
@@ -120,7 +120,7 @@ class RestartRollout(ActionSpec):
                 resource=action.get("workload_kind") or "Deployment",
                 name=action["workload"],
                 namespace=action.get("namespace"),
-                body={"spec": {"template": {"metadata": {"annotations": {RESTARTED_AT: action["restarted_at"]}}}}},
+                body=with_uid({"spec": {"template": {"metadata": {"annotations": {RESTARTED_AT: action["restarted_at"]}}}}}, action.get("uid")),
                 patch_type="merge",
             )
         ]
@@ -133,6 +133,7 @@ class RestartRollout(ActionSpec):
         return {
             **{k: proposal.get(k) for k in ("action", "namespace", "deployment", "workload", "restarted_at")},
             "workload_kind": proposal.get("workload_kind") or "Deployment",
+            "uid": (proposal.get("snapshot") or {}).get("uid"),
         }
 
     # ------------------------------------------------------------ approval-time checks

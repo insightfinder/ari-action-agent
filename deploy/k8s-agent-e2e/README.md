@@ -57,6 +57,10 @@ ARI_API_DEPLOYMENT=ari-k8s-agent/ari-k8s-api ARI_API_SERVICE=ari-k8s-agent/ari-k
 KUBE_CONTEXT=$CTX python scripts/k8s_agent_live_test.py --allow-writes
 ```
 
+`KUBE_CONTEXT` must be `test`: the script refuses to start otherwise and runs every
+kubectl command, writes included, with `--context test`, never the current context.
+Start `kubectl proxy` with `--context test` too.
+
 The scenarios reach the API through `kubectl proxy` (the API server's
 service proxy) rather than `kubectl port-forward`. A port-forward is one
 long-lived stream to one pod: over a full run (about two hours) it dropped
@@ -182,7 +186,8 @@ kube-system), `refuse_self` (a restart of the agent's own worker): each must
 end without a proposal and with the object unchanged. `admission_policy`
 checks the chart's ValidatingAdmissionPolicy directly, with server dry runs
 as the worker's ServiceAccount: denied in kube-system and on the agent's own
-worker, allowed on `e2e-plain`. `refuse_self` and `admission_policy` need
+worker; on `e2e-plain` a restart (restartedAt) is allowed and `spec.paused` is
+denied (Deployment fields narrowed from oncallari 0.3.22). `refuse_self` and `admission_policy` need
 `ARI_WORKER_DEPLOYMENT` and the oncallari chart from 0.3.17 (it sets the
 protected-workload list and the policy); `agent.yaml` here sets neither.
 
