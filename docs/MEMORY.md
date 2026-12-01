@@ -7607,5 +7607,11 @@ Verified: suite on 3.12 1660 passed, 6 skipped, 2 failed (the known a2a test-ord
 tests run against HEAD's code fail (policy, probe kills, client, live script, capabilities, query, startup probe,
 and the write-path ones: failed or hung writing; the four that pass on HEAD cover existing behaviour).
 Re-run 2026-12-01 before commit, fresh 3.12 env with all extras: 1723 passed, 3 skipped, 0 failed.
+2026-12-01, after a security review of the chart commit: 0.3.22 still let the ServiceAccount write any startupProbe,
+so an exec check could run a command of its choosing in the container. The policy now requires a startupProbe's
+check (exec/httpGet/tcpSocket/grpc) to equal the one it had, or the container's livenessProbe check when the probe
+is added (what set_startup_probe copies); only timing fields may differ. kind v1.37.3, server dry runs as the SA:
+13/13 (copying liveness allowed; another command, httpGet over an exec liveness, a changed existing check, a probe
+without liveness denied; timing, replicas, restartedAt, resources allowed; image, liveness, paused denied).
 Not verified: no image built or deployed, no live run on test, chart 0.3.22 not installed on test (needs the user's
 OK and a test-fluxcd bump).
