@@ -189,3 +189,16 @@ async def test_custom_kind_from_a_crd(kube):
     kind = catalog.custom("cert-manager.io", "v1", "certificates", "Certificate", True)
     await kube_.list(kind, "shop")
     assert t.calls[0]["path"] == "/apis/cert-manager.io/v1/namespaces/shop/certificates"
+
+
+
+async def test_a_list_cut_at_its_cap_says_it_is_incomplete(kube):
+    kube_, t = kube
+    t.responses = [
+        (200, {"items": [{"n": 1}, {"n": 2}], "metadata": {"continue": "tok-1"}}),
+        (200, {"items": [{"n": 3}], "metadata": {}}),
+    ]
+    capped = await kube_.list("Pod", "shop", max_items=2)
+    assert capped == [{"n": 1}, {"n": 2}] and capped.incomplete is True
+    whole = await kube_.list("Pod", "shop", max_items=2)
+    assert whole == [{"n": 3}] and whole.incomplete is False

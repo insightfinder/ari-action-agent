@@ -6,7 +6,7 @@ import math
 
 from ..stepkit import refusal
 from ..tools import capacity, governance, ownership, policy, quantities
-from .base import DeploymentAction, Operation
+from .base import DeploymentAction, Operation, with_uid
 from .restart_rollout import rollout_effects
 
 _FIELDS = (("requests", "cpu"), ("requests", "memory"), ("limits", "cpu"), ("limits", "memory"))
@@ -67,7 +67,10 @@ class SetResources(DeploymentAction):
                 resource="Deployment",
                 name=action["deployment"],
                 namespace=action.get("namespace"),
-                body={"spec": {"template": {"spec": {"containers": [{"name": action["container"], "resources": resources}]}}}},
+                body=with_uid(
+                    {"spec": {"template": {"spec": {"containers": [{"name": action["container"], "resources": resources}]}}}},
+                    action.get("deployment_uid"),
+                ),
                 patch_type="strategic",
             )
         ]
@@ -90,6 +93,7 @@ class SetResources(DeploymentAction):
             **{k: proposal.get(k) for k in ("action", "namespace", "deployment")},
             "container": proposal["container"],
             "resources": proposal["resources"],
+            "deployment_uid": (proposal.get("snapshot") or {}).get("deployment_uid"),
         }
 
     def drift(self, proposal, state):
@@ -152,14 +156,17 @@ def pick_container(change: dict, names) -> tuple[str | None, dict | None]:
 def requested_values(ctx, change: dict) -> tuple[dict | None, dict | None]:
     """`{(side, resource): units}` for every CPU/memory field the request states with a quoted value, or a
     refusal. Shared by `set_resources` and `resize_pod`, so both accept exactly the same requests."""
-    requested_raw = change.get("resources") or {}
+    requested_raw = change.get("resources") if isinstance(change.get("resources"), dict) else {}
     requested: dict = {}
     for side, resource in _FIELDS:
-        entry = (requested_raw.get(side) or {}).get(resource)
-        if not entry:
+        values = requested_raw.get(side)
+        entry = values.get(resource) if isinstance(values, dict) else None
+        if entry is None or entry == "" or entry == {}:
             continue
-        if isinstance(entry, str):
-            entry = {"value": entry, "quote": None}
+        if isinstance(entry, (str, int, float)) and not isinstance(entry, bool):
+            entry = {"value": str(entry), "quote": None}  # a bare value has no quote: refused below
+        if not isinstance(entry, dict):
+            return None, refusal(f"{resource} {side} was not given as a value; nothing was proposed.")
         problem = quantities.memory_request_problem(entry.get("value")) if resource == "memory" else None
         if problem:
             return None, refusal(f"{resource} {side}: {problem}")
@@ -318,6 +325,17 @@ def decrease_drift(container: str, before: dict | None, resources: dict, usage: 
     return f"usage changed: {refused.removesuffix(' Nothing was proposed.')}" if refused else None
 
 
+def _current_units(current: dict, side: str, resource: str) -> int | None:
+    """The container's current value of one field in units (a request left out defaults to the limit), or None."""
+    value = (current.get(side) or {}).get(resource)
+    if value is None and side == "requests":
+        value = (current.get("limits") or {}).get(resource)
+    try:
+        return quantities.to_units(resource, value) if value is not None else None
+    except (ValueError, TypeError):
+        return None
+
+
 def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None):
     containers = {c["name"]: c for c in dep["template"]["containers"]}
     name, refused = pick_container(change, containers)
@@ -349,6 +367,15 @@ def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None):
             final = int(final)
         else:
             final = quantities.floor_memory_to_mi(final) if final != amount else final
+        now = _current_units(containers[name]["resources"], side, resource)
+        if final < amount and now is not None and final <= now:
+            # Capped at or below what the container has: a request to raise it must not become a decrease.
+            return None, refusal(
+                f"{side}.{resource} {quantities.format_units(resource, amount)} does not fit: the largest eligible node "
+                f"({cap[resource]['node']}) can give container {name} at most {quantities.format_units(resource, limit)}, "
+                f"which is not more than its current {side}.{resource} ({quantities.format_units(resource, now)}). "
+                "Nothing was proposed."
+            )
         if final < amount:
             clamped.append(
                 {

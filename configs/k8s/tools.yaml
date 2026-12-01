@@ -75,6 +75,10 @@ tools:
     module: k8s_agent.tools.read
     function: get_field_owners
 
+  get_replicaset_controller:  # {kind, name} of the controller owning a ReplicaSet (a pod's Deployment)
+    module: k8s_agent.tools.read
+    function: get_replicaset_controller
+
   get_resize_support:   # discovery (/api/v1 pods/resize) and /version, read live
     module: k8s_agent.tools.read
     function: get_resize_support

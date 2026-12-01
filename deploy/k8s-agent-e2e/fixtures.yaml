@@ -497,8 +497,8 @@ spec:
             requests: {cpu: 5m, memory: 8Mi}
             limits: {cpu: 20m, memory: 16Mi}
 ---
-# A CronJob that fires only once a year, for suspend and resume. Its Job (should
-# it ever run) prints one line and exits.
+# A CronJob that fires only once a year, for the read-only CronJob checks (health,
+# refusals). Its Job (should it ever run) prints one line and exits.
 apiVersion: batch/v1
 kind: CronJob
 metadata: {name: e2e-cron, namespace: ari-k8s-e2e}

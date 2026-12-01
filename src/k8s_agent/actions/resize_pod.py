@@ -152,14 +152,15 @@ class ResizePod(ActionSpec):
     async def load_state(self, ctx, target):
         pod = await ctx.tool("get_pod")(target["namespace"], target["name"])
         support = await ctx.tool("get_resize_support")()
-        dep = node = None
+        dep = node = held_by = None
         if pod:
-            owner = governance.deployment_of(pod)
+            # The ReplicaSet's own controller, not its name, says whose pod it is.
+            owner, held_by = await governance.confirmed_deployment_of(ctx, pod)
             if owner:
                 dep = await ctx.tool("get_deployment")(target["namespace"], owner)
             node = next((n for n in await ctx.tool("list_nodes")() if n.get("name") == pod.get("node_name")), None)
         usage = await own_pod_usage(ctx, target["namespace"], [f"{target['namespace']}/{target['name']}"]) if pod else None
-        return {"pod": pod, "deployment": dep, "node": node, "support": support, "usage": usage}
+        return {"pod": pod, "deployment": dep, "held_by": held_by, "node": node, "support": support, "usage": usage}
 
     def target(self, action):
         return {"kind": "Pod", "namespace": action.get("namespace"), "name": action.get("pod")}
@@ -171,6 +172,11 @@ class ResizePod(ActionSpec):
         dep = state.get("deployment") or {}
         if pod is None:
             return None, refusal("The pod no longer exists; ask again.")
+        if not state.get("deployment"):
+            return None, refusal(
+                f"Pod {pod['namespace']}/{pod['name']} is not a Deployment's pod (owner: {state.get('held_by') or 'none'}); "
+                "this agent resizes only pods a Deployment manages. Nothing was proposed."
+            )
         unsupported = support_problem(support, node)
         if unsupported:
             return None, refusal(
@@ -203,8 +209,7 @@ class ResizePod(ActionSpec):
                 "to the running process without a restart, which a process that sizes its heap at start (a JVM with "
                 "-XX:MaxRAMPercentage, for example) never uses, and a lowered limit can OOM-kill it. Memory is "
                 "resized in place only for containers whose memory resizePolicy is RestartContainer. Ask for the "
-                "Deployment's memory to be changed instead (that rolls its pods), or set the resizePolicy in the "
-                "pod template first.",
+                "Deployment's memory to be changed instead (that rolls its pods).",
                 resize_policy=resize_policy,
             )
 
@@ -374,6 +379,12 @@ class ResizePod(ActionSpec):
         changes = []
         if pod.get("uid") != snapshot.get("pod_uid"):
             changes.append(f"pod {name} was replaced (new uid)")
+        owner = (state.get("deployment") or {}).get("name")
+        if owner != proposal.get("deployment"):
+            changes.append(
+                f"pod {name} no longer belongs to Deployment {proposal.get('deployment')} "
+                f"(now: {state.get('held_by') or ('Deployment ' + owner if owner else 'no Deployment')})"
+            )
         if (pod.get("resize_policy") or {}) != (snapshot.get("resize_policy") or {}):
             changes.append("the container resizePolicy changed since the proposal")
         container = proposal.get("container")

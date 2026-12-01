@@ -5,6 +5,8 @@ that ignores SIGTERM ended `Error` / 137, a liveness-probe kill of one that exit
 `Completed` / 0, and both left a Normal `Killing` event "Container app failed <kind> probe, will be restarted".
 """
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from k8s_agent.capabilities import check_health
@@ -17,9 +19,15 @@ STARTUP = {"startupProbe": {"tcpSocket": {"port": 8080}, "periodSeconds": 5, "fa
 LIVENESS = {"livenessProbe": {"exec": {"command": ["sh", "-c", "check --password=s3cret"]}, "initialDelaySeconds": 5, "periodSeconds": 5, "failureThreshold": 2}}
 
 
-def _terminated(reason, exit_code, ran_seconds=17):
-    return {"terminated": {"reason": reason, "exitCode": exit_code, "startedAt": "2026-11-27T06:38:31Z",
-                           "finishedAt": f"2026-11-27T06:38:{31 + ran_seconds}Z" if ran_seconds < 29 else "2026-11-27T07:38:31Z"}}
+def _terminated(reason, exit_code, ran_seconds=17, finished_minutes_ago=1):
+    """A last run that ended when `_kill`'s event was seen (a minute ago), after `ran_seconds`."""
+    finished = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=finished_minutes_ago)
+    started = finished - timedelta(seconds=ran_seconds)
+    return {"terminated": {"reason": reason, "exitCode": exit_code, "startedAt": _z(started), "finishedAt": _z(finished)}}
+
+
+def _z(at):
+    return at.isoformat().replace("+00:00", "Z")
 
 
 def _pod(name, last, *, state=None, restarts=4, probes=None):
@@ -260,3 +268,20 @@ def test_oom_after_hours_looks_like_a_leak_but_still_has_a_value():
     s = _oom_after(5 * 3600)["suggestion"]
     assert s["pattern"] == "long_run" and s["to"] == "2Gi"
     assert "ran 300 min before being killed" in s["note"] and "only delays the next OOM kill" in s["note"]
+
+
+
+def test_a_probe_kill_of_an_earlier_run_is_not_this_runs_cause():
+    # The last run crashed on its own (exit 1) 50 minutes after an earlier run was killed by its liveness probe.
+    pod = _pod("p6", _terminated("Error", 1, ran_seconds=530), probes=LIVENESS)
+    old_kill = {**_kill("p6", "liveness"), "last_seen": fx.iso(53)}
+    [finding] = health_rules.pod_findings(pod, [old_kill])
+    assert finding["reason"] == "CrashLoopBackOff (Error)" and "killed_by" not in finding
+
+
+def test_a_probe_kill_of_an_earlier_pod_of_the_same_name_is_not_this_runs_cause():
+    # A StatefulSet's web-0 replaced 20 minutes ago: the old pod's kill event names the same pod and container.
+    pod = _pod("web-0", _terminated("Error", 137, ran_seconds=12), probes=STARTUP)
+    old_kill = {**_kill("web-0", "startup"), "last_seen": fx.iso(20)}
+    [finding] = health_rules.pod_findings(pod, [old_kill])
+    assert finding["killed_by"] == "not_recorded"

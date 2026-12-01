@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 from common.capabilities_base import StepContext
 
-from ..stepkit import finish, options, resolved_target, untrusted_block
+from ..stepkit import cluster_message, finish, options, resolved_target, untrusted_block
 from ..tools import capacity, governance, health_rules, policy, quantities
 
 _FINDINGS_LIMIT = {"deployment": 40, "workload": 40, "node": 40, "namespace": 40, "cluster": 30}
@@ -34,7 +34,7 @@ def _event_digest(events: list[dict], limit: int) -> list[dict]:
                 "object": f"{involved.get('kind')}/{involved.get('namespace')}/{involved.get('name')}",
                 "count": 0,
                 "last_seen": e.get("last_seen"),
-                "message": e.get("message"),
+                "message": cluster_message(e.get("message")),
             },
         )
         entry["count"] += e.get("count") or 1
@@ -212,6 +212,8 @@ async def run(ctx: StepContext) -> dict:
     else:
         deployments = await ctx.tool("list_deployment_views")(namespace)
         pods = await ctx.tool("list_pods")(namespace)
+    if getattr(pods, "incomplete", False):
+        gaps.append(f"more pods than one listing reads: only the first {len(pods)} were checked")
 
     try:
         events = await ctx.tool("list_events")(namespace)

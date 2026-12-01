@@ -94,8 +94,15 @@ async def test_a_namespace_the_request_does_not_name_is_not_applied(shop):
     assert t["query"]["all_namespaces"] is True and any("namespace 'shop'" in i for i in t["ignored"])
 
 
-async def test_the_callers_namespace_param_is_used_and_said(shop):
+async def test_a_planner_namespace_the_request_does_not_name_is_not_applied(shop):
+    # The planner's param is a model's reading of the request, not the caller's choice (review, 2026-11-27).
     result = await _run("list all pods with their memory limits", {"kind": "Container"}, params={"namespace": "shop"})
+    t = result["table"]
+    assert t["query"]["all_namespaces"] is True and any("namespace 'shop'" in i for i in t["ignored"])
+
+
+async def test_a_planner_namespace_the_request_names_is_used(shop):
+    result = await _run("list all pods in shop with their memory limits", {"kind": "Container"}, params={"namespace": "shop"})
     assert result["table"]["query"]["namespace"] == "shop"
 
 
@@ -201,3 +208,41 @@ async def test_a_listing_plan_keeps_query_resources_alone():
     plan = Plan(steps=[Step(capability="query_resources", params={"namespace": "insightfinder"})])
     steps = k8s_meta._keep_plans_safe(plan, {})
     assert [s.capability for s in steps] == ["query_resources"]
+
+
+
+async def test_a_filter_value_must_stand_on_its_own_in_the_request(shop):
+    result = await _run("list the running pods", {"kind": "Pod", "filters": [{"column": "phase", "op": "contains", "value": "in"}]})
+    t = result["table"]
+    assert t["query"]["filters"] == [] and any("filter phase contains 'in'" in i for i in t["ignored"])
+
+
+async def test_a_limit_must_stand_on_its_own_in_the_request(shop):
+    result = await _run("show the top 50 pods", {"kind": "Pod", "limit": 5})
+    assert result["table"]["query"]["limit"] == 200 and any("limit 5" in i for i in result["table"]["ignored"])
+
+
+
+async def test_a_listing_the_api_cut_short_is_a_gap_not_a_complete_table(shop, monkeypatch):
+    from k8s_agent.tools import client, read
+
+    real = read.list_views
+
+    async def capped(kind, namespace=None, label_selector=None):
+        views = client.Listing(await real(kind, namespace, label_selector))
+        views.incomplete = True
+        return views
+
+    monkeypatch.setattr(read, "list_views", capped)
+    t = (await _run("list all pods", {"kind": "Pod"}))["table"]
+    assert t["truncated"] is True and any("more Pod objects than one listing reads" in g for g in t["gaps"])
+
+
+
+async def test_an_event_message_column_is_cluster_text(shop):
+    shop.objects["Event"] = [fx.event("BackOff", "checkout-1", "Back-off restarting failed container")]
+    t = (await _run("list all events", {"kind": "Event"}))["table"]
+    types = dict(zip(t["columns"], t["column_types"]))
+    assert types["message"] == "cluster_text"
+    # Left as written: a table shows it; the type says it is untrusted.
+    assert t["rows"][0][t["columns"].index("message")] == "Back-off restarting failed container"

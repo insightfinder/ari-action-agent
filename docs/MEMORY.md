@@ -6935,3 +6935,101 @@ fixtures during its rollout (the agent's revert detection was right); rerun foll
   turns. Four mcp-service rows added from the ARI chat e2e (reply mapped to confirm/cancel in code, artifact
   JSON shown after approve, unanswered proposals left paused, "cancelled" text after a wait ran out), taken
   from the temporary test patch (never committed). Documentation only.
+- PM doc "ARI Kubernetes agent: what you can ask" (Claude Docs, rev 29) brought up to date: new question row (why a
+  service keeps restarting) and a paragraph on what stopped it (out of memory with the 2x suggestion and the
+  over-an-hour leak note, or a startup/liveness check with how long it allows); new change row "More time to start"
+  (startup probe, at most 1 hour, other checks never changed); the Helm/Flux disk refusal says its size is set in
+  Git; "What it does not do" adds exec/port-forward, liveness/readiness changes, less time to start or more than
+  an hour, and several changes under one approval; "Good to know" adds that a refusal says why.
+  Then, in the same single doc (user: one doc, not split into tabs; a second tab was made and folded back in): "How
+  to ask" (target + namespace, "on system X" in ARI chat, exact values, approve/reject); the questions table is now
+  16 scenarios with prompt and example answer; under the change table, 19 scenario prompts with example
+  proposals; a worked example (OOM -> suggested request -> proposal -> approve -> verified); "What it does not do"
+  gives a refused prompt per item, then 31 refused prompts with example replies. Scenarios are those run on test
+  (e2e script and chat e2e); names and numbers in the examples are illustrations.
+  The doc describes the capabilities from outside, with no particular caller (user, same day: it may be used
+  through ARI chat or not): no ARI chat steps, "approve or decline each proposal", and a listing "returns the
+  matching rows (up to 200, `table.MAX_ROWS`) with a summary", with no promise of how the rows are shown.
+  No Chinese prompts or "English and Chinese both work" (user: the agent and InsightFinder are used in English).
+
+## 2026-11-27 - II-25740 branch review: write-path, proposal and doc fixes; admission policy narrows Deployment fields
+
+A full review of the branch (three Opus reviewers: write path; proposal/read path; docs, RBAC, tests and fixtures),
+each finding re-run or read before acting, then fixed at the user's request ("全部按你的建议修复").
+Uncommitted; charts repo branch `II-25740-k8s-agent-write-fields` (from origin/main, no upstream), uncommitted.
+
+Write path (`apply_approved_change`, actions):
+- A DELETE the API answered with an error was re-raised as retryable; a retry then counted a pod someone else
+  deleted meanwhile as this agent's delete (reproduced). Now `_after_write_error`: a spec with
+  `retry_before_write = False` (delete_pod) that finds the target not deleted, or cannot read it, is refused
+  (StepRefused, not retried). A write error that leaves the approved values with no field owner on record is
+  refused as undecidable (was `applied_despite_error`); owned by this agent, or owners unreadable, keeps
+  `applied_despite_error` (the pinned unreadable test is unchanged).
+- `resize_pod` approval re-check did not look at who owns the pod: a pod taken out of its Deployment was resized
+  (reproduced). Drift now compares the owning Deployment. delete_pod and resize_pod read the pod's ReplicaSet
+  controller (new read tool `get_replicaset_controller`, get on replicasets already granted) instead of trusting
+  the `<deployment>-<hash>` name, which an Argo Rollout's ReplicaSets share.
+- `set_startup_probe` no longer copies the readiness check: a container with no liveness or startup probe is
+  refused (user decision 2026-11-27, replacing the earlier "readiness when no liveness"): nothing restarts it while
+  it starts, so more time changes nothing, and a copied readiness check would add restarts it does not have.
+- Template writes (set_resources, set_startup_probe, restart_rollout) carry `metadata.uid` from the snapshot.
+- set_startup_probe's write-time "check changed" is StepRefused; `write._run` redacts build errors.
+- Refusal and agent-card texts that pointed elsewhere removed (expand_pvc x2, resize_pod, meta). Unused `eviction`
+  subresource dropped from the catalog; client docstring updated.
+- A proposal without a readable `created_at` is refused (the age limit was silently skipped).
+- Not changed: the EBS "cooldown" the review brief named is only a note by design (the doc already says so).
+
+Proposal/read path:
+- find_workload settled a single name match even when the request named another namespace ("restart checkout
+  -n prod" -> shop/checkout, reproduced); now no resolution when a stated namespace differs (also for PVCs and the
+  model's pick). Stated means "-n X", "namespace: X", "in (the) namespace X", "in the X namespace", or "namespace X"
+  when X exists; "the other namespaces", "in its namespace restart ..." name none. The model's own reasoning text is no longer passed on (find_workload, propose_change refusal).
+- set_resources: a raise capped by the node at or below the current value became a decrease (64 -> 5600m CPU,
+  reproduced); now refused. Bare numbers or non-numeric values from the model are refused, not crashes.
+- Probe-kill attribution matches the kill event's time to the run it ended (+-5 s): an older kill, or one of an
+  earlier pod of the same name, no longer labels an exit-1 crash (reproduced). The probe-kill test fixtures had
+  fixed 2026-11-27T06:38 run times against "1 minute ago" kills; they now end when the kill is seen.
+- Quote checks (`policy._states`): a "from" value ("from 5 to 3", "5 -> 3") does not back the change, a number
+  inside a name ("checkout-3") or an amount of something else ("2 replicas" as CPU, "2Gi" or "10 minutes" as a
+  count) does not either, while any other word after a number leaves it a bare number ("to 5 and", "cpu limit 2
+  for app"); 512M/MB, 1500KB,
+  "500 millicores" now read as people mean them; "1e3" is not a unit. In-place and restart intent gates no longer
+  fire on "without restarting the job queue", "no restart loop", "the restart of web failed".
+- query_resources: the planner's namespace param applies only when the request states it (the pinned test
+  `test_the_callers_namespace_param_is_used_and_said` asserted the opposite of the doc and module docstring; replaced
+  by two tests); filter values and limits must stand on their own in the request; a list capped at 5,000 by the
+  client (`Listing.incomplete`) is a gap with `truncated` (also a check_health gap for pods).
+- Time to add ("10 more minutes", "add 5 minutes", "another 5 minutes", "by 5 minutes", "再加 10 分钟") is refused
+  with a request for the total (`policy.duration_is_added`; the add-word must stand right before the number, so
+  "add a 10 minute startup probe" and "more time to start: 10 minutes" still pass). User decision 2026-11-27.
+- Messages the cluster wrote are fenced as untrusted everywhere they reach an artifact (user: do it all at once so
+  callers adapt once): `stepkit.cluster_message` wraps them in `<<<UNTRUSTED CLUSTER MESSAGE ...>>>` lines in
+  health_report evidence (conditions, waiting states) and warning_events, rollout/resize verification detail and
+  note, Cluster Autoscaler error messages and scheduling event messages in capacity outlooks. Listings keep the text
+  as written (tables show it) and type `message` columns `cluster_text` (new `table.TYPES` value). The respond
+  note names both. Callers' part is a row in the interface doc's "Needed from other repositories".
+
+Docs/scripts: K8S_AGENT_INTERFACE.md (timing up to ~1,900 s with a retried apply, refusal artifact shape, status
+values incl. verification_unavailable/reverted, applied_despite_error, request options, field fixes, review
+change-log entry, a test-fluxcd/eks-fluxcd row for oncallari 0.3.22); README, ARCHITECTURE, DEVELOPER_GUIDE §10,
+e2e README, fixtures comment. `scripts/k8s_agent_live_test.py` refuses to start unless `KUBE_CONTEXT=test` and builds
+every kubectl command with `--context test` (one helper); its `admission_policy` scenario now expects a restart
+allowed and `spec.paused` denied on e2e-plain (fails on 0.3.21 until the chart is upgraded). Fake client's dead
+StatefulSet/DaemonSet rollout code removed; base fake cluster has each Deployment's ReplicaSet.
+
+oncallari 0.3.22 (charts repo, uncommitted): the ValidatingAdmissionPolicy also lets the agent's ServiceAccount change
+on a Deployment only replicas, containers' resources/startupProbe and the template's restartedAt annotation (field
+lists generated by a helper), and delete or resize only a ReplicaSet-controlled pod. Checked on local kind clusters
+(Kubernetes 1.37 and 1.30) with server dry runs as the ServiceAccount: 25/25 on 1.37 (6 allowed agent writes, 17
+denials by the policy's own messages, admin unaffected, protected namespace still denied); 1.30 the same except
+pods/resize, which 1.30 does not serve. A Helm-labelled Deployment with two containers, init container, env/envFrom,
+volumes, affinity, tolerations, securityContext and probes: the agent's five write shapes allowed, four other field
+changes denied (9/9). A first render failed every Deployment update with "no such key:
+subResource" (failurePolicy Fail): the check now uses `has(request.subResource)`.
+
+Verified: suite on 3.12 1660 passed, 6 skipped, 2 failed (the known a2a test-order failures, same on main). New
+tests run against HEAD's code fail (policy, probe kills, client, live script, capabilities, query, startup probe,
+and the write-path ones: failed or hung writing; the four that pass on HEAD cover existing behaviour).
+Re-run 2026-12-01 before commit, fresh 3.12 env with all extras: 1723 passed, 3 skipped, 0 failed.
+Not verified: no image built or deployed, no live run on test, chart 0.3.22 not installed on test (needs the user's
+OK and a test-fluxcd bump).

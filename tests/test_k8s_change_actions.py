@@ -49,6 +49,7 @@ def build_cluster(monkeypatch):
         fx.replicaset("checkout", 2, "registry.example/checkout:1.1", "5c8d7f6b4"),
         fx.replicaset("checkout", 3, "registry.example/checkout:1.2", fx.TEMPLATE_HASH, replicas=3),
         fx.replicaset("other", 7, "registry.example/other:9", "9f8d7c6b5"),
+        *(rs for rs in fake.objects["ReplicaSet"] if not rs["metadata"]["name"].startswith("checkout-")),
     ]
     fake.objects["StatefulSet"] = [fx.statefulset("db", labels=fx.HELM_LABELS)]
     fake.objects["DaemonSet"] = [fx.daemonset("agent")]
@@ -679,3 +680,168 @@ async def test_a_scale_down_does_not_depend_on_the_pods_cpu_or_memory(cluster):
     _obj(cluster, "Deployment", "checkout")["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"]["memory"] = "4Gi"
     cluster.auto_rollout = True
     assert (await _apply(pa))["status"] == "succeeded"
+
+
+# ---------------------------------------------------------------- a write that errored
+
+
+async def _failing_delete(*_args, **_kwargs):
+    raise fx.api_error(500, "etcdserver: request timed out", "InternalError")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_delete_is_refused_not_retried(cluster, monkeypatch):
+    # Retried, the step would find the pod deleted by someone else meanwhile and count it as its own.
+    pa = await _approved(cluster, "delete pod checkout-1", _change(action="delete_pod", pod="checkout-1"))
+    monkeypatch.setattr(cluster, "delete", _failing_delete)
+    with pytest.raises(StepRefused, match="still as it was right after. It is not retried"):
+        await _apply(pa, attempt=1)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_delete_whose_outcome_cannot_be_read_is_refused(cluster, monkeypatch):
+    from k8s_agent.tools import read
+
+    pa = await _approved(cluster, "delete pod checkout-1", _change(action="delete_pod", pod="checkout-1"))
+    monkeypatch.setattr(cluster, "delete", _failing_delete)
+    real_get_pod = read.get_pod
+    calls = []
+
+    async def get_pod(namespace, name):
+        calls.append(name)
+        if len(calls) > 1:  # the re-read after the failed DELETE
+            raise RuntimeError("could not read Pod shop/checkout-1: HTTP 503")
+        return await real_get_pod(namespace, name)
+
+    monkeypatch.setattr(read, "get_pod", get_pod)
+    with pytest.raises(StepRefused, match="could not be read afterwards"):
+        await _apply(pa, attempt=1)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_patch_that_did_not_land_is_retried(cluster, monkeypatch):
+    pa = await _approved(cluster, "scale checkout to 5", _SCALE5)
+
+    async def patch(*_args, **_kwargs):
+        raise fx.api_error(500, "etcdserver: request timed out", "InternalError")
+
+    monkeypatch.setattr(cluster, "patch", patch)
+    with pytest.raises(RuntimeError, match="etcdserver") as failed:
+        await _apply(pa, attempt=1)
+    assert not isinstance(failed.value, StepRefused)
+
+
+@pytest.mark.asyncio
+async def test_a_write_error_with_no_owner_on_record_is_refused(cluster, monkeypatch):
+    from k8s_agent.tools import read
+
+    pa = await _approved(cluster, "scale checkout to 5", _SCALE5)
+    cluster.auto_rollout = True
+    _failing_write(cluster, monkeypatch, "ari-k8s-agent")
+
+    async def no_owner(*_args):
+        return {"owners": [[]]}
+
+    monkeypatch.setattr(read, "get_field_owners", no_owner)
+    with pytest.raises(StepRefused, match="records no field manager for it"):
+        await _apply(pa, attempt=1)
+
+
+# ---------------------------------------------------------------- whose pod it is
+
+
+def _rollout_owned(cluster, deployment="checkout"):
+    """The ReplicaSet behind the deployment's pods is controlled by an Argo Rollout of the same name."""
+    rs = _obj(cluster, "ReplicaSet", f"{deployment}-{fx.TEMPLATE_HASH}")
+    rs["metadata"]["ownerReferences"] = [{"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout", "name": deployment, "controller": True}]
+
+
+@pytest.mark.asyncio
+async def test_a_pod_whose_replicaset_another_controller_owns_is_not_deleted(cluster):
+    _rollout_owned(cluster)
+    result = await _propose("delete pod checkout-1", _change(action="delete_pod", pod="checkout-1"))
+    assert "Rollout checkout" in result["refusal"]["reason"] and not cluster.deletes
+
+
+@pytest.mark.asyncio
+async def test_a_delete_approved_before_another_controller_took_the_pod_is_refused(cluster):
+    pa = await _approved(cluster, "delete pod checkout-1", _change(action="delete_pod", pod="checkout-1"))
+    _rollout_owned(cluster)
+    with pytest.raises(StepRefused, match=r"not a Deployment's pod \(ReplicaSet checkout-7d9f5c6b8 \(Rollout checkout\)\)"):
+        await _apply(pa, attempt=1)
+    assert not [d for d in cluster.deletes if not d["dry_run"]]
+
+
+# ---------------------------------------------------------------- the write names the approved object
+
+
+@pytest.mark.asyncio
+async def test_template_writes_carry_the_deployment_uid(cluster):
+    cluster.auto_rollout = True
+    pa = await _approved(cluster, "restart checkout", _change(action="restart_rollout"))
+    await _apply(pa, attempt=1)
+    real = [p for p in cluster.patches if not p["dry_run"]]
+    assert real and real[0]["body"]["metadata"] == {"uid": "uid-checkout"}
+
+
+@pytest.mark.asyncio
+async def test_a_template_write_to_a_deployment_made_again_is_rejected(cluster, monkeypatch):
+    pa = await _approved(cluster, "restart checkout", _change(action="restart_rollout"))
+    # Deleted and made again between the approval-time re-read and the write: the API rejects the uid.
+    from k8s_agent.actions import restart_rollout
+
+    real_ops = restart_rollout.RestartRollout.operations
+
+    def operations(self, action):
+        _obj(cluster, "Deployment", "checkout")["metadata"]["uid"] = "uid-checkout-new"
+        return real_ops(self, action)
+
+    monkeypatch.setattr(restart_rollout.RestartRollout, "operations", operations)
+    with pytest.raises(RuntimeError, match="metadata.uid"):
+        await _apply(pa, attempt=1)
+    assert not [p for p in cluster.patches if not p["dry_run"] and "uid-checkout-new" == p["body"].get("metadata", {}).get("uid")]
+
+
+
+# ---------------------------------------------------------------- approval-time edges
+
+
+@pytest.mark.parametrize("raw,hours", [(True, 24.0), ("soon", 24.0), (None, 24.0), (0, None), (-1, None), ("2", 2.0), (1.5, 1.5)])
+def test_proposal_max_age_option(raw, hours):
+    ctx = _ctx("apply_approved_change", "", options={"proposal_max_age_hours": raw})
+    assert apply_approved_change._max_age_hours(ctx) == hours
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("created_at", [None, "", "yesterday"])
+async def test_a_proposal_whose_age_cannot_be_told_is_refused(cluster, created_at):
+    pa = await _approved(cluster, "scale checkout to 5", _SCALE5)
+    pa["created_at"] = created_at
+    with pytest.raises(StepRefused, match="does not say when it was made"):
+        await _apply(pa, attempt=1)
+    assert not [p for p in cluster.patches if not p["dry_run"]]
+
+
+@pytest.mark.asyncio
+async def test_a_proposal_without_target_is_still_applied(cluster):
+    # Made before `target` existed: namespace and deployment name the Deployment.
+    cluster.auto_rollout = True
+    pa = await _approved(cluster, "scale checkout to 5", _SCALE5)
+    pa.pop("target")
+    result = await _apply(pa, attempt=1)
+    assert result["status"] == "succeeded" and result["target"] == {"kind": "Deployment", "namespace": "shop", "name": "checkout"}
+
+
+@pytest.mark.asyncio
+async def test_bounds_that_cannot_be_re_read_after_the_wait_are_noted(cluster, monkeypatch):
+    from k8s_agent.tools import read
+
+    verification = {"status": "succeeded"}
+
+    async def unreadable(*_args):
+        raise RuntimeError("HTTP 503")
+
+    monkeypatch.setattr(read, "find_autoscaler", unreadable)
+    ctx = _ctx("apply_approved_change", "", params={}, confirmed=True)
+    out = await apply_approved_change._check_bounds_held(ctx, {"namespace": "shop", "deployment": "web", "min": 2, "max": 9}, verification)
+    assert out["status"] == "succeeded" and "could not be re-read" in out["note"]

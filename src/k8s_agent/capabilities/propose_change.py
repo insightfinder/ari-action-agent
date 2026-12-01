@@ -270,8 +270,8 @@ async def run(ctx: StepContext) -> dict:
         # so a caller (an engineer, or the on-call coordinator) can ask again with one.
         return refusal(
             "The request does not ask for a concrete change this agent can make to "
-            f"{kind} {namespace}/{name}: "
-            + str(change.get("reasoning") or "no change identified")
+            f"{kind} {namespace}/{name}"
+            # The model's own reasoning is not passed on: it is free text this agent did not write.
             + ". Nothing was proposed. Ask again with the exact change, for example 'set the memory limit "
             f"of container {_container_summary(workload)[0]['name'] if workload['template']['containers'] else '<container>'} "
             f"in deployment {name} (namespace {namespace}) to <value>' or 'restart deployment {name} in namespace "

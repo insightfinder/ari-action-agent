@@ -151,6 +151,20 @@ def deployment_of(pod: dict) -> str | None:
     return None
 
 
+async def confirmed_deployment_of(ctx, pod: dict) -> tuple[str | None, str | None]:
+    """`(deployment, None)` when `pod`'s ReplicaSet is controlled by the Deployment its name points to, else
+    `(None, what controls it)`. For a change to the pod itself (delete, in-place resize), the owner is read from
+    the ReplicaSet rather than taken from `deployment_of`'s name match."""
+    name = deployment_of(pod)
+    if not name:
+        return None, pod.get("owner_kind") or "none"
+    controller = await ctx.tool("get_replicaset_controller")(pod["namespace"], pod["owner_name"])
+    if controller == {"kind": "Deployment", "name": name}:
+        return name, None
+    held_by = f"{controller['kind']} {controller['name']}" if controller else "no controller"
+    return None, f"ReplicaSet {pod['owner_name']} ({held_by})"
+
+
 # The workload kinds this agent resolves a request to (find_workload) and changes as a whole.
 WORKLOAD_KINDS = ("Deployment", "StatefulSet", "DaemonSet")
 

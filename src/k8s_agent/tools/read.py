@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from urllib3.exceptions import HTTPError as Urllib3Error
 
 from . import capacity, catalog, governance, ownership, persistence, views
-from .client import CHART_SOURCES, FLUX_SOURCES, HELMRELEASE_KINDS, api_status, get_client, safe_error
+from .client import CHART_SOURCES, FLUX_SOURCES, HELMRELEASE_KINDS, Listing, api_status, get_client, safe_error
 from .redact import bounded, redact_text
 
 _READ_ATTEMPTS = int(os.getenv("K8S_READ_ATTEMPTS", "3"))
@@ -97,12 +97,19 @@ async def list_deployment_views(namespace: str | None = None) -> list[dict]:
     return [views.deployment_view(r) for r in await _list_dicts("Deployment", namespace=namespace)]
 
 
+def _same_extent(raws, items: list) -> Listing:
+    """`items` (built from `raws`) marked incomplete when `raws` was."""
+    out = Listing(items)
+    out.incomplete = bool(getattr(raws, "incomplete", False))
+    return out
+
+
 async def list_pods(namespace: str | None = None, selector: dict | str | None = None, active_only: bool = False) -> list[dict]:
     raws = await _list_dicts("Pod", namespace=namespace, labels=selector or None)
     pods = [views.pod_view(r) for r in raws]
     if active_only:
         pods = [p for p in pods if p.get("phase") not in ("Succeeded", "Failed")]
-    return pods
+    return _same_extent(raws, pods)
 
 
 class ReadForbidden(RuntimeError):
@@ -126,7 +133,7 @@ async def list_views(kind: str, namespace: str | None = None, label_selector: st
         if status == 404:
             raise KindNotServed(f"this cluster does not serve {kind}") from None
         raise RuntimeError(f"could not list {kind}: {safe_error(exc)}") from None
-    return [k.view(r) for r in raws]
+    return _same_extent(raws, [k.view(r) for r in raws])
 
 
 async def namespace_names() -> list[str] | None:
@@ -145,6 +152,21 @@ async def get_pod(namespace: str, name: str) -> dict | None:
         if api_status(exc) == 404:
             return None
         raise RuntimeError(f"could not read Pod {namespace}/{name}: {safe_error(exc)}") from None
+
+
+async def get_replicaset_controller(namespace: str, name: str) -> dict | None:
+    """`{kind, name}` of the controller that owns ReplicaSet `name` (its `controller: true` owner reference), or
+    None when it has none or no longer exists. A pod's Deployment is read from here, not guessed from names: an
+    Argo Rollout's ReplicaSets carry the same `<name>-<pod-template-hash>` names and labels."""
+    try:
+        raw = await _get_dict("ReplicaSet", name, namespace)
+    except Exception as exc:  # noqa: BLE001
+        if api_status(exc) == 404:
+            return None
+        raise RuntimeError(f"could not read ReplicaSet {namespace}/{name}: {safe_error(exc)}") from None
+    refs = (raw.get("metadata") or {}).get("ownerReferences") or []
+    ref = next((r for r in refs if r.get("controller")), None)
+    return {"kind": ref.get("kind"), "name": ref.get("name")} if ref else None
 
 
 async def get_resize_support() -> dict:

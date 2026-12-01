@@ -377,7 +377,7 @@ def _k(name, group, version, plural, namespaced, view, row=None, aliases=(), int
 
 
 _ALL = [
-    _k("Pod", "", "v1", "pods", True, views.pod_view, _pod_row, ("po", "pods"), subresources={"eviction": "eviction", "log": "log", "resize": "resize"}),
+    _k("Pod", "", "v1", "pods", True, views.pod_view, _pod_row, ("po", "pods"), subresources={"log": "log", "resize": "resize"}),
     _k("Deployment", "apps", "v1", "deployments", True, views.deployment_view, _deployment_row, ("deploy", "deployments"), subresources={"scale": "scale"}),
     _k("StatefulSet", "apps", "v1", "statefulsets", True, views.statefulset_view, _statefulset_row, ("sts", "statefulsets"), subresources={"scale": "scale"}),
     _k("DaemonSet", "apps", "v1", "daemonsets", True, views.daemonset_view, _daemonset_row, ("ds", "daemonsets")),

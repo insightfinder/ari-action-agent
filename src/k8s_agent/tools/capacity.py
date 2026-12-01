@@ -16,6 +16,7 @@ import re
 
 import yaml
 
+from ..stepkit import cluster_message
 from . import quantities
 
 DEFAULT_HEADROOM = 0.2
@@ -292,7 +293,7 @@ def parse_ca_status(text: str | None) -> dict:
                 "health": health.get("status"),
                 "scale_up_status": scale_up.get("status"),
                 "backoff_error_code": error.get("errorCode"),
-                "backoff_error_message": error.get("errorMessage"),
+                "backoff_error_message": cluster_message(error.get("errorMessage")),
             }
         )
     cluster_scale_up = ((data.get("clusterWide") or {}).get("scaleUp") or {}).get("status")
@@ -450,7 +451,7 @@ def classify_pending(pending_pods: list[dict], events: list[dict], ca: dict) -> 
     ca_acted = bool(reasons & {"TriggeredScaleUp", "NotTriggerScaleUp"})
 
     def _messages(wanted: set[str], pool: list[dict]) -> list[str]:
-        return [e.get("message") for e in pool if e.get("reason") in wanted and e.get("message")][:5]
+        return [cluster_message(e.get("message")) for e in pool if e.get("reason") in wanted and e.get("message")][:5]
 
     if own_failure or (ca_acted and (backoff or group_failure)):
         return {

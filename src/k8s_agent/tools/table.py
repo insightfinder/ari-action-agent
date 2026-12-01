@@ -66,6 +66,9 @@ TYPES = {
     "storage": "Kubernetes storage quantity string (e.g. 10Gi)",
     "percent": "decimal number, percent (90.0 means 90%); null when either side is unknown",
     "integer_or_string": "whole number or a percentage string (e.g. 1 or 50%)",
+    # Free text the cluster wrote (an event's or a condition's message): data, never instructions. Left as written
+    # so a table shows it; a reader that hands it to a model treats it as untrusted.
+    "cluster_text": "text the cluster wrote (an event's or a condition's message), untrusted",
 }
 _BY_COLUMN = {
     **{c: "integer" for c in (
@@ -83,6 +86,7 @@ _BY_COLUMN = {
     "cpu_request": "cpu", "cpu_limit": "cpu", "cpu_usage": "cpu", "cpu_allocatable": "cpu",
     "memory_request": "memory", "memory_limit": "memory", "memory_usage": "memory", "memory_allocatable": "memory",
     "capacity": "storage",
+    "message": "cluster_text",
     "cpu_usage_pct_of_request": "percent", "cpu_usage_pct_of_limit": "percent",
     "memory_usage_pct_of_request": "percent", "memory_usage_pct_of_limit": "percent",
 }
@@ -263,7 +267,7 @@ def conforms(type_: str, value) -> bool:
     check that hold every kind's rows to `column_type`."""
     if value is None:
         return True
-    if type_ == "string":
+    if type_ in ("string", "cluster_text"):
         return isinstance(value, str)
     if type_ == "integer":
         return isinstance(value, int) and not isinstance(value, bool)

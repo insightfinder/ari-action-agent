@@ -6,8 +6,9 @@ reader (or the summary) can tell an OOM kill from a failing probe from a
 missing image without re-deriving anything.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
+from ..stepkit import cluster_message
 from . import quantities
 
 _WAITING_ERRORS = {
@@ -75,6 +76,23 @@ def _timing(kind: str, probe: dict) -> str:
     )
 
 
+# Event and container-status times come from different clocks (the kubelet's event recorder, the runtime).
+_CLOCK_SLACK_SECONDS = 5
+
+
+def _during(seen, started, finished) -> bool:
+    """Whether a probe kill seen at `seen` belongs to the run from `started` to `finished`: a kill of an earlier
+    run (an hour of events can hold several), or of an earlier pod of the same name (a StatefulSet's `web-0`), is
+    not this run's cause. Without the times to compare, it counts."""
+    try:
+        at = datetime.fromisoformat(str(seen))
+        start = datetime.fromisoformat(str(started))
+        end = datetime.fromisoformat(str(finished))
+    except ValueError:
+        return True
+    return (start - timedelta(seconds=_CLOCK_SLACK_SECONDS)) <= at <= (end + timedelta(seconds=_CLOCK_SLACK_SECONDS))
+
+
 def kill_cause(pod: dict, container: dict, kills: list[dict] | None) -> dict | None:
     """What ended the container's last run, when the cluster recorded it: `killed_by` `oom` (the runtime's
     OOMKilled), `startup_probe` / `liveness_probe` (a kubelet probe-kill event for this container), or
@@ -90,7 +108,12 @@ def kill_cause(pod: dict, container: dict, kills: list[dict] | None) -> dict | N
     if last.get("reason") == "OOMKilled":
         return {"killed_by": "oom", "last_run_seconds": ran, "diagnosis": "killed for exceeding its memory limit (OOMKilled), not by a probe"}
     kill = next(
-        (k for k in kills or [] if (k.get("namespace"), k.get("pod"), k.get("container")) == (pod.get("namespace"), pod.get("name"), name)),
+        (
+            k
+            for k in kills or []
+            if (k.get("namespace"), k.get("pod"), k.get("container")) == (pod.get("namespace"), pod.get("name"), name)
+            and _during(k.get("last_seen"), last.get("started_at"), last.get("finished_at"))
+        ),
         None,
     )
     if kill is None:
@@ -183,7 +206,7 @@ def pod_findings(pod: dict, kills: list[dict] | None = None) -> list[dict]:
                     "Pod",
                     pod,
                     scheduled.get("reason") or "Unschedulable",
-                    scheduled.get("message") or "pod is not scheduled",
+                    cluster_message(scheduled.get("message")) or "pod is not scheduled",
                 )
             )
     if pod.get("phase") == "Failed":
@@ -199,7 +222,7 @@ def pod_findings(pod: dict, kills: list[dict] | None = None) -> list[dict]:
 
         if state.get("state") == "waiting" and state.get("reason") in _WAITING_ERRORS:
             reason = state["reason"]
-            evidence = state.get("message") or reason
+            evidence = cluster_message(state.get("message")) or reason
             last_termination = _termination(last)
             if reason == "CrashLoopBackOff" and last_termination:
                 # The previous container's termination is the actual cause: OOMKilled, or a probe kill the
@@ -262,9 +285,9 @@ def deployment_findings(dep: dict) -> list[dict]:
     available = (dep.get("status") or {}).get("available") or 0
     for cond in dep.get("conditions") or []:
         if cond.get("type") == "Progressing" and cond.get("reason") == "ProgressDeadlineExceeded":
-            findings.append(_finding("critical", "Deployment", dep, "ProgressDeadlineExceeded", cond.get("message") or ""))
+            findings.append(_finding("critical", "Deployment", dep, "ProgressDeadlineExceeded", cluster_message(cond.get("message")) or ""))
         if cond.get("type") == "ReplicaFailure" and cond.get("status") == "True":
-            findings.append(_finding("critical", "Deployment", dep, cond.get("reason") or "ReplicaFailure", cond.get("message") or ""))
+            findings.append(_finding("critical", "Deployment", dep, cond.get("reason") or "ReplicaFailure", cluster_message(cond.get("message")) or ""))
     if available < desired:
         findings.append(
             _finding("warning", "Deployment", dep, "ReplicasUnavailable", f"{available}/{desired} replicas available")

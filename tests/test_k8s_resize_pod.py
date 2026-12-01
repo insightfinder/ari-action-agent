@@ -365,3 +365,24 @@ async def test_an_in_place_request_extracted_as_set_resources_is_still_in_place(
     assert pa["action"] == "resize_pod" and pa["pod"] == "checkout-1"
     [dry] = cluster.patches
     assert dry["kind"] == "Pod" and dry["name"] == "checkout-1"
+
+
+async def test_a_pod_that_left_its_deployment_is_not_resized(cluster):
+    from common.capabilities_base import StepRefused
+
+    _set_limits(cluster, cpu="1")
+    pa = await _approved(cluster, "resize pod checkout-1 in place: cpu limit 2", _CPU_LIMIT)
+    pod = _pod(cluster)
+    pod["metadata"]["ownerReferences"] = []
+    pod["metadata"]["labels"].pop("pod-template-hash")
+    with pytest.raises(StepRefused, match="no longer belongs to Deployment checkout"):
+        await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True, attempt=1))
+    assert not [p for p in cluster.patches if not p["dry_run"]]
+
+
+async def test_a_pod_of_another_controllers_replicaset_is_not_resized(cluster):
+    rs = next(r for r in cluster.objects["ReplicaSet"] if r["metadata"]["name"] == f"checkout-{fx.TEMPLATE_HASH}")
+    rs["metadata"]["ownerReferences"] = [{"kind": "Rollout", "name": "checkout", "controller": True}]
+    _set_limits(cluster, cpu="1")
+    result = await _propose(cluster, "resize pod checkout-1 in place: cpu limit 2", _CPU_LIMIT)
+    assert "not a Deployment's pod" in result["refusal"]["reason"] and "Rollout checkout" in result["refusal"]["reason"]

@@ -129,8 +129,7 @@ def eligibility(state: dict) -> tuple[str | None, bool]:
     if owner is None:
         return (
             f"{ref} was not created by a StatefulSet's volumeClaimTemplates, so this agent cannot tell whether "
-            "something re-applies its size. This agent grows only such PVCs; change this one where it is defined. "
-            "Nothing was proposed."
+            "something re-applies its size. This agent grows only such PVCs. Nothing was proposed."
         ), False
     sts = owner["statefulset"]
     allowed_owners = {("StatefulSet", sts), ("Pod", f"{sts}-{owner['ordinal']}")}
@@ -140,7 +139,7 @@ def eligibility(state: dict) -> tuple[str | None, bool]:
     if owner.get("sts_owner"):
         return (
             f"{ref} belongs to StatefulSet {sts}, which {owner['sts_owner']} manages; an operator may reconcile its "
-            "PVCs' size too. Change it through that resource; nothing was proposed."
+            "PVCs' size too; nothing was proposed."
         ), False
     protected = protection.why_protected(pvc.get("namespace"), sts)
     if protected:
