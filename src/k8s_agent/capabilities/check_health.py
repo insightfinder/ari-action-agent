@@ -13,16 +13,23 @@ from datetime import datetime, timezone
 from common.capabilities_base import StepContext
 
 from ..stepkit import cluster_message, finish, options, resolved_target, untrusted_block
-from ..tools import capacity, governance, health_rules, policy, quantities
+from ..tools import capacity, event_context, governance, health_rules, policy, quantities
 
 _FINDINGS_LIMIT = {"deployment": 40, "workload": 40, "node": 40, "namespace": 40, "cluster": 30}
 _EVENTS_LIMIT = 15
+_SETTLED_EVENTS_LIMIT = 10
+# How long a new pod may be not ready before its Deployment's missing replica counts as a problem: pulling an
+# image and passing a readiness check on a node that just joined takes minutes.
+STARTING_GRACE_SECONDS = 600
+# Namespaces whose scheduling events are read for Pending pods (one listing each).
+_SCHEDULING_NAMESPACES = 5
 _LOG_TAILS = 5
 _RESOURCES_LIMIT = 20
 
 
-def _event_digest(events: list[dict], limit: int) -> list[dict]:
-    """Warning events grouped by (reason, involved object) — bounded."""
+def _event_groups(events: list[dict]) -> list[dict]:
+    """Warning events grouped by (reason, involved object), most frequent first. `raw_message` and `involved` are
+    for the rules only and are dropped before the report (see `_digest`)."""
     grouped: dict = {}
     for e in events:
         involved = e.get("involved") or {}
@@ -35,10 +42,115 @@ def _event_digest(events: list[dict], limit: int) -> list[dict]:
                 "count": 0,
                 "last_seen": e.get("last_seen"),
                 "message": cluster_message(e.get("message")),
+                "raw_message": e.get("message"),
+                "involved": involved,
             },
         )
         entry["count"] += e.get("count") or 1
-    return sorted(grouped.values(), key=lambda g: -g["count"])[:limit]
+    return sorted(grouped.values(), key=lambda g: -g["count"])
+
+
+def _digest(groups: list[dict], pods: dict | None, nodes: set[str] | None) -> tuple[list[dict], list[dict]]:
+    """(ongoing, settled): each group with a `context` sentence where its wording is routinely misread (and the
+    parsed `scheduling` failure for FailedScheduling); the settled ones carry `settled`, why they are over."""
+    ongoing, settled = [], []
+    for group in groups:
+        entry = {k: v for k, v in group.items() if k not in ("raw_message", "involved")}
+        context = event_context.event_context(group)
+        if context:
+            entry["context"] = context
+        if group.get("reason") == "FailedScheduling":
+            parsed = event_context.scheduling_failure(group.get("raw_message"))
+            if parsed:
+                entry["scheduling"] = parsed
+        why = event_context.settled_because(group, pods, nodes)
+        if why:
+            entry["settled"] = why
+            settled.append(entry)
+        else:
+            ongoing.append(entry)
+    return ongoing, settled
+
+
+def _age_seconds(created_at, now: datetime) -> float | None:
+    try:
+        return (now - datetime.fromisoformat(str(created_at))).total_seconds()
+    except ValueError:
+        return None
+
+
+async def _pending_scheduling(ctx: StepContext, findings: list[dict], pods: list[dict], gaps: list[str]) -> None:
+    """Adds `scheduling` (Cluster Autoscaler's part, from `capacity.classify_pending`) to each Pending pod's finding,
+    per Deployment (or pod) and namespace. A pod CA is adding a node for is waiting, not failing: info."""
+    pending = [f for f in findings if f["kind"] == "Pod" and f["severity"] == "critical" and f.get("pending")]
+    if not pending:
+        return
+    by_pod = {(p.get("namespace"), p.get("name")): p for p in pods}
+    namespaces = sorted({f["namespace"] for f in pending})[:_SCHEDULING_NAMESPACES]
+    try:
+        ca = await ctx.tool("get_ca_status")()
+    except Exception as exc:  # noqa: BLE001 — context for the finding, not the finding itself
+        ca = {"available": False, "reason": str(exc)}
+    events: dict = {}
+    for ns in namespaces:
+        try:
+            events[ns] = await ctx.tool("list_scheduling_events")(ns)
+        except Exception as exc:  # noqa: BLE001
+            gaps.append(f"scheduling events in {ns} could not be read: {exc}")
+            events[ns] = []
+    groups: dict = {}
+    for f in pending:
+        if f["namespace"] not in events:
+            continue
+        pod = by_pod.get((f["namespace"], f["name"])) or {"name": f["name"]}
+        groups.setdefault((f["namespace"], governance.deployment_of(pod) or f["name"]), []).append((f, pod))
+    for (ns, _), members in groups.items():
+        verdict = capacity.classify_pending([pod for _, pod in members], events[ns], ca)
+        for finding, _ in members:
+            finding["scheduling"] = {**(finding.get("scheduling") or {}), "cause": verdict["cause"], "autoscaler": verdict["detail"]}
+            if verdict["cause"] == "scaling_up":
+                finding["severity"] = "info"
+                finding["reason"] = "Unschedulable (waiting for a new node)"
+                finding["scheduling"]["meaning"] = (
+                    "Cluster Autoscaler is adding a node for this pod; it is scheduled when the node joins (a few minutes)"
+                )
+
+
+def _starting_replicas(findings: list[dict], pods: list[dict], now: datetime) -> None:
+    """A Deployment short of replicas only because its missing pods are new and still starting, or waiting for a node
+    Cluster Autoscaler is adding (a scale-up, or a rollout in progress), is not degraded: its ReplicasUnavailable
+    finding becomes ReplicasStarting (info)."""
+    flagged = {(f["namespace"], f["name"]) for f in findings if f["kind"] == "Pod" and f["severity"] != "info"}
+    waiting = {(f["namespace"], f["name"]) for f in findings if f["kind"] == "Pod" and (f.get("scheduling") or {}).get("cause") == "scaling_up"}
+    for finding in findings:
+        if finding["kind"] != "Deployment" or finding["reason"] != "ReplicasUnavailable":
+            continue
+        ns, name = finding["namespace"], finding["name"]
+        not_ready = [
+            p for p in pods
+            if p.get("namespace") == ns and governance.deployment_of(p) == name and not p.get("deleting")
+            and not event_context._ready(p)
+        ]
+        missing = finding.get("missing") or 0
+        if not not_ready or len(not_ready) < missing:
+            continue
+
+        def starting(p):
+            key = (p.get("namespace"), p.get("name"))
+            if key in waiting:
+                return True
+            age = _age_seconds(p.get("created_at"), now)
+            return key not in flagged and age is not None and age <= STARTING_GRACE_SECONDS
+
+        if all(starting(p) for p in not_ready):
+            new_node = any((p.get("namespace"), p.get("name")) in waiting for p in not_ready)
+            finding["severity"] = "info"
+            finding["reason"] = "ReplicasStarting"
+            finding["evidence"] += (
+                f"; the other {len(not_ready)} pod(s) are new and starting"
+                + (" or waiting for a node Cluster Autoscaler is adding" if new_node else "")
+                + ", with no failure found on them"
+            )
 
 
 # Kubernetes' vowel-free safe-encoding alphabet: pod-template-hash values and
@@ -259,6 +371,9 @@ async def run(ctx: StepContext) -> dict:
         findings.extend(health_rules.pod_findings(pod, kills))
     findings.extend(health_rules.usage_findings(pods, usage))
 
+    await _pending_scheduling(ctx, findings, pods, gaps)
+    _starting_replicas(findings, pods, datetime.now(timezone.utc))
+
     templates = {(d["namespace"], d["name"]): d for d in deployments}
     await _oom_suggestions(ctx, findings, pods, templates)
 
@@ -295,7 +410,20 @@ async def run(ctx: StepContext) -> dict:
         for d in flagged
     }
     unhealthy_pods = {(f["namespace"], f["name"]) for f in findings if f["kind"] == "Pod" and f["severity"] != "info"}
-    degraded = {(f["namespace"], f["name"]) for f in findings if f["kind"] == "Deployment"}
+    degraded = {(f["namespace"], f["name"]) for f in findings if f["kind"] == "Deployment" and f["severity"] != "info"}
+    for f in findings:
+        f.pop("pending", None)
+        f.pop("missing", None)
+    groups = _event_groups(events)
+    nodes = None
+    if event_context.needs_nodes(groups):
+        try:
+            nodes = {n.get("name") for n in await ctx.tool("list_nodes")()}
+        except Exception as exc:  # noqa: BLE001 — without nodes, no event is called over on a node's account
+            gaps.append(f"nodes could not be listed to tell which events are over: {exc}")
+    # A missing pod proves it is gone only when every pod of the scope was listed.
+    pod_index = None if getattr(pods, "incomplete", False) else {(p.get("namespace"), p.get("name")): p for p in pods}
+    ongoing, settled = _digest(groups, pod_index, nodes)
     report = {
         "scope": {
             "type": scope,
@@ -310,10 +438,15 @@ async def run(ctx: StepContext) -> dict:
             "pods": len(pods),
             "pods_unhealthy": len(unhealthy_pods),
             "findings": len(findings),
+            "warning_events": len(ongoing),
+            "settled_events": len(settled),
         },
         "findings": bounded,
         "findings_omitted": omitted,
-        "warning_events": _event_digest(events, _EVENTS_LIMIT),
+        "warning_events": ongoing[:_EVENTS_LIMIT],
+        # Warning events the cluster shows are over (the pod is gone or started, the node is gone): not current
+        # problems, kept so a reader can see what happened.
+        "settled_events": settled[:_SETTLED_EVENTS_LIMIT],
         "container_resources": container_resources,
         "gaps": gaps,
     }

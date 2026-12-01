@@ -91,6 +91,10 @@ tools:
     module: k8s_agent.tools.read
     function: get_ca_status
 
+  list_scheduling_events:  # Normal and Warning scheduling/Cluster Autoscaler events of a namespace and kube-system
+    module: k8s_agent.tools.read
+    function: list_scheduling_events
+
   list_pdbs:
     module: k8s_agent.tools.read
     function: list_pdbs

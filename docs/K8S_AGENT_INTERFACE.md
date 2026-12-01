@@ -248,6 +248,37 @@ recorded it:
   `previous_log_tail` is in `<<<UNTRUSTED CONTAINER LOG ...>>>` lines. Marker-like text inside is defused, so the
   fence cannot be closed early. A caller that shows the text to people can drop the two marker lines.
 - More pods than one listing reads (5,000) is a gap.
+
+### `health_report`: what events and scheduling failures mean (**added II-25740, 2026-12-01**)
+
+Found on prod through ARI chat: the reply read raw events as faults ("missing Alloy config", "failed DaemonSet pods
+on node X", "memory pressure on 41 nodes") while the ConfigMap existed, the node had been removed by Cluster
+Autoscaler, and the scheduler had only said that the pod's memory request did not fit. The report now says what
+these mean, by rule:
+- `warning_events[]` entries may carry `context`, one plain sentence for wordings that are routinely misread:
+  `object "ns"/"name" not registered` and `failed to sync configmap cache` (the kubelet had not loaded the object
+  yet; not a missing object, which reads "not found"), `NetworkNotReady` / `cni plugin not initialized` (a new
+  node's network plugin not up yet), `FailedDaemonPod` (the DaemonSet controller replacing its pod on a node), and
+  a `FailedScheduling` summary. A `FailedScheduling` entry also carries `scheduling`: `{nodes_total,
+  nodes_that_fit, reasons: [{nodes, reason, meaning}], summary}`, `reason` one of `insufficient_cpu`,
+  `insufficient_memory`, `too_many_pods`, `taint`, `cordoned`, `affinity`, `pod_affinity`,
+  `topology_spread`, `volume_affinity`, `ports`, `other` (an unknown reason's text stays only in the fenced
+  `message`). `insufficient_memory` means too little unrequested memory for the pod's request, not memory use and
+  not a MemoryPressure condition.
+- New `settled_events` (at most 10): event groups the cluster shows are over, each with `settled`, why: the pod it
+  is about no longer exists, a start-up event (`FailedScheduling`, `FailedMount`, `NetworkNotReady`,
+  `FailedCreatePodSandBox`, `FailedAttachVolume`) of a pod that is now running and ready, or a node it names
+  (`FailedDaemonPod`, a Node event) that no longer exists. A missing pod counts only when the pod listing was
+  complete. They are no longer in `warning_events`. `summary` adds `warning_events` and `settled_events` counts.
+- A Pending pod's finding carries `scheduling`: the same parsed counts, plus `cause` (`scaling_up`,
+  `autoscaler_cannot_help`, `node_provisioning_failed`, `failed_scheduling`) and `autoscaler` (Cluster
+  Autoscaler's event messages, fenced) from its `TriggeredScaleUp` / `NotTriggerScaleUp` events and status
+  ConfigMap (tools `list_scheduling_events`, `get_ca_status`, already granted). With `scaling_up` the finding is
+  `info` with reason `Unschedulable (waiting for a new node)`: CA is adding a node for it.
+- A Deployment short of replicas only because the missing pods are new (under 10 minutes) and starting with no
+  failure found on them, or waiting for a node CA is adding, gets `ReplicasStarting` (`info`) instead of
+  `ReplicasUnavailable`, and is not counted in `summary.deployments_degraded`. Info findings no longer count as
+  degraded Deployments.
 - An OOM kill also carries `suggestion` (user decision): `{field: "limits.memory", container, from, to, basis,
   note, request}`, `to` = 2 x the current limit (`check_health.OOM_LIMIT_FACTOR`), rounded up to Mi; for a
   Deployment's pod also capped by the largest eligible node (as `set_resources` caps; `check_health` then reads
@@ -568,6 +599,11 @@ Recorded for their owners; not changed from this repository.
 - **2026-11-27, II-25740** — the reply text no longer suggests kubectl, CI, GitOps or other ways to do what the
   agent does not do, also for a request that ran no steps (a node or Secret request); found live after the refusal
   change, where the reply model still added such advice. Text only; no field changed.
+- **2026-12-01, II-25740** — `health_report` says what events and scheduling failures mean (section above):
+  `warning_events[].context` and `.scheduling`, new `settled_events` (and their `summary` counts), a Pending pod's
+  `scheduling`, and `info` findings `Unschedulable (waiting for a new node)` and `ReplicasStarting` that do
+  not count as unhealthy or degraded. Events now in `settled_events` are no longer in `warning_events`. Fields
+  added; new tool use `list_scheduling_events` and `get_ca_status` in check_health (no new RBAC).
 - **2026-11-27, II-25740** — new sections "Capabilities" and "Behaviour a caller relies on" (what the agent reads,
   proposes and refuses; request values, approval, timing and results), from the ARI chat e2e. Documentation only.
 - **2026-11-27, II-25740** — new action `set_startup_probe` (fields above; `target.kind: "Deployment"`). Callers

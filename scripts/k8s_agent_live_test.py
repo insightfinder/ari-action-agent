@@ -351,7 +351,7 @@ def scenario_health_prefix(_args):
     """A Deployment's health check leaves out a prefix namesake's pods and events (e2e-web vs e2e-web-gateway)."""
     task, elapsed = _run("check the health of the e2e-web deployment")
     report = _artifact(task, "health_report") or {}
-    blob = json.dumps({k: report.get(k) for k in ("findings", "warning_events", "container_resources")})
+    blob = json.dumps({k: report.get(k) for k in ("findings", "warning_events", "settled_events", "container_resources")})
     scope = report.get("scope") or {}
     ok = (
         task["status"]["state"] == "TASK_STATE_COMPLETED"
