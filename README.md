@@ -64,7 +64,7 @@ The compose file mounts `src/`, `configs/` and `skills/`, so code changes reload
 
 ## Deploy it
 
-Run one API Deployment and one worker Deployment per agent kind, against a Temporal service of your own. Everything the processes need is in `.env.example`; set `TEMPORAL_PAYLOAD_ENCRYPTION_KEY` for any shared deployment, because requests carry model keys and repository tokens through Temporal's history.
+Run one API Deployment and one worker Deployment per agent kind, against a Temporal service of your own. Everything the processes need is in `.env.example`. `TEMPORAL_PAYLOAD_ENCRYPTION_KEY` is required: requests carry model keys and repository tokens through Temporal's history, so the API and worker refuse to start without it. `ALLOW_PLAINTEXT_TEMPORAL_PAYLOADS=true` (set in `docker-compose.yaml`) lifts that for local development only.
 
 - [`deploy/k8s/`](deploy/k8s/README.md) has plain manifests for a scratch cluster.
 - The `oncallari` Helm chart is what production uses (persistent volumes for the task store and caches, ingress, one release per kind).

@@ -39,10 +39,15 @@ class Settings(BaseSettings):
     # payload (which carries a request's LLM api_key and repo pat/ssh_key)
     # is encrypted before Temporal persists it, instead of sitting as
     # plaintext-in-base64 in Temporal's event history/Web UI — see
-    # orchestration/payload_codec.py. Unset (the local-dev default) means
-    # no encryption, matching this setting's role as a deployment-level
-    # secret, not something request-scoped.
+    # orchestration/payload_codec.py. Required: with it unset the API and
+    # worker refuse to start, unless `allow_plaintext_temporal_payloads`
+    # below is explicitly turned on.
     temporal_payload_encryption_key: str | None = None
+    # ALLOW_PLAINTEXT_TEMPORAL_PAYLOADS=true: local development only. Lets
+    # the API/worker start without TEMPORAL_PAYLOAD_ENCRYPTION_KEY, leaving
+    # request secrets in plaintext in Temporal's history. Never set it on a
+    # shared or production deployment.
+    allow_plaintext_temporal_payloads: bool = False
 
     # Inbound auth: API keys this agent accepts on `x-api-key`.
     agent_api_keys: str = "change-me-dev-key"

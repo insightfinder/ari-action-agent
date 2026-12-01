@@ -1,6 +1,7 @@
 import re
 
 from common.capabilities_base import StepContext
+from common.redaction import redact_secrets
 
 _VERDICT = re.compile(r"RESULT\s*:\s*\**\s*(PASS|FAIL)\b", re.IGNORECASE)
 
@@ -30,7 +31,10 @@ async def run(ctx: StepContext) -> dict:
         "succeeded, or 'RESULT: FAIL' otherwise, followed by the failure output."
     )
     result = await opencode(ctx, instruction)
-    text = result["text"]
+    # The build output this quotes as its failure goes into Temporal's
+    # history, the `respond` prompt and the pull request body; a test run can
+    # print a credentialed remote URL or a key.
+    text = redact_secrets(result["text"])
     verdicts = _VERDICT.findall(text)
     if not verdicts:
         return {"status": "inconclusive", "failure": text, "trace": result["trace"]}

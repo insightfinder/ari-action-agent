@@ -23,6 +23,7 @@ import os
 from urllib.parse import urlsplit, urlunsplit
 
 from common import subprocess_watch
+from common.redaction import redact_secrets
 from common.settings import get_settings
 
 
@@ -109,12 +110,21 @@ async def _communicate(proc, what: str, timeout: float | None = None):
         ) from None
 
 
+def _stderr_text(stderr: bytes) -> str:
+    """A failed git command's stderr, safe to put in an exception: git can
+    echo the remote URL it was given (e.g. `fatal: unable to access
+    'https://x-access-token:<pat>@github.com/...'`), and that message
+    travels into the step's failure reason, Temporal's history and the
+    caller's reply."""
+    return redact_secrets(stderr.decode(errors="replace"))
+
+
 def authed_url(url: str, repo_config: dict) -> str:
     """Builds a PAT-embedded clone/remote URL when `repo_config` has one;
-    otherwise returns `url` unchanged. Shared by `clone()` here and by
-    `tools/repo_cache.py`, which needs the identical transform to fetch
-    the mirror cache and to re-point a per-request clone's origin at the
-    real upstream after cloning from that local cache."""
+    otherwise returns `url` unchanged. Shared by `clone()`/`push()` here and
+    by `tools/repo_cache.py`, which needs the identical transform to fetch
+    the mirror cache. Only ever passed on the one command that needs it,
+    never persisted as a remote (see `set_origin`)."""
     if not repo_config.get("pat"):
         return url
     parts = urlsplit(url)
@@ -145,7 +155,7 @@ async def clone(repo_config: dict, workspace: str) -> str:
     )
     _, stderr = await _communicate(proc, "git clone", timeout=_CLONE_TIMEOUT_SECONDS)
     if proc.returncode != 0:
-        raise RuntimeError(f"git clone failed: {stderr.decode(errors='replace')}")
+        raise RuntimeError(f"git clone failed: {_stderr_text(stderr)}")
     return dest
 
 
@@ -164,7 +174,7 @@ async def default_branch(cache_dir: str) -> str:
     )
     stdout, stderr = await _communicate(proc, "git default branch")
     if proc.returncode != 0:
-        raise RuntimeError(f"git symbolic-ref failed: {stderr.decode(errors='replace')}")
+        raise RuntimeError(f"git symbolic-ref failed: {_stderr_text(stderr)}")
     return stdout.decode().strip()
 
 
@@ -185,13 +195,18 @@ async def branch_exists(cache_dir: str, branch: str) -> bool:
 
 
 async def set_origin(workdir: str, repo_config: dict) -> None:
-    """Re-points `origin` at the real upstream URL (PAT-embedded if
-    configured). Used after cloning from the local repo cache — that
-    clone's `origin` initially points at the cache directory, not the
-    real remote, which would be wrong for anything (a tool, or opencode
-    itself poking around) that inspects `git remote -v` expecting to see
-    the actual upstream."""
-    url = authed_url(repo_config["url"], repo_config)
+    """Re-points `origin` at the real upstream URL. Used after cloning from
+    the local repo cache — that clone's `origin` initially points at the
+    cache directory, not the real remote, which would be wrong for anything
+    (a tool, or opencode itself poking around) that inspects `git remote -v`
+    expecting to see the actual upstream.
+
+    Always the plain URL, never the PAT-embedded one: this clone's
+    `.git/config` sits in the working tree the opencode agents read and run
+    shell commands in, so a credential stored there is a credential handed
+    to the LLM. `push()` supplies the authenticated URL on its own command
+    line instead, the same way `tools/repo_cache.py` fetches the mirror."""
+    url = repo_config["url"]
     proc = await asyncio.create_subprocess_exec(
         "git", "remote", "set-url", "origin", url,
         cwd=workdir,
@@ -200,7 +215,7 @@ async def set_origin(workdir: str, repo_config: dict) -> None:
     )
     _, stderr = await _communicate(proc, "git set origin")
     if proc.returncode != 0:
-        raise RuntimeError(f"git remote set-url failed: {stderr.decode(errors='replace')}")
+        raise RuntimeError(f"git remote set-url failed: {_stderr_text(stderr)}")
 
 
 async def diff(workdir: str) -> str:
@@ -217,7 +232,7 @@ async def diff(workdir: str) -> str:
     )
     stdout, stderr = await _communicate(proc, "git diff")
     if proc.returncode != 0:
-        raise RuntimeError(f"git diff failed: {stderr.decode(errors='replace')}")
+        raise RuntimeError(f"git diff failed: {_stderr_text(stderr)}")
     return stdout.decode(errors="replace")
 
 
@@ -233,7 +248,7 @@ async def add(workdir: str, files: list[str]) -> None:
     )
     _, stderr = await _communicate(proc, "git add")
     if proc.returncode != 0:
-        raise RuntimeError(f"git add failed: {stderr.decode(errors='replace')}")
+        raise RuntimeError(f"git add failed: {_stderr_text(stderr)}")
 
 
 async def commit(workdir: str, title: str, body: str = "") -> None:
@@ -255,7 +270,7 @@ async def commit(workdir: str, title: str, body: str = "") -> None:
     )
     _, stderr = await _communicate(proc, "git commit")
     if proc.returncode != 0:
-        raise RuntimeError(f"git commit failed: {stderr.decode(errors='replace')}")
+        raise RuntimeError(f"git commit failed: {_stderr_text(stderr)}")
 
 
 async def push(workdir: str, repo_config: dict, branch: str) -> None:
@@ -282,13 +297,13 @@ async def push(workdir: str, repo_config: dict, branch: str) -> None:
     )
     _, stderr = await _communicate(proc, "git push", timeout=_NETWORK_TIMEOUT_SECONDS)
     if proc.returncode != 0:
-        raise RuntimeError(f"git push failed: {stderr.decode(errors='replace')}")
+        raise RuntimeError(f"git push failed: {_stderr_text(stderr)}")
 
 
 async def untracked_files(workdir: str) -> list[str]:
     """Paths git does not track yet, honouring .gitignore and
-    `.git/info/exclude` (so the per-request opencode.json this agent writes
-    is already excluded — see tools/opencode_cli.py).
+    `.git/info/exclude` (the per-request opencode.json this agent writes is
+    not in the working tree at all — see tools/opencode_cli.py).
 
     Exists for `generate_change` to tell a file opencode just created apart
     from one that was already lying around: it snapshots this before the
@@ -304,7 +319,7 @@ async def untracked_files(workdir: str) -> list[str]:
     )
     stdout, stderr = await _communicate(proc, "git untracked files")
     if proc.returncode != 0:
-        raise RuntimeError(f"git ls-files --others failed: {stderr.decode(errors='replace')}")
+        raise RuntimeError(f"git ls-files --others failed: {_stderr_text(stderr)}")
     return [line for line in stdout.decode(errors="replace").splitlines() if line.strip()]
 
 
@@ -347,7 +362,7 @@ async def intent_to_add(workdir: str, files: list[str]) -> None:
     )
     _, stderr = await _communicate(proc, "git intent-to-add")
     if proc.returncode != 0:
-        raise RuntimeError(f"git add -N failed: {stderr.decode(errors='replace')}")
+        raise RuntimeError(f"git add -N failed: {_stderr_text(stderr)}")
 
 
 async def changed_files(workdir: str) -> list[str]:
@@ -365,5 +380,5 @@ async def changed_files(workdir: str) -> list[str]:
     )
     stdout, stderr = await _communicate(proc, "git changed files")
     if proc.returncode != 0:
-        raise RuntimeError(f"git diff --name-only failed: {stderr.decode(errors='replace')}")
+        raise RuntimeError(f"git diff --name-only failed: {_stderr_text(stderr)}")
     return [line for line in stdout.decode(errors="replace").splitlines() if line.strip()]

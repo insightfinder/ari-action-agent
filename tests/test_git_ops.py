@@ -416,3 +416,89 @@ async def test_intent_to_add_is_a_no_op_for_an_empty_list(repo):
 async def test_intent_to_add_raises_clearly_on_a_bad_path(repo):
     with pytest.raises(RuntimeError, match="git add -N failed"):
         await git_ops.intent_to_add(str(repo), ["no/such/file.md"])
+
+
+# --- credentials never leave in error text or .git/config ----------------
+
+_PAT = "ghp_" + "A" * 36
+_REPO = {"url": "https://github.com/example/repo", "pat": _PAT}
+
+
+class _FailedGit:
+    """A git process that failed and echoed the credentialed URL it was given,
+    the way `fatal: unable to access 'https://x-access-token:<pat>@...'` does."""
+
+    pid = 4242
+    returncode = 128
+
+    def __init__(self, stderr: bytes):
+        self._stderr = stderr
+
+    async def communicate(self):
+        return b"", self._stderr
+
+    def kill(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_a_failed_push_never_puts_the_pat_in_its_error(tmp_path, monkeypatch):
+    seen = []
+
+    async def fake_exec(*args, **kwargs):
+        seen.append(args)
+        url = next(a for a in args if "x-access-token" in a)
+        return _FailedGit(f"fatal: unable to access '{url}/': Could not resolve host\n".encode())
+
+    monkeypatch.setattr(git_ops.asyncio, "create_subprocess_exec", fake_exec)
+    with pytest.raises(RuntimeError) as excinfo:
+        await git_ops.push(str(tmp_path), _REPO, "ari/change-1")
+
+    message = str(excinfo.value)
+    assert message.startswith("git push failed")
+    assert _PAT not in message
+    assert "https://[REDACTED]@github.com/example/repo" in message
+    # The push itself still carries the credential, on its own command line.
+    assert f"https://x-access-token:{_PAT}@github.com/example/repo" in seen[0]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_clone_never_puts_the_pat_in_its_error(tmp_path, monkeypatch):
+    async def fake_exec(*args, **kwargs):
+        url = next(a for a in args if "x-access-token" in a)
+        return _FailedGit(f"fatal: repository '{url}' not found\n".encode())
+
+    monkeypatch.setattr(git_ops.asyncio, "create_subprocess_exec", fake_exec)
+    with pytest.raises(RuntimeError) as excinfo:
+        await git_ops.clone(_REPO, str(tmp_path))
+
+    assert _PAT not in str(excinfo.value)
+    assert "git clone failed" in str(excinfo.value)
+
+
+def test_a_failed_mirror_fetch_never_puts_the_pat_in_its_error(monkeypatch):
+    from ari_oncall_agent.tools import repo_cache
+
+    def fake_run(args, **kwargs):
+        return subprocess.CompletedProcess(args, 128, "", f"fatal: unable to access '{args[2]}/': 403\n")
+
+    monkeypatch.setattr(repo_cache.subprocess, "run", fake_run)
+    authed = git_ops.authed_url(_REPO["url"], _REPO)
+    with pytest.raises(RuntimeError) as excinfo:
+        repo_cache._run(["git", "fetch", authed, "+refs/*:refs/*", "--prune"])
+
+    message = str(excinfo.value)
+    assert _PAT not in message
+    # Both the command label and git's own stderr are scrubbed.
+    assert message.startswith("git fetch https://[REDACTED]@github.com/example/repo failed:")
+    assert message.count("[REDACTED]") == 2
+
+
+@pytest.mark.asyncio
+async def test_set_origin_stores_the_plain_url_never_the_pat(repo):
+    _run("remote", "add", "origin", "/somewhere/local-cache", cwd=repo)
+
+    await git_ops.set_origin(str(repo), _REPO)
+
+    assert _output("remote", "get-url", "origin", cwd=repo).strip() == _REPO["url"]
+    assert _PAT not in (repo / ".git" / "config").read_text()

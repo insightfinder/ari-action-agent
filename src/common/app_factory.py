@@ -21,6 +21,7 @@ from common.a2a_server.auth import ApiKeyCallContextBuilder, ApiKeyMiddleware
 from common.a2a_server.executor import AriAgentExecutor
 from common.a2a_server.reconciler import reconcile_unfinished_tasks
 from common.a2a_server.task_store import build_task_store
+from common.orchestration.temporal_client import data_converter_from_settings
 from common.settings import get_settings
 
 
@@ -63,6 +64,10 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        # Refuse to start without a payload encryption key (unless the
+        # local-dev opt-out is set) rather than on the first request, when
+        # the Temporal client is first built.
+        data_converter_from_settings(settings)
         tracing.init_tracing(settings.agent_name, settings.trace_server_url, settings.environment)
         reconcile = asyncio.create_task(reconcile_unfinished_tasks(task_store))
         try:
