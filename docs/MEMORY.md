@@ -7044,3 +7044,36 @@ template finalizers, generateName and pod-level resources denied) and v1.30.13 1
 served there).
 Not verified: no image built or deployed, no live run on test, chart 0.3.22 not installed on test (needs the user's
 OK and a test-fluxcd bump).
+
+
+## 2026-12-01 - Health check says what events and scheduling failures mean (II-25740)
+
+The user showed an ARI chat answer from prod ("show me problematic pods in IF Prod", agent 2611260229-main, chart
+0.3.13) and asked whether the branch would now answer it right. It would not: the reply read raw Warning events as
+faults. Checked read-only on prod (kubectl get with my kubeconfig): `configmap/alloy` exists ("missing Alloy
+config object" was the kubelet's `object "monitor"/"alloy" not registered`, a new node's first seconds); node
+ip-172-31-8-29 no longer existed (the "failed DaemonSet pods" were `FailedDaemonPod` on a node CA removed);
+"memory pressure on 41 nodes" was FailedScheduling's "N Insufficient memory" (requests vs allocatable); the
+"degraded" workers were autoscaled and scaling up (2/2 an hour later). The user said do the fix ("做").
+
+- New `tools/event_context.py`: `scheduling_failure` parses "0/N nodes are available: ..." into counts per reason
+  with a plain meaning; `event_context` gives a sentence for not-registered / cache-sync / CNI / FailedDaemonPod /
+  FailedScheduling wordings; `settled_because` says an event group is over (pod gone with a complete listing, a
+  start-up event of a pod now ready, a node gone).
+- `check_health`: `warning_events` keep only ongoing groups (with `context` / `scheduling`); new `settled_events`;
+  summary counts. Pending pods get `scheduling` with Cluster Autoscaler's verdict (`capacity.classify_pending` per
+  Deployment and namespace, at most 5 namespaces); `scaling_up` makes the finding info. A Deployment whose missing
+  pods are new (< 600 s, no failure found) or waiting on a CA node gets `ReplicasStarting` (info) and is not counted
+  as degraded. Tools `list_scheduling_events` and `get_ca_status` added to check_health (configs; no new RBAC).
+- `meta.py` respond note: read events through `context` / `scheduling`, `settled_events` only as past, info
+  findings are not faults. Live script: the prefix scenario also checks `settled_events`. Interface doc section and
+  changelog entry.
+
+Verified: suite on 3.12 1733 passed, 3 skipped (10 new: tests/test_k8s_event_context.py, 4 check_health tests).
+Read-only run of the new check_health against prod (local, my kubeconfig, cluster scope, no LLM): 5 FailedDaemonPod
+groups (~810 each) on removed node ip-172-31-4-16 and FailedScheduling / FailedMount / NetworkNotReady of pods
+since gone or ready moved to `settled_events`; 4 groups stayed ongoing (an ebs-csi FailedKillPod, two Unhealthy,
+an InvalidDiskCapacity); two Deployments with a running-but-not-ready pod near its CPU limit stayed
+`ReplicasUnavailable` (correct: not new pods). No scale-up was in progress on prod, so `ReplicasStarting` and the
+CA `scaling_up` path are covered by unit tests only. Not verified: the reply model's wording (no LLM key locally;
+the live e2e on test will run it), deployed image.

@@ -9,7 +9,7 @@ missing image without re-deriving anything.
 from datetime import datetime, timedelta
 
 from ..stepkit import cluster_message
-from . import quantities
+from . import event_context, quantities
 
 _WAITING_ERRORS = {
     "CrashLoopBackOff",
@@ -200,15 +200,19 @@ def pod_findings(pod: dict, kills: list[dict] | None = None) -> list[dict]:
     if pod.get("phase") == "Pending":
         scheduled = next((c for c in pod.get("conditions") or [] if c.get("type") == "PodScheduled"), None)
         if scheduled and scheduled.get("status") == "False":
-            findings.append(
-                _finding(
-                    "critical",
-                    "Pod",
-                    pod,
-                    scheduled.get("reason") or "Unschedulable",
-                    cluster_message(scheduled.get("message")) or "pod is not scheduled",
-                )
+            finding = _finding(
+                "critical",
+                "Pod",
+                pod,
+                scheduled.get("reason") or "Unschedulable",
+                cluster_message(scheduled.get("message")) or "pod is not scheduled",
             )
+            # What the scheduler's counts mean ("50 Insufficient memory" is about requests, not memory use).
+            parsed = event_context.scheduling_failure(scheduled.get("message"))
+            if parsed:
+                finding["scheduling"] = parsed
+            finding["pending"] = True
+            findings.append(finding)
     if pod.get("phase") == "Failed":
         findings.append(_finding("critical", "Pod", pod, pod.get("reason") or "Failed", "pod phase is Failed"))
 
@@ -289,9 +293,9 @@ def deployment_findings(dep: dict) -> list[dict]:
         if cond.get("type") == "ReplicaFailure" and cond.get("status") == "True":
             findings.append(_finding("critical", "Deployment", dep, cond.get("reason") or "ReplicaFailure", cluster_message(cond.get("message")) or ""))
     if available < desired:
-        findings.append(
-            _finding("warning", "Deployment", dep, "ReplicasUnavailable", f"{available}/{desired} replicas available")
-        )
+        finding = _finding("warning", "Deployment", dep, "ReplicasUnavailable", f"{available}/{desired} replicas available")
+        finding["missing"] = desired - available
+        findings.append(finding)
     return findings
 
 

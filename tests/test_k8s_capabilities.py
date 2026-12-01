@@ -1099,3 +1099,92 @@ async def test_event_messages_are_fenced(cluster):
     report = (await check_health.run(_ctx("check_health", "check checkout", results=_resolved("checkout"))))["report"]
     messages = [e["message"] for e in report["warning_events"] if e["message"]]
     assert messages and all(m.startswith("<<<UNTRUSTED CLUSTER MESSAGE") for m in messages)
+
+
+
+# ---------------------------------------------------------------- check_health: what events and scheduling mean
+
+
+def _scaling_cluster(cluster, triggered=True, pending_minutes=3, not_ready_minutes=2):
+    """Deployment worker 1/3 available: one pod waiting for a node, one new pod not ready yet."""
+    status = {"observedGeneration": 7, "replicas": 3, "readyReplicas": 1, "availableReplicas": 1, "updatedReplicas": 3,
+              "conditions": [{"type": "Progressing", "status": "True", "reason": "ReplicaSetUpdated"}]}
+    unscheduled = [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+                    "message": "0/5 nodes are available: 1 node(s) had untolerated taint(s), 4 Insufficient memory."}]
+    starting = [{"name": "app", "ready": False, "restartCount": 0, "state": {"running": {"startedAt": fx.iso(1)}}}]
+    cluster.objects["Deployment"] = [fx.deployment("worker", replicas=3, status=status)]
+    cluster.objects["Pod"] = [
+        fx.pod(f"worker-{fx.TEMPLATE_HASH}-a1b2c", app="worker"),
+        fx.pod(f"worker-{fx.TEMPLATE_HASH}-d3f4g", app="worker", node=None, phase="Pending", containers=[{"name": "app", "ready": False, "restartCount": 0, "state": {"waiting": {"reason": "ContainerCreating"}}}],
+               conditions=unscheduled, created=fx.iso(pending_minutes)),
+        fx.pod(f"worker-{fx.TEMPLATE_HASH}-h5j6k", app="worker", containers=starting, created=fx.iso(not_ready_minutes)),
+    ]
+    cluster.objects["Event"] = [
+        fx.event("FailedScheduling", f"worker-{fx.TEMPLATE_HASH}-d3f4g", unscheduled[0]["message"]),
+    ] + ([fx.event("TriggeredScaleUp", f"worker-{fx.TEMPLATE_HASH}-d3f4g", "pod triggered scale-up: [{eks-a 3->4 (max: 10)}]", type_="Normal")] if triggered else [])
+
+
+def _shop():
+    return {"find_workload": {"resolution": {"scope": "namespace", "namespace": "shop", "name": None}}}
+
+
+@pytest.mark.asyncio
+async def test_check_health_a_scale_up_waiting_for_a_node_is_not_degraded(cluster):
+    _scaling_cluster(cluster)
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    pending = next(f for f in report["findings"] if f["name"].endswith("d3f4g"))
+    assert pending["severity"] == "info" and pending["scheduling"]["cause"] == "scaling_up"
+    assert [r["reason"] for r in pending["scheduling"]["reasons"]] == ["taint", "insufficient_memory"]
+    dep = next(f for f in report["findings"] if f["kind"] == "Deployment")
+    assert dep["reason"] == "ReplicasStarting" and dep["severity"] == "info" and "Cluster Autoscaler" in dep["evidence"]
+    assert report["summary"]["deployments_degraded"] == 0 and report["summary"]["pods_unhealthy"] == 0
+    assert not any("pending" in f or "missing" in f for f in report["findings"])
+    event = next(e for e in report["warning_events"] if e["reason"] == "FailedScheduling")
+    assert "not a MemoryPressure condition" in event["context"] and event["scheduling"]["nodes_total"] == 5
+
+
+@pytest.mark.asyncio
+async def test_check_health_unschedulable_without_a_scale_up_stays_a_problem(cluster):
+    _scaling_cluster(cluster, triggered=False)
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    pending = next(f for f in report["findings"] if f["name"].endswith("d3f4g"))
+    assert pending["severity"] == "critical" and pending["scheduling"]["cause"] == "failed_scheduling"
+    dep = next(f for f in report["findings"] if f["kind"] == "Deployment")
+    assert dep["reason"] == "ReplicasUnavailable" and report["summary"]["deployments_degraded"] == 1
+
+
+@pytest.mark.asyncio
+async def test_check_health_a_pod_not_ready_for_long_keeps_its_deployment_degraded(cluster):
+    _scaling_cluster(cluster, not_ready_minutes=30)
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    dep = next(f for f in report["findings"] if f["kind"] == "Deployment")
+    assert dep["reason"] == "ReplicasUnavailable" and dep["severity"] == "warning"
+
+
+@pytest.mark.asyncio
+async def test_check_health_moves_events_that_are_over_to_settled(cluster):
+    ready = f"checkout-{fx.TEMPLATE_HASH}-r1r2r"
+    stuck = f"checkout-{fx.TEMPLATE_HASH}-s1s2s"
+    creating = [{"name": "app", "ready": False, "restartCount": 0, "state": {"waiting": {"reason": "ContainerCreating"}}}]
+    cluster.objects["Pod"] = [fx.pod(ready), fx.pod(stuck, phase="Pending", containers=creating)]
+    not_registered = 'MountVolume.SetUp failed for volume "config" : object "shop"/"cfg" not registered'
+    cluster.objects["Event"] = [
+        fx.event("FailedDaemonPod", "agent", "Found failed daemon pod shop/agent-x on node node-gone, will try to kill it", kind="DaemonSet", count=800),
+        fx.event("FailedMount", ready, not_registered),
+        fx.event("FailedMount", stuck, not_registered),
+        fx.event("NetworkNotReady", "gone-pod", "network is not ready: cni plugin not initialized"),
+        fx.event("Unhealthy", ready, "Readiness probe failed"),
+    ]
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    settled = {e["object"]: e for e in report["settled_events"]}
+    ongoing = {e["object"]: e for e in report["warning_events"]}
+    assert "node node-gone no longer exists" in settled["DaemonSet/shop/agent"]["settled"]
+    assert "has since started" in settled[f"Pod/shop/{ready}"]["settled"]
+    assert "no longer exists" in settled["Pod/shop/gone-pod"]["settled"]
+    assert "not mean the object is missing" in ongoing[f"Pod/shop/{stuck}"]["context"]
+    assert set(ongoing) == {f"Pod/shop/{stuck}", f"Pod/shop/{ready}"}
+    assert report["summary"]["settled_events"] == 3 and report["summary"]["warning_events"] == 2
+    # Messages stay fenced in both lists; the rules' own fields never reach the report.
+    for entry in report["settled_events"] + report["warning_events"]:
+        assert entry["message"].startswith("<<<UNTRUSTED CLUSTER MESSAGE")
+        assert "raw_message" not in entry and "involved" not in entry
