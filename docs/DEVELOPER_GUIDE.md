@@ -517,7 +517,12 @@ a request never carries cluster credentials.
   whole cluster — crash loops with the previous container's termination
   reason and what killed it (OOMKilled, a startup or liveness probe),
   image pull failures, unschedulable pods, restarts, warning events, usage
-  near limits — plus the gaps it could not check. Artifact: `health_report`.
+  near limits — plus the gaps it could not check. Events are read by rule
+  (`tools/event_context.py`): what a scheduler or kubelet wording means
+  (`context`, `scheduling`), and events that are over (pod or node gone, a
+  pod's start-up events once it is ready) go to `settled_events`; a scale-up
+  still starting or waiting for a Cluster Autoscaler node is `info`, not a
+  fault. Artifact: `health_report`.
 - **Listings** (read-only): any readable kind as a table, filtered,
   sorted and capped in code. Artifact: `query_result`.
 - **Changes**, always proposed first and applied only after approval, to

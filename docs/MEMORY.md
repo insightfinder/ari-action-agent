@@ -7635,21 +7635,31 @@ ip-172-31-8-29 no longer existed (the "failed DaemonSet pods" were `FailedDaemon
 - New `tools/event_context.py`: `scheduling_failure` parses "0/N nodes are available: ..." into counts per reason
   with a plain meaning; `event_context` gives a sentence for not-registered / cache-sync / CNI / FailedDaemonPod /
   FailedScheduling wordings; `settled_because` says an event group is over (pod gone with a complete listing, a
-  start-up event of a pod now ready, a node gone).
+  start-up event last seen before the pod's containers started, on a pod now ready, a node gone). Names from an
+  event are repeated only when DNS-1123 shaped (security review of the commit: event fields are writable by any
+  event creator).
 - `check_health`: `warning_events` keep only ongoing groups (with `context` / `scheduling`); new `settled_events`;
   summary counts. Pending pods get `scheduling` with Cluster Autoscaler's verdict (`capacity.classify_pending` per
-  Deployment and namespace, at most 5 namespaces); `scaling_up` makes the finding info. A Deployment whose missing
-  pods are new (< 600 s, no failure found) or waiting on a CA node gets `ReplicasStarting` (info) and is not counted
-  as degraded. Tools `list_scheduling_events` and `get_ca_status` added to check_health (configs; no new RBAC).
+  pod, at most 5 namespaces, kube-system read once). The finding becomes info only with the pod's own
+  TriggeredScaleUp, CA's status ConfigMap showing a scale-up (InProgress or a group target above registered: a
+  TriggeredScaleUp event alone can be forged by anything that may create events, per the security review), and the
+  pod Pending <= 600 s (advisor review: a per-Deployment, unbounded verdict hid a pod pending 25 min). A Deployment
+  whose missing pods are new (< 600 s, no failure; a near-limit usage reading is not a failure, seen on prod: a new
+  JVM pod at 100% CPU) or waiting on a CA node gets `ReplicasStarting` (info) and is not counted as degraded. The
+  workload scope keeps its listing's incomplete flag (it was lost by the filter). Tools `list_scheduling_events` and `get_ca_status` added to check_health (configs; no new RBAC).
 - `meta.py` respond note: read events through `context` / `scheduling`, `settled_events` only as past, info
   findings are not faults. Live script: the prefix scenario also checks `settled_events`. Interface doc section and
   changelog entry.
 
-Verified: suite on 3.12 1733 passed, 3 skipped (10 new: tests/test_k8s_event_context.py, 4 check_health tests).
+Verified: suite on 3.12 1738 passed, 3 skipped (tests/test_k8s_event_context.py, 7 check_health tests incl. a forged
+TriggeredScaleUp without CA status, a pod pending 25 min, a mount failure after the pod started, odd names).
 Read-only run of the new check_health against prod (local, my kubeconfig, cluster scope, no LLM): 5 FailedDaemonPod
 groups (~810 each) on removed node ip-172-31-4-16 and FailedScheduling / FailedMount / NetworkNotReady of pods
 since gone or ready moved to `settled_events`; 4 groups stayed ongoing (an ebs-csi FailedKillPod, two Unhealthy,
 an InvalidDiskCapacity); two Deployments with a running-but-not-ready pod near its CPU limit stayed
-`ReplicasUnavailable` (correct: not new pods). No scale-up was in progress on prod, so `ReplicasStarting` and the
-CA `scaling_up` path are covered by unit tests only. Not verified: the reply model's wording (no LLM key locally;
+`ReplicasUnavailable` (correct: not new pods). A second run, during a real scale-up on prod: causalworker 2/4 with
+two pods under 2 min old became `ReplicasStarting` (info); logsavenidworker 2/4 stayed `ReplicasUnavailable` until
+the near-limit exclusion (its new pod at 100% CPU), after which the same rule applies; ~200 events of pods on
+removed nodes (NodeShutdown, FailedDaemonPod) settled. The CA `scaling_up` path (Pending pods) is covered by unit
+tests only: no pod was Pending during the runs. Not verified: the reply model's wording (no LLM key locally;
 the live e2e on test will run it), deployed image.

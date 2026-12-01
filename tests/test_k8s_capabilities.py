@@ -1105,8 +1105,12 @@ async def test_event_messages_are_fenced(cluster):
 # ---------------------------------------------------------------- check_health: what events and scheduling mean
 
 
-def _scaling_cluster(cluster, triggered=True, pending_minutes=3, not_ready_minutes=2):
+CA_SCALING_UP = fx.CA_STATUS_YAML.replace("cloudProviderTarget: 6", "cloudProviderTarget: 7")
+
+
+def _scaling_cluster(cluster, triggered=True, pending_minutes=3, not_ready_minutes=2, ca_status=CA_SCALING_UP):
     """Deployment worker 1/3 available: one pod waiting for a node, one new pod not ready yet."""
+    cluster.objects["ConfigMap"] = [{"metadata": {"name": "cluster-autoscaler-status", "namespace": "kube-system"}, "data": {"status": ca_status}}]
     status = {"observedGeneration": 7, "replicas": 3, "readyReplicas": 1, "availableReplicas": 1, "updatedReplicas": 3,
               "conditions": [{"type": "Progressing", "status": "True", "reason": "ReplicaSetUpdated"}]}
     unscheduled = [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
@@ -1154,6 +1158,26 @@ async def test_check_health_unschedulable_without_a_scale_up_stays_a_problem(clu
 
 
 @pytest.mark.asyncio
+async def test_check_health_a_scale_up_event_without_ca_status_behind_it_clears_nothing(cluster):
+    # A TriggeredScaleUp anyone could have written, while Cluster Autoscaler's status shows no scale-up.
+    _scaling_cluster(cluster, ca_status=fx.CA_STATUS_YAML)
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    pending = next(f for f in report["findings"] if f["name"].endswith("d3f4g"))
+    assert pending["severity"] == "critical" and pending["scheduling"]["cause"] == "scaling_up"
+    assert report["summary"]["deployments_degraded"] == 1
+
+
+@pytest.mark.asyncio
+async def test_check_health_a_pod_pending_long_stays_a_problem_despite_a_scale_up(cluster):
+    _scaling_cluster(cluster, pending_minutes=25)
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    pending = next(f for f in report["findings"] if f["name"].endswith("d3f4g"))
+    assert pending["severity"] == "critical" and report["summary"]["pods_unhealthy"] == 1
+    dep = next(f for f in report["findings"] if f["kind"] == "Deployment")
+    assert dep["reason"] == "ReplicasUnavailable"
+
+
+@pytest.mark.asyncio
 async def test_check_health_a_pod_not_ready_for_long_keeps_its_deployment_degraded(cluster):
     _scaling_cluster(cluster, not_ready_minutes=30)
     report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
@@ -1166,7 +1190,8 @@ async def test_check_health_moves_events_that_are_over_to_settled(cluster):
     ready = f"checkout-{fx.TEMPLATE_HASH}-r1r2r"
     stuck = f"checkout-{fx.TEMPLATE_HASH}-s1s2s"
     creating = [{"name": "app", "ready": False, "restartCount": 0, "state": {"waiting": {"reason": "ContainerCreating"}}}]
-    cluster.objects["Pod"] = [fx.pod(ready), fx.pod(stuck, phase="Pending", containers=creating)]
+    started = [{"name": "app", "ready": True, "restartCount": 0, "state": {"running": {"startedAt": fx.iso(0.5)}}}]
+    cluster.objects["Pod"] = [fx.pod(ready, containers=started), fx.pod(stuck, phase="Pending", containers=creating)]
     not_registered = 'MountVolume.SetUp failed for volume "config" : object "shop"/"cfg" not registered'
     cluster.objects["Event"] = [
         fx.event("FailedDaemonPod", "agent", "Found failed daemon pod shop/agent-x on node node-gone, will try to kill it", kind="DaemonSet", count=800),
@@ -1188,3 +1213,19 @@ async def test_check_health_moves_events_that_are_over_to_settled(cluster):
     for entry in report["settled_events"] + report["warning_events"]:
         assert entry["message"].startswith("<<<UNTRUSTED CLUSTER MESSAGE")
         assert "raw_message" not in entry and "involved" not in entry
+
+
+@pytest.mark.asyncio
+async def test_check_health_a_new_pod_at_its_cpu_limit_is_still_starting(cluster):
+    # Seen on prod (2026-12-01): a new JVM pod at 100% of its CPU limit for its first minute.
+    _scaling_cluster(cluster)
+    name = f"worker-{fx.TEMPLATE_HASH}-h5j6k"
+    starting = [{"name": "app", "ready": False, "restartCount": 0, "state": {"running": {"startedAt": fx.iso(1)}}}]
+    cluster.objects["Pod"] = [p for p in cluster.objects["Pod"] if p["metadata"]["name"] != name] + [
+        fx.pod(name, app="worker", containers=starting, created=fx.iso(1), limits={"cpu": "1", "memory": "2Gi"})
+    ]
+    cluster.objects["PodMetrics"] = [fx.pod_metrics(name, cpu="995m")]
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    assert any(f["reason"] == "NearCpuLimit" for f in report["findings"])
+    dep = next(f for f in report["findings"] if f["kind"] == "Deployment")
+    assert dep["reason"] == "ReplicasStarting"

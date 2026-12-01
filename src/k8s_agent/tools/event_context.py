@@ -11,6 +11,7 @@ about is gone, or has started and is ready, or the node it names no longer exist
 """
 
 import re
+from datetime import datetime, timedelta
 
 # The scheduler's FailedScheduling / PodScheduled message: "0/75 nodes are available: 1 node(s) were
 # unschedulable, 24 node(s) had untolerated taint(s), 50 Insufficient memory. no new claims to deallocate,
@@ -102,6 +103,11 @@ def event_context(group: dict) -> str | None:
         return "the kubelet's cache was still syncing (usual on a node that just started); not a missing object"
     if reason == "NetworkNotReady" or _CNI.search(message):
         return "the node's network plugin had not started yet (usual in a new node's first minute)"
+    if reason == "NodeShutdown":
+        return (
+            "the pod's node is shutting down (Cluster Autoscaler removing it, or the instance being replaced); a "
+            "controller's pods are started again elsewhere"
+        )
     if reason == "FailedDaemonPod" and _DAEMON_POD.search(message):
         return (
             "the DaemonSet controller found its pod failed on that node and replaces it; on a node that is being "
@@ -114,7 +120,36 @@ def event_context(group: dict) -> str | None:
     return None
 
 
-def _ready(pod: dict) -> bool:
+# A Kubernetes object name (DNS-1123 subdomain). Names in rule output come from event fields any writer of
+# events sets, so only a name of this shape is repeated; anything else is "the pod" / "the node".
+_NAME = re.compile(r"^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")
+# Event and container times come from different clocks (kubelet, runtime).
+_CLOCK_SLACK_SECONDS = 5
+
+
+def _named(kind: str, name) -> str:
+    return f"{kind} {name}" if isinstance(name, str) and _NAME.match(name) else f"the {kind}"
+
+
+def _parse_time(value):
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def _started_after(pod: dict, seen) -> bool:
+    """Whether every container of the pod started its current run after the event was last seen (so the event
+    belongs to the pod's start, not to the pod as it runs now)."""
+    at = _parse_time(seen)
+    containers = pod.get("containers") or []
+    starts = [s for s in (_parse_time((c.get("state") or {}).get("started_at")) for c in containers) if s is not None]
+    if at is None or not containers or len(starts) != len(containers):
+        return False
+    return at <= min(starts) + timedelta(seconds=_CLOCK_SLACK_SECONDS)
+
+
+def pod_ready(pod: dict) -> bool:
     containers = pod.get("containers") or []
     return pod.get("phase") == "Running" and not pod.get("deleting") and bool(containers) and all(c.get("ready") for c in containers)
 
@@ -131,18 +166,20 @@ def settled_because(group: dict, pods: dict | None, nodes: set[str] | None) -> s
     if kind == "Pod" and pods is not None:
         pod = pods.get((namespace, name))
         if pod is None:
-            return f"pod {name} no longer exists (scaled down or replaced since)"
-        if reason in _START_REASONS and _ready(pod):
-            return f"pod {name} has since started and is ready: this was while it was starting"
+            return f"{_named('pod', name)} no longer exists (scaled down or replaced since)"
+        # Only an event from before the pod's containers started: a running pod can still fail a mount (its
+        # Secret deleted) or lose its network (the CNI restarted), and that is current.
+        if reason in _START_REASONS and pod_ready(pod) and _started_after(pod, group.get("last_seen")):
+            return f"{_named('pod', name)} has since started and is ready: this was while it was starting"
     if kind == "Node" and nodes is not None and name not in nodes:
-        return f"node {name} no longer exists (Cluster Autoscaler removed it, or it was replaced)"
+        return f"{_named('node', name)} no longer exists (Cluster Autoscaler removed it, or it was replaced)"
     daemon = _DAEMON_POD.search(message) if reason == "FailedDaemonPod" else None
     if daemon:
         pod_ns, pod_name, node = daemon.groups()
         if nodes is not None and node not in nodes:
-            return f"node {node} no longer exists (Cluster Autoscaler removed it, or it was replaced)"
+            return f"{_named('node', node)} no longer exists (Cluster Autoscaler removed it, or it was replaced)"
         if pods is not None and (pod_ns, pod_name) not in pods:
-            return f"the failed pod {pod_name} has been removed"
+            return f"the failed {_named('pod', pod_name)} has been removed"
     return None
 
 
