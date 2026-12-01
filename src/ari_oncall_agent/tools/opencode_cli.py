@@ -1,6 +1,6 @@
 """oncall agent's own opencode wiring: which capability maps to which
 scoped opencode agent, each agent's least-privilege permission block, and
-the per-request opencode.json (LLM key, GitHub MCP server + PAT). The
+the per-call opencode.json (LLM key, scoped agents). The
 actual subprocess/event-parsing/tracing mechanics are agent-kind-agnostic
 and live in common/opencode_runtime.py — this module supplies only what's
 specific to fixing code.
@@ -19,6 +19,8 @@ safety net rather than removed outright.
 import copy
 import json
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -193,16 +195,26 @@ def _protected_branch_push_denies(repo_url: str) -> dict[str, str]:
     return denies
 
 
-def write_config(workdir: str, llm: dict, repo: dict) -> str:
-    """Writes a per-request opencode.json into the cloned repo dir. Called
-    once, right after clone, before any opencode invocation. Torn down with
-    the rest of the sandbox in cleanup_workspace — nothing here outlives
-    the request.
+def write_config(workdir: str, llm: dict, repo: dict, *, include_github_mcp: bool = False) -> str:
+    """Writes an opencode.json for one opencode call and returns its path.
+
+    Never inside `workdir` (the cloned repo) or the request's sandbox: the
+    file holds the LLM key, and the change/verify agents read files and run
+    shell commands in that tree. It goes in a fresh private temp directory
+    (0700, file 0600) instead, which `run_opencode` points opencode at via
+    `OPENCODE_CONFIG` and deletes when the call ends. `workdir` is still
+    read, for the repository's own skills.
+
+    The GitHub MCP server entry (and with it the `Bearer <PAT>` header) is
+    written only when `include_github_mcp` is set. Only `ari-publish` has
+    GitHub tools enabled, and nothing runs that agent any more (publish_pr
+    is plain REST; see capabilities/publish_pr.py), so generate_change and
+    verify never get the PAT in their config.
     """
     settings = get_settings()
 
     agent_defs = copy.deepcopy(_AGENT_DEFS)
-    protected_denies = _protected_branch_push_denies(repo["url"])
+    protected_denies = _protected_branch_push_denies(repo.get("url", ""))
     if protected_denies:
         # Denies first so they're the most specific entries ahead of the
         # blanket `"git *": "allow"` — same specific-before-general
@@ -234,7 +246,7 @@ def write_config(workdir: str, llm: dict, repo: dict) -> str:
         "agent": agent_defs,
     }
 
-    if repo.get("pat"):
+    if include_github_mcp and repo.get("pat"):
         config["mcp"] = {
             "github": {
                 "type": "remote",
@@ -245,17 +257,16 @@ def write_config(workdir: str, llm: dict, repo: dict) -> str:
             }
         }
 
-    path = Path(workdir) / "opencode.json"
-    path.write_text(json.dumps(config, indent=2))
+    config_dir = tempfile.mkdtemp(prefix="ari-opencode-config-")  # mode 0700
+    path = os.path.join(config_dir, "opencode.json")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(config, indent=2))
+    return path
 
-    # Keep it out of `git status`/diffs/the eventual PR without touching the
-    # repo's own .gitignore (which is itself something opencode might edit).
-    exclude_path = Path(workdir) / ".git" / "info" / "exclude"
-    if exclude_path.parent.is_dir():
-        with exclude_path.open("a") as f:
-            f.write("\nopencode.json\n")
 
-    return str(path)
+def _remove_config(path: str) -> None:
+    shutil.rmtree(os.path.dirname(path), ignore_errors=True)
 
 
 def _build_cache_env(build_cache_root: str) -> dict[str, str]:
@@ -302,6 +313,22 @@ async def run_opencode(ctx, instruction: str, *, continue_session: bool | None =
     """
     agent = CAPABILITY_AGENTS[ctx.capability]
 
+    # The config comes from outside the repo (see write_config), and the
+    # repository's own opencode.json / .opencode directories are ignored, as
+    # run_skill already does: opencode merges project config over
+    # OPENCODE_CONFIG, so a target repo's own file would otherwise override
+    # our agent permissions or provider settings.
+    config_path = write_config(
+        ctx.repo_dir, ctx.config["llm"], ctx.config.get("repo") or {}, include_github_mcp=agent == "ari-publish"
+    )
+    config_env = {"OPENCODE_CONFIG": config_path, "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
+    try:
+        return await _run_opencode_with_config(ctx, instruction, agent, continue_session, config_env)
+    finally:
+        _remove_config(config_path)
+
+
+async def _run_opencode_with_config(ctx, instruction: str, agent: str, continue_session, config_env: dict) -> dict:
     if ctx.capability == "verify":
         # Only verify's bash commands (mvn/go/npm, run via opencode's bash
         # tool, which inherits this process's env) benefit from a real
@@ -319,10 +346,15 @@ async def run_opencode(ctx, instruction: str, *, continue_session: bool | None =
                 instruction,
                 agent,
                 continue_session=continue_session,
-                extra_env=_build_cache_env(build_cache_root),
+                extra_env={**_build_cache_env(build_cache_root), **config_env},
+                drop_env=SERVICE_SECRET_ENV,
             )
 
-    return await _run_opencode(ctx, instruction, agent, continue_session=continue_session)
+    # The agent's shell inherits this environment; the worker's own service
+    # secrets have no business in it (run_skill drops them the same way).
+    return await _run_opencode(
+        ctx, instruction, agent, continue_session=continue_session, extra_env=config_env, drop_env=SERVICE_SECRET_ENV
+    )
 
 
 def skill_agent_definition(skill: skills.Skill, skill_dir: str) -> dict:

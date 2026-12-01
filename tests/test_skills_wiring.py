@@ -1,5 +1,6 @@
 import json
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -33,6 +34,13 @@ class FakeProcess:
 
     async def communicate(self):
         return b"", b""
+
+
+@pytest.fixture(autouse=True)
+def _private_config_dirs_under_pytest(monkeypatch, tmp_path_factory):
+    """write_config puts each opencode.json in its own temp dir; keep the
+    ones tests never remove under pytest's own temp root, not /tmp."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path_factory.mktemp("opencode-config")))
 
 
 @pytest.fixture

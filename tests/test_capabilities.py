@@ -1,6 +1,6 @@
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -213,7 +213,8 @@ def _clone_repo_tools(**overrides):
         # the module docstring for why (a real cache-corruption race).
         "repo_cache_and_clone": AsyncMock(return_value=("/tmp/ws/repo", "main")),
         "git_set_origin": AsyncMock(),
-        "opencode_config": Mock(),  # called synchronously (not awaited) in clone_repo.py
+        # No "opencode_config": clone_repo no longer writes an opencode.json
+        # into the checkout (each opencode call writes its own outside it).
     }
     tools.update(overrides)
     return tools

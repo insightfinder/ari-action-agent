@@ -18,10 +18,11 @@ Anthropic API key in cleartext).
 How it works: the default Temporal payload converter serializes a Python
 dict/dataclass as JSON (`encoding: json/plain`). This codec parses that
 JSON, walks it recursively, and replaces the *value* of any dict key named
-`api_key`, `pat`, `ssh_key` or `trace_admin_user_license` (wherever it
-appears, at any nesting depth — robust to whichever capability's payload
-shape carries it) with an AES-256-GCM-encrypted, base64-armored string
-tagged with a fixed prefix.
+`api_key`, `pat`, `ssh_key`, `trace_admin_user_license` or `token`, or
+ending in `_api_key` (wherever it appears, at any nesting depth — robust to
+whichever capability's payload shape carries it) with an AES-256-GCM-
+encrypted, base64-armored string tagged with a fixed prefix. A failure's
+encoded message/stack trace (see temporal_client.py) is masked the same way.
 The payload's `encoding` metadata is left as `json/plain` — unchanged — so
 it still renders as ordinary JSON to any viewer; only those specific field
 values are unreadable. `decode()` reverses exactly that transformation,
@@ -42,8 +43,16 @@ from temporalio.converter import PayloadCodec
 _JSON_ENCODING = b"json/plain"
 # `trace_admin_user_license` is the caller's InsightFinder license, carried in
 # a request's `trace` block (common/tracing.py) — the same name mcp-service's
-# own codec masks.
-_SENSITIVE_KEYS = {"api_key", "pat", "ssh_key", "trace_admin_user_license"}
+# own codec masks. `token` is the Jenkins kind's `auth.token`
+# (jenkins_agent/schemas.py).
+_SENSITIVE_KEYS = {"api_key", "pat", "ssh_key", "trace_admin_user_license", "token"}
+# Any key ending in one of these is masked too (e.g. `openai_api_key`), the
+# same rule mcp-service's twin codec applies.
+_SENSITIVE_SUFFIXES = ("_agent_api_key", "_api_key")
+# The payload temporalio's failure converter builds when encode_common_attributes is on
+# (`DefaultFailureConverterWithEncodedAttributes`, see temporal_client.py):
+# {"message": ..., "stack_trace": ...}. Masked only in a payload that is exactly this shape.
+_FAILURE_ATTRIBUTE_KEYS = frozenset({"message", "stack_trace"})
 _ENCRYPTED_PREFIX = "enc:v1:"
 _NONCE_SIZE = 12  # standard for AES-GCM
 
@@ -70,9 +79,13 @@ class EncryptionCodec(PayloadCodec):
         except (UnicodeDecodeError, json.JSONDecodeError):
             return payload
 
+        if isinstance(obj, dict) and obj.keys() == _FAILURE_ATTRIBUTE_KEYS:
+            masked = {k: value_fn(v) if isinstance(v, str) else v for k, v in obj.items()}
+        else:
+            masked = _walk(obj, value_fn)
         new_payload = Payload()
         new_payload.CopyFrom(payload)
-        new_payload.data = json.dumps(_walk(obj, value_fn)).encode()
+        new_payload.data = json.dumps(masked).encode()
         return new_payload
 
     def _encrypt_value(self, value: str) -> str:
@@ -92,10 +105,14 @@ class EncryptionCodec(PayloadCodec):
         return self._aesgcm.decrypt(nonce, ciphertext, None).decode()
 
 
+def _is_sensitive(key: str) -> bool:
+    return key in _SENSITIVE_KEYS or key.endswith(_SENSITIVE_SUFFIXES)
+
+
 def _walk(obj: Any, value_fn) -> Any:
     if isinstance(obj, dict):
         return {
-            k: (value_fn(v) if k in _SENSITIVE_KEYS and isinstance(v, str) else _walk(v, value_fn))
+            k: (value_fn(v) if _is_sensitive(k) and isinstance(v, str) else _walk(v, value_fn))
             for k, v in obj.items()
         }
     if isinstance(obj, list):

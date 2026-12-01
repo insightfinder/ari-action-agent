@@ -4,7 +4,7 @@ For trying the on-call agent in a local or scratch cluster (kind, minikube, a te
 
 You also need a reachable Temporal service. Point `TEMPORAL_HOST` at it in `.env`.
 
-1. Create the shared settings Secret from your `.env` (see `.env.example`):
+1. Create the shared settings Secret from your `.env` (see `.env.example`). Set `TEMPORAL_PAYLOAD_ENCRYPTION_KEY` in it first: the API and worker refuse to start without one.
 
    ```bash
    kubectl create secret generic ari-oncall-agent-env --from-env-file=../../.env

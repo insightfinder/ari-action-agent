@@ -398,3 +398,20 @@ async def test_the_opened_pull_request_carries_the_approved_body_with_the_incide
     await publish_pr.run(publish_ctx)
 
     assert tools["github_create_pr"].await_args.args[3].endswith(_INCIDENT_FOOTER)
+
+
+@pytest.mark.asyncio
+async def test_the_verification_detail_never_carries_a_credential():
+    # This text goes into the pull request body and the approval email.
+    pat = "ghp_" + "C" * 36
+    tools = _tools()
+    ctx = _ctx(tools)
+    ctx.results["verify"] = {
+        "status": "failed",
+        "failure": f"fatal: unable to access 'https://x-access-token:{pat}@github.com/x/y/'",
+    }
+
+    detail = (await propose_pr.run(ctx))["pending_action"]["verification"]["detail"]
+
+    assert pat not in detail
+    assert "https://[REDACTED]@github.com/x/y" in detail

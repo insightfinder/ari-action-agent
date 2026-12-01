@@ -33,6 +33,7 @@ import json
 from common.agent_meta import get_agent_meta
 from common.capabilities_base import StepContext
 from common.redact import without_fields
+from common.redaction import redact_secrets
 
 _SYSTEM_PROMPT_TEMPLATE = """You are the final response-writing stage of an autonomous \
 {description}. Given the user's message (and, for a multi-turn conversation, \
@@ -176,7 +177,7 @@ async def run(ctx: StepContext) -> dict:
         f"User's message: {ctx.prompt}\n\n"
         + (f"Conversation history so far:\n{history_text}\n\n" if history_text else "")
         + f"Pipeline status: {ctx.params.get('pipeline_status', 'completed')}\n"
-        + (f"Failure detail: {ctx.params['failure_reason']}\n" if ctx.params.get("failure_reason") else "")
+        + (f"Failure detail: {redact_secrets(str(ctx.params['failure_reason']))}\n" if ctx.params.get("failure_reason") else "")
         + "\n"
         + (
             f"Steps run and their results (JSON):\n{json.dumps(step_results, indent=2)}\n\n"
