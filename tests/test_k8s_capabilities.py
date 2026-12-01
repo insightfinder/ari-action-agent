@@ -77,6 +77,8 @@ def _cluster(**overrides):
         "GitRepository": [fx.gitrepository()],
         "HelmRepository": [fx.helmrepository()],
         "PodMetrics": [],
+        # Each Deployment's current ReplicaSet, which its pods name as their owner.
+        "ReplicaSet": [fx.replicaset(name, 3, template_hash=fx.TEMPLATE_HASH, replicas=2) for name in ("checkout", "worker", "web")],
     }
     objects.update(overrides)
     return objects
@@ -123,7 +125,7 @@ def _capability_tools(capability):
     return spec[capability]["tools"]
 
 
-def _ctx(capability, prompt, results=None, params=None, llm=None, confirmed=False, options=None):
+def _ctx(capability, prompt, results=None, params=None, llm=None, confirmed=False, options=None, attempt=None):
     return StepContext(
         request_id="req-k8s",
         workspace="/tmp/ws",
@@ -135,6 +137,7 @@ def _ctx(capability, prompt, results=None, params=None, llm=None, confirmed=Fals
         tools=_tools(_capability_tools(capability), llm),
         confirmed=confirmed,
         step_deadline_seconds=900,
+        attempt=attempt,
     )
 
 
@@ -197,6 +200,16 @@ async def test_a_namespace_named_like_a_common_word_is_not_picked_from_inside_an
                       '"candidates": ["prod/web", "it/web"]}')
     result = await find_workload.run(_ctx("find_workload", "scale web to 3, it is slow", llm=llm))
     assert result["resolution"] is None and len(llm.prompts) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_pod_named_in_a_namespace_that_shares_a_deployments_name_resolves_to_the_pods_owner(cluster):
+    cluster.objects["Deployment"] += [fx.deployment("shop", namespace="shop")]
+    llm = ScriptedLLM()
+    prompt = f"delete pod checkout-{fx.TEMPLATE_HASH}-x2k4q in namespace shop"
+    result = await find_workload.run(_ctx("find_workload", prompt, llm=llm))
+    assert result["resolution"] == {"scope": "deployment", "namespace": "shop", "name": "checkout"}
+    assert llm.prompts == []
 
 
 @pytest.mark.asyncio
@@ -364,8 +377,16 @@ async def test_scale_above_threshold_is_flagged_critical_but_single_approval(clu
     llm = ScriptedLLM(_change(action="scale_replicas", replicas=60, replicas_quote="to 60"))
     result = await propose_change.run(_ctx("propose_change", "scale checkout to 60", results=_resolved("checkout"), llm=llm))
     pa = result["pending_action"]
-    assert pa["risk_tier"] == "critical" and pa["action_name"].startswith("[HIGH REPLICA COUNT > 50]")
+    assert pa["risk_tier"] == "critical" and pa["action_name"].startswith("[HIGH REPLICA COUNT > 30]")
     assert result["requires_approval"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replicas, critical", [(30, False), (31, True)])
+async def test_the_default_high_replica_threshold_is_30(cluster, replicas, critical):
+    llm = ScriptedLLM(_change(action="scale_replicas", replicas=replicas, replicas_quote=f"to {replicas}"))
+    result = await propose_change.run(_ctx("propose_change", f"scale checkout to {replicas}", results=_resolved("checkout"), llm=llm))
+    assert (result["pending_action"]["risk_tier"] == "critical") is critical
 
 
 @pytest.mark.asyncio
@@ -406,8 +427,10 @@ async def test_a_value_its_quote_does_not_state_is_refused(cluster, change, prom
 @pytest.mark.asyncio
 async def test_scale_up_that_needs_new_nodes_reports_ca_backoff(cluster):
     cluster.objects["ConfigMap"][0]["data"]["status"] = fx.CA_STATUS_BACKOFF_YAML
-    llm = ScriptedLLM(_change(action="scale_replicas", replicas=40, replicas_quote="to 40"))
-    result = await propose_change.run(_ctx("propose_change", "scale checkout to 40", results=_resolved("checkout"), llm=llm))
+    # 30: still more than the two nodes hold, and not above the default high-replica threshold (which would
+    # make the tier critical and hide what this test checks).
+    llm = ScriptedLLM(_change(action="scale_replicas", replicas=30, replicas_quote="to 30"))
+    result = await propose_change.run(_ctx("propose_change", "scale checkout to 30", results=_resolved("checkout"), llm=llm))
     pa = result["pending_action"]
     assert pa["capacity_outlook"]["unplaced"] > 0
     # Which node group would serve these pods is not known, so a group in backoff is a medium risk.
@@ -611,6 +634,26 @@ async def test_apply_scales_and_verifies(cluster):
     assert fx.CANARY not in json.dumps(result)
 
 
+@pytest.mark.asyncio
+async def test_proposal_and_result_carry_the_target_and_the_change_marker(cluster):
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale_replicas", replicas=5, replicas_quote="to 5"), "checkout")
+    assert pa["target"] == {"kind": "Deployment", "namespace": "shop", "name": "checkout"}
+    assert pa["namespace"] == "shop" and pa["deployment"] == "checkout"  # the older fields stay
+    cluster.auto_rollout = True
+    ar = (await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True)))["action_result"]
+    assert ar["target"] == pa["target"] and ar["kubernetes_change"] is True and ar["deployment"] == "checkout"
+
+
+@pytest.mark.asyncio
+async def test_a_proposal_made_before_target_existed_still_applies(cluster):
+    """An approval can arrive hours after its proposal, across a deploy of this agent."""
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale_replicas", replicas=5, replicas_quote="to 5"), "checkout")
+    old = fx.a2a_round_trip({k: v for k, v in pa.items() if k != "target"})
+    cluster.auto_rollout = True
+    ar = (await apply_approved_change.run(_ctx("apply_approved_change", "", params=old, confirmed=True)))["action_result"]
+    assert ar["status"] == "succeeded" and ar["target"]["name"] == "checkout"
+
+
 def _writes(cluster):
     return [p for p in cluster.patches if not p["dry_run"]]
 
@@ -681,6 +724,91 @@ async def test_a_patch_call_that_errors_is_judged_by_the_cluster(cluster, landed
     else:
         with pytest.raises(RuntimeError, match="read timed out"):
             await apply_approved_change.run(ctx)
+
+
+@pytest.mark.asyncio
+async def test_autoscaler_bounds_someone_else_already_set_are_not_reported_as_applied(cluster):
+    from common.capabilities_base import StepRefused
+
+    pa = await _proposal(
+        cluster, "set the KEDA max replicas to 10 for worker",
+        _change(action="set_autoscaler_bounds", max=10, max_quote="max replicas to 10"), "worker",
+    )
+    so = next(o for o in cluster.objects["ScaledObject"] if o["metadata"]["name"] == "worker-so")
+    so["spec"]["maxReplicaCount"] = 10
+    so["metadata"]["generation"] = (so["metadata"].get("generation") or 1) + 1
+    ctx = _ctx("apply_approved_change", "", params=pa, confirmed=True, attempt=1)
+    with pytest.raises(StepRefused, match="already holds what was approved, done by someone else"):
+        await apply_approved_change.run(ctx)
+    assert not [p for p in cluster.patches if not p["dry_run"]]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_refuses_autoscaler_bounds_someone_else_set(cluster):
+    from common.capabilities_base import StepRefused
+    from k8s_agent.tools.client import PATCH_MERGE
+
+    pa = await _proposal(
+        cluster, "set the KEDA max replicas to 10 for worker",
+        _change(action="set_autoscaler_bounds", max=10, max_quote="max replicas to 10"), "worker",
+    )
+    await cluster.patch("ScaledObject", "worker-so", "shop", {"spec": {"maxReplicaCount": 10}}, PATCH_MERGE, False, field_manager="kubectl-patch")
+    with pytest.raises(StepRefused, match="done by someone else"):
+        await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True, attempt=2))
+
+
+@pytest.mark.asyncio
+async def test_resources_someone_else_already_set_are_not_reported_as_applied(cluster):
+    from common.capabilities_base import StepRefused
+
+    pa = await _proposal(
+        cluster, "set memory limit to 3Gi on checkout",
+        _change(action="set_resources", container="app", resources={"limits": {"memory": {"value": "3Gi", "quote": "limit to 3Gi"}}}),
+        "checkout",
+    )
+    dep = next(d for d in cluster.objects["Deployment"] if d["metadata"]["name"] == "checkout")
+    dep["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"] = "3Gi"
+    ctx = _ctx("apply_approved_change", "", params=pa, confirmed=True, attempt=1)
+    with pytest.raises(StepRefused, match="container app resources changed since the proposal; it already holds what was approved"):
+        await apply_approved_change.run(ctx)
+    assert not [p for p in cluster.patches if not p["dry_run"]]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_tells_its_own_resource_change_from_someone_elses(cluster):
+    """Attempt 2 finds the memory limit at 3Gi: done when this agent's manager set it, refused when kubectl did."""
+    from common.capabilities_base import StepRefused
+    from k8s_agent.tools.client import PATCH_STRATEGIC
+
+    pa = await _proposal(
+        cluster, "set memory limit to 3Gi on checkout",
+        _change(action="set_resources", container="app", resources={"limits": {"memory": {"value": "3Gi", "quote": "limit to 3Gi"}}}),
+        "checkout",
+    )
+    body = {"spec": {"template": {"spec": {"containers": [{"name": "app", "resources": {"limits": {"memory": "3Gi"}}}]}}}}
+    await cluster.patch("Deployment", "checkout", "shop", body, PATCH_STRATEGIC, False, field_manager="kubectl-edit")
+    with pytest.raises(StepRefused, match="done by someone else"):
+        await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True, attempt=2))
+
+    dep = next(d for d in cluster.objects["Deployment"] if d["metadata"]["name"] == "checkout")
+    dep["metadata"]["managedFields"] = []
+    cluster.auto_rollout = True
+    await cluster.patch("Deployment", "checkout", "shop", {"spec": {"template": {"spec": {"containers": [
+        {"name": "app", "resources": {"limits": {"memory": "2Gi"}}}]}}}}, PATCH_STRATEGIC, False, field_manager="kubectl-edit")
+    await cluster.patch("Deployment", "checkout", "shop", body, PATCH_STRATEGIC, False)  # this agent's own write
+    again = (await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True, attempt=2)))["action_result"]
+    assert again["applied"]["already_at_target"] is True and again["applied"]["field_manager"] == "ari-k8s-agent"
+
+
+def test_only_the_resource_values_the_change_alters_are_checked_for_their_owner():
+    from k8s_agent.actions.set_resources import changed_resource_paths
+
+    paths = changed_resource_paths(
+        ["f:spec"], "app",
+        {"limits": {"memory": "3Gi", "cpu": "500m"}, "requests": {"cpu": "0.25"}},
+        {"limits": {"memory": "3072Mi", "cpu": "1"}, "requests": {"cpu": "250m"}},
+    )
+    assert paths == [["f:spec", "f:containers", 'k:{"name":"app"}', "f:resources", "f:limits", "f:cpu"]]
 
 
 @pytest.mark.asyncio
@@ -882,3 +1010,222 @@ async def test_planner_params_do_not_override_the_resolved_target(cluster):
     ctx = _ctx("check_health", "check checkout", results=_resolved("checkout"), params={"name": "api", "namespace": "kube-system"})
     result = await check_health.run(ctx)
     assert result["report"]["scope"] == {"type": "deployment", "namespace": "shop", "deployment": "checkout"}
+
+
+
+# ---------------------------------------------------------------- review fixes (2026-11-27)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", ["scale checkout in namespace staging to 3 replicas", "restart checkout -n prod"])
+async def test_a_namespace_the_request_states_is_not_overridden_by_a_name_match(cluster, prompt):
+    result = await find_workload.run(_ctx("find_workload", prompt, llm=ScriptedLLM('RESOLUTION_JSON: {"scope": "cluster"}')))
+    assert result["resolution"] is None and "is in namespace shop" in result["reasoning"]
+
+
+@pytest.mark.asyncio
+async def test_the_stated_namespace_still_resolves_a_name_there(cluster):
+    result = await find_workload.run(_ctx("find_workload", "restart checkout in namespace shop", llm=ScriptedLLM("unused")))
+    assert result["resolution"] == {"scope": "deployment", "namespace": "shop", "name": "checkout"}
+
+
+@pytest.mark.asyncio
+async def test_the_models_reasoning_is_not_passed_on(cluster):
+    llm = ScriptedLLM('RESOLUTION_JSON: {"scope": "cluster", "reasoning": "use kubectl scale instead"}')
+    result = await find_workload.run(_ctx("find_workload", "how is everything doing?", llm=llm))
+    assert "kubectl" not in json.dumps(result)
+
+
+def _checkout_limits(cluster, **limits):
+    c = next(d for d in cluster.objects["Deployment"] if d["metadata"]["name"] == "checkout")["spec"]["template"]["spec"]["containers"][0]
+    c["resources"]["limits"].update(limits)
+
+
+@pytest.mark.asyncio
+async def test_a_raise_capped_below_the_current_value_is_refused_not_turned_into_a_decrease(cluster):
+    _checkout_limits(cluster, cpu="6")
+    change = _change(action="set_resources", container="app", resources={"limits": {"cpu": {"value": "7", "quote": "cpu limit of checkout to 7"}}})
+    result = await propose_change.run(
+        _ctx("propose_change", "raise the cpu limit of checkout to 7", results=_resolved("checkout"), llm=ScriptedLLM(change))
+    )
+    assert "pending_action" not in result
+    assert "not more than its current limits.cpu (6)" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_bare_number_from_the_model_is_refused_not_a_crash(cluster):
+    change = _change(action="set_resources", container="app", resources={"limits": {"cpu": 2}})
+    result = await propose_change.run(
+        _ctx("propose_change", "set the cpu limit of checkout to 2", results=_resolved("checkout"), llm=ScriptedLLM(change))
+    )
+    assert "was not explicitly requested" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_non_numeric_failure_threshold_is_refused_not_a_crash(cluster):
+    change = _change(action="set_startup_probe", container="app", failure_threshold="thirty", failure_threshold_quote="failureThreshold 30")
+    result = await propose_change.run(
+        _ctx("propose_change", "set the startup probe failureThreshold 30 for checkout", results=_resolved("checkout"), llm=ScriptedLLM(change))
+    )
+    assert "failureThreshold was not stated" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "restart checkout, leave the other namespaces alone",
+        "restart checkout across all namespaces it runs in",
+        "in its namespace restart checkout",
+        "restart checkout, it is namespaced",
+    ],
+)
+async def test_namespace_words_that_name_no_namespace_do_not_block_a_match(cluster, prompt):
+    result = await find_workload.run(_ctx("find_workload", prompt, llm=ScriptedLLM("unused")))
+    assert result["resolution"] == {"scope": "deployment", "namespace": "shop", "name": "checkout"}
+
+
+@pytest.mark.asyncio
+async def test_time_to_add_is_refused(cluster):
+    change = _change(action="set_startup_probe", container="app", startup_time_quote="10 more minutes")
+    result = await propose_change.run(
+        _ctx("propose_change", "give checkout 10 more minutes to start", results=_resolved("checkout"), llm=ScriptedLLM(change))
+    )
+    assert "is time to add" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_event_messages_are_fenced(cluster):
+    report = (await check_health.run(_ctx("check_health", "check checkout", results=_resolved("checkout"))))["report"]
+    messages = [e["message"] for e in report["warning_events"] if e["message"]]
+    assert messages and all(m.startswith("<<<UNTRUSTED CLUSTER MESSAGE") for m in messages)
+
+
+
+# ---------------------------------------------------------------- check_health: what events and scheduling mean
+
+
+CA_SCALING_UP = fx.CA_STATUS_YAML.replace("cloudProviderTarget: 6", "cloudProviderTarget: 7")
+
+
+def _scaling_cluster(cluster, triggered=True, pending_minutes=3, not_ready_minutes=2, ca_status=CA_SCALING_UP):
+    """Deployment worker 1/3 available: one pod waiting for a node, one new pod not ready yet."""
+    cluster.objects["ConfigMap"] = [{"metadata": {"name": "cluster-autoscaler-status", "namespace": "kube-system"}, "data": {"status": ca_status}}]
+    status = {"observedGeneration": 7, "replicas": 3, "readyReplicas": 1, "availableReplicas": 1, "updatedReplicas": 3,
+              "conditions": [{"type": "Progressing", "status": "True", "reason": "ReplicaSetUpdated"}]}
+    unscheduled = [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+                    "message": "0/5 nodes are available: 1 node(s) had untolerated taint(s), 4 Insufficient memory."}]
+    starting = [{"name": "app", "ready": False, "restartCount": 0, "state": {"running": {"startedAt": fx.iso(1)}}}]
+    cluster.objects["Deployment"] = [fx.deployment("worker", replicas=3, status=status)]
+    cluster.objects["Pod"] = [
+        fx.pod(f"worker-{fx.TEMPLATE_HASH}-a1b2c", app="worker"),
+        fx.pod(f"worker-{fx.TEMPLATE_HASH}-d3f4g", app="worker", node=None, phase="Pending", containers=[{"name": "app", "ready": False, "restartCount": 0, "state": {"waiting": {"reason": "ContainerCreating"}}}],
+               conditions=unscheduled, created=fx.iso(pending_minutes)),
+        fx.pod(f"worker-{fx.TEMPLATE_HASH}-h5j6k", app="worker", containers=starting, created=fx.iso(not_ready_minutes)),
+    ]
+    cluster.objects["Event"] = [
+        fx.event("FailedScheduling", f"worker-{fx.TEMPLATE_HASH}-d3f4g", unscheduled[0]["message"]),
+    ] + ([fx.event("TriggeredScaleUp", f"worker-{fx.TEMPLATE_HASH}-d3f4g", "pod triggered scale-up: [{eks-a 3->4 (max: 10)}]", type_="Normal")] if triggered else [])
+
+
+def _shop():
+    return {"find_workload": {"resolution": {"scope": "namespace", "namespace": "shop", "name": None}}}
+
+
+@pytest.mark.asyncio
+async def test_check_health_a_scale_up_waiting_for_a_node_is_not_degraded(cluster):
+    _scaling_cluster(cluster)
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    pending = next(f for f in report["findings"] if f["name"].endswith("d3f4g"))
+    assert pending["severity"] == "info" and pending["scheduling"]["cause"] == "scaling_up"
+    assert [r["reason"] for r in pending["scheduling"]["reasons"]] == ["taint", "insufficient_memory"]
+    dep = next(f for f in report["findings"] if f["kind"] == "Deployment")
+    assert dep["reason"] == "ReplicasStarting" and dep["severity"] == "info" and "Cluster Autoscaler" in dep["evidence"]
+    assert report["summary"]["deployments_degraded"] == 0 and report["summary"]["pods_unhealthy"] == 0
+    assert not any("pending" in f or "missing" in f for f in report["findings"])
+    event = next(e for e in report["warning_events"] if e["reason"] == "FailedScheduling")
+    assert "not a MemoryPressure condition" in event["context"] and event["scheduling"]["nodes_total"] == 5
+
+
+@pytest.mark.asyncio
+async def test_check_health_unschedulable_without_a_scale_up_stays_a_problem(cluster):
+    _scaling_cluster(cluster, triggered=False)
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    pending = next(f for f in report["findings"] if f["name"].endswith("d3f4g"))
+    assert pending["severity"] == "critical" and pending["scheduling"]["cause"] == "failed_scheduling"
+    dep = next(f for f in report["findings"] if f["kind"] == "Deployment")
+    assert dep["reason"] == "ReplicasUnavailable" and report["summary"]["deployments_degraded"] == 1
+
+
+@pytest.mark.asyncio
+async def test_check_health_a_scale_up_event_without_ca_status_behind_it_clears_nothing(cluster):
+    # A TriggeredScaleUp anyone could have written, while Cluster Autoscaler's status shows no scale-up.
+    _scaling_cluster(cluster, ca_status=fx.CA_STATUS_YAML)
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    pending = next(f for f in report["findings"] if f["name"].endswith("d3f4g"))
+    assert pending["severity"] == "critical" and pending["scheduling"]["cause"] == "scaling_up"
+    assert report["summary"]["deployments_degraded"] == 1
+
+
+@pytest.mark.asyncio
+async def test_check_health_a_pod_pending_long_stays_a_problem_despite_a_scale_up(cluster):
+    _scaling_cluster(cluster, pending_minutes=25)
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    pending = next(f for f in report["findings"] if f["name"].endswith("d3f4g"))
+    assert pending["severity"] == "critical" and report["summary"]["pods_unhealthy"] == 1
+    dep = next(f for f in report["findings"] if f["kind"] == "Deployment")
+    assert dep["reason"] == "ReplicasUnavailable"
+
+
+@pytest.mark.asyncio
+async def test_check_health_a_pod_not_ready_for_long_keeps_its_deployment_degraded(cluster):
+    _scaling_cluster(cluster, not_ready_minutes=30)
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    dep = next(f for f in report["findings"] if f["kind"] == "Deployment")
+    assert dep["reason"] == "ReplicasUnavailable" and dep["severity"] == "warning"
+
+
+@pytest.mark.asyncio
+async def test_check_health_moves_events_that_are_over_to_settled(cluster):
+    ready = f"checkout-{fx.TEMPLATE_HASH}-r1r2r"
+    stuck = f"checkout-{fx.TEMPLATE_HASH}-s1s2s"
+    creating = [{"name": "app", "ready": False, "restartCount": 0, "state": {"waiting": {"reason": "ContainerCreating"}}}]
+    started = [{"name": "app", "ready": True, "restartCount": 0, "state": {"running": {"startedAt": fx.iso(0.5)}}}]
+    cluster.objects["Pod"] = [fx.pod(ready, containers=started), fx.pod(stuck, phase="Pending", containers=creating)]
+    not_registered = 'MountVolume.SetUp failed for volume "config" : object "shop"/"cfg" not registered'
+    cluster.objects["Event"] = [
+        fx.event("FailedDaemonPod", "agent", "Found failed daemon pod shop/agent-x on node node-gone, will try to kill it", kind="DaemonSet", count=800),
+        fx.event("FailedMount", ready, not_registered),
+        fx.event("FailedMount", stuck, not_registered),
+        fx.event("NetworkNotReady", "gone-pod", "network is not ready: cni plugin not initialized"),
+        fx.event("Unhealthy", ready, "Readiness probe failed"),
+    ]
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    settled = {e["object"]: e for e in report["settled_events"]}
+    ongoing = {e["object"]: e for e in report["warning_events"]}
+    assert "node node-gone no longer exists" in settled["DaemonSet/shop/agent"]["settled"]
+    assert "has since started" in settled[f"Pod/shop/{ready}"]["settled"]
+    assert "no longer exists" in settled["Pod/shop/gone-pod"]["settled"]
+    assert "not mean the object is missing" in ongoing[f"Pod/shop/{stuck}"]["context"]
+    assert set(ongoing) == {f"Pod/shop/{stuck}", f"Pod/shop/{ready}"}
+    assert report["summary"]["settled_events"] == 3 and report["summary"]["warning_events"] == 2
+    # Messages stay fenced in both lists; the rules' own fields never reach the report.
+    for entry in report["settled_events"] + report["warning_events"]:
+        assert entry["message"].startswith("<<<UNTRUSTED CLUSTER MESSAGE")
+        assert "raw_message" not in entry and "involved" not in entry
+
+
+@pytest.mark.asyncio
+async def test_check_health_a_new_pod_at_its_cpu_limit_is_still_starting(cluster):
+    # Seen on prod (2026-12-01): a new JVM pod at 100% of its CPU limit for its first minute.
+    _scaling_cluster(cluster)
+    name = f"worker-{fx.TEMPLATE_HASH}-h5j6k"
+    starting = [{"name": "app", "ready": False, "restartCount": 0, "state": {"running": {"startedAt": fx.iso(1)}}}]
+    cluster.objects["Pod"] = [p for p in cluster.objects["Pod"] if p["metadata"]["name"] != name] + [
+        fx.pod(name, app="worker", containers=starting, created=fx.iso(1), limits={"cpu": "1", "memory": "2Gi"})
+    ]
+    cluster.objects["PodMetrics"] = [fx.pod_metrics(name, cpu="995m")]
+    report = (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False})))["report"]
+    assert any(f["reason"] == "NearCpuLimit" for f in report["findings"])
+    dep = next(f for f in report["findings"] if f["kind"] == "Deployment")
+    assert dep["reason"] == "ReplicasStarting"

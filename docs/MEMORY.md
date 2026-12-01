@@ -5453,3 +5453,1663 @@ value was not shown either), while it shows the `displayName` of an imported
 Claude Code plugin. Its loader reads `displayName` from the manifest and from
 the marketplace entry, so the Cursor marketplace entry carries it too; the
 name a marketplace install shows is unverified until the listing exists.
+
+---
+
+## 2026-11-20 - k8s kind, phase 0 of full Kubernetes coverage: catalog, generic client, action registry (II-25740)
+
+Why: on stg (2026-11-19 screenshots) "list all pods with cpu and memory limit, usage for insightfinder" got
+only the unhealthy pods, and "in table format" got "the agents don't provide a table". The cause is the k8s
+kind, not MCP Service's model: `check_health` is an exception report (findings only, `container_resources`
+only for flagged workloads, usage read but used only for the >= 90% rule), and there is no listing
+capability at all. The user asked for the agent to cover Kubernetes work broadly rather than patch this one
+case, designed once so nothing is redone later.
+
+Decisions (with the user, 2026-11-20):
+- Feature branch from `origin/main`, merged into `test` and `staging` (repo convention; see why in
+  CLAUDE.local.md). Branch `II-25740-Expand-k8s-agent-capabilities`.
+- Only this repository changes. What charts / MCP Service / UIE must do is recorded in the new
+  `docs/K8S_AGENT_INTERFACE.md`, which also records every interface change from now on.
+- Boundaries kept from II-25173: no Secrets, no exec/attach/port-forward, no arbitrary apply/delete, no
+  RBAC edits, ConfigMaps keys only, any CRD read-only through a scalar-only view, every write proposed ->
+  approved -> applied once -> verified.
+- Write actions to add later: restart, rollback, set image, pause/resume rollout, delete a controller-owned
+  pod, suspend/resume/trigger CronJob, cordon/uncordon/drain node, StatefulSet scale, and `batch` (one
+  approval for one change on several targets; one approval per request is a MCP Service constraint, see
+  2026-10-13).
+- Phase 0 only for now; the user paused the rest (reads, writes, live run on test) until next week.
+
+What phase 0 changed (behaviour of the three existing actions unchanged):
+- `tools/catalog.py` (new): every kind the agent can address, with REST path, whitelisted view and table
+  row; `Container` pseudo-kind (one row per container, for usage-vs-limit tables). Secrets absent by design.
+  Path segments are validated (DNS-1123) and only declared subresources (`scale`, `eviction`, `log`) are
+  allowed, so a model-supplied name cannot steer a request path (raised by an automated security review).
+- `tools/views.py`: views for StatefulSet, DaemonSet, ReplicaSet, ControllerRevision, Job, CronJob,
+  Service, EndpointSlice (no IPs), Ingress, NetworkPolicy, ConfigMap (keys), PVC, PV, StorageClass,
+  Namespace, ResourceQuota, LimitRange, full Node (no addresses), CRD, generic custom resource, Pod/Node
+  metrics; `pod_view` gains `images`; `pdb_view` gains `namespace`. Not yet reachable from any capability.
+- `tools/client.py`: the per-kind typed-API dispatch table is gone; one request path
+  (`ApiClient.param_serialize` + `call_api`, kubernetes 37) serves get/list/patch and the new delete/create
+  (eviction) by catalog path. `pod_log` gains `since_seconds`. In kubernetes 37 a non-2xx answer is not
+  raised by `call_api`; the client raises `ApiException.from_response` itself so `.status` keeps working
+  for `api_status`, the read retries and the KEDA-404 path.
+- `k8s_agent/actions/` (new): the action registry. `scale_replicas`, `set_autoscaler_bounds`,
+  `set_resources` moved out of `propose_change` / `apply_approved_change` / `write.py` into one spec each
+  (plan, operations, drift, at_target, verify target, tier, snapshot); the planning code moved verbatim.
+  `write.py` runs a spec's `Operation`s; tool names `dry_run_patch` / `patch_workload` kept (the
+  capability registry and its tests pin which capability holds which).
+- Interface (docs/K8S_AGENT_INTERFACE.md): `pending_action.target`, `action_result.target` and
+  `action_result.kubernetes_change: true` added; nothing removed or renamed. A proposal without `target`
+  (made before this change) is still applied.
+- `tests/k8s_fixtures.FakeClient.patch` takes the `subresource` argument and records a scale patch as kind
+  `Scale` as before; `pod_log` takes `since_seconds`.
+
+**Verified:** full suite in a local Python 3.12 venv: 961 passed, 11 skipped, 3 failed. The 3 failures are the
+same as on untouched `origin/main` before any change (941 passed then): `test_a2a_agent_card` and
+`test_a2a_executor::test_publish_result_completed_with_pr_and_root_cause` pass when run alone (test-order
+pollution, pre-existing, not chased), and `test_skill_examples` trips on a local `skills/.DS_Store`. New:
+`tests/test_k8s_client.py` (18 cases) drives the real `Kube` over a stubbed HTTP transport (paths, query
+params, content types, 403/404/409/500 -> `ApiException.status`, path-injection refusals) — the first test
+of that layer, since every other test replaces `Kube` with `FakeClient`; two cases in
+`test_k8s_capabilities.py` for `target` / `kubernetes_change` and for a pre-`target` proposal.
+
+**Not verified:** nothing ran against a real API server. The generic request path in particular
+(`param_serialize` auth headers, merge/strategic patch bodies on a real apiserver, list paging) is checked
+only against the stub; the next live run on test must cover it before this ships. No image built, nothing
+deployed.
+
+## 2026-11-24 - In-place pod resize works on test; JVM workloads need `memory: RestartContainer` (II-25740 input)
+
+**Why.** Groundwork for a possible k8s-agent `resize_pod` action: change a running pod's CPU/memory without
+the rollout that `set_resources` (Deployment template patch) causes. No agent code changed.
+
+**Found (test, read-only or server dry-run).** EKS 1.36.5, every node kubelet 1.36.3 / containerd 2.2.7,
+`pods/resize` in `/api/v1`: nothing to enable. A resize goes only through the `resize` subresource; a plain
+pod patch of `resources` is Forbidden. `resizePolicy` cannot be added to a running pod (via `resize`: "only
+cpu and memory resources are mutable"), so it has to come from the pod template. The agent's ServiceAccount
+`ari-k8s` cannot `patch pods/resize`. The `insightfinder` chart sets `-XX:MaxRAMPercentage=80` and no
+`resizePolicy`, so with the default `NotRequired` a memory resize would leave the JVM's heap ceiling at 80%
+of the old limit (inferred; the `NotRequired` + JVM case was not run).
+
+**Live run (test, 2026-11-24).** test-fluxcd `6db07ad8` adds `spec.postRenderers` to the `insightfinder`
+HelmRelease (chart untouched) that sets `resizePolicy` (cpu `NotRequired`, memory `RestartContainer`) on
+`insightfinder-dailyreportworker` only; adding it rolled that Deployment once (`Recreate`, 1 replica). Then
+`kubectl patch pod ... --subresource resize` set its memory limit 3500Mi -> 4Gi. Result: same pod name, UID,
+IP and node; `restartCount` 0 -> 1; events `ResizeStarted` -> `Killing` ("resize requires restart") ->
+`Started` -> `ResizeCompleted`, about 37 s; `status.containerStatuses[0].resources` and cgroup `memory.max`
+show 4Gi; the JVM restarted (process start 06:25:44 -> 06:28:28 UTC). The image is a JRE without `jcmd`, so
+the running JVM's heap was not read; a fresh JVM in the same cgroup computes `MaxHeapSize` 2800Mi before and
+3278Mi after (80% of each limit), which is what the restarted JVM gets.
+
+**Left as is.** The Deployment template (Git) still says 3500Mi; the pod keeps 4Gi until its next
+recreation. The agent's `persistence` hint is the way to make such a change last.
+
+**Reverted the same day:** a second resize, 4Gi -> 3500Mi, also in place (same pod/UID/IP/node,
+`restartCount` 1 -> 2, JVM restarted 06:42:34 UTC, cgroup `memory.max` and fresh-JVM `MaxHeapSize` back to
+3500Mi / 2800Mi); pod and Deployment template agree again. A memory decrease with `RestartContainer` worked
+the same way as the increase. The test-fluxcd `postRenderers` patch stays (its fate is the user's call).
+
+**Rule from the user (2026-11-24):** a change to an agent in this repo also updates that agent's chart (charts
+repo, `charts/oncallari`) in the same piece of work: RBAC (mirroring `docs/examples/k8s-rbac.yaml`), env vars,
+values, `Chart.yaml` version. `docs/K8S_AGENT_INTERFACE.md` no longer lists the chart under "Needed from other
+repositories"; the RBAC section says so instead. II-25740 phase 0 needs no chart change (same reads/writes).
+
+## 2026-11-24 - `resize_pod`: in-place pod resize as a k8s action (II-25740)
+
+**What.** New action `resize_pod` (`src/k8s_agent/actions/resize_pod.py`): CPU/memory requests/limits of one
+container of ONE running pod, patched through `pods/resize` (strategic merge by container name). Same pod
+afterwards (uid checked); the Deployment template is not touched, so the persistence hint renders the
+template fields to change in Git and the lifetime notice says the resize lasts until the pod is replaced.
+`set_resources` is unchanged and still the default for "change the Deployment's CPU/memory".
+
+**Rules, all in code:** chosen only when the request itself asks for an in-place change
+(`policy.asks_in_place`: "in place", "resize ... pod", "without a restart/rollout", 原地/不重建/不重启); a
+request that merely names a pod (on-call prompts quote them from findings) is planned as `set_resources`
+even if the model picked `resize_pod`. One pod per proposal (named verbatim in the request, or the
+Deployment's only active pod; else a refusal listing the pods). Supported only if live discovery serves
+`pods/resize` AND the API server and the pod's kubelet are >= 1.35 (the user's floor; GA). prod (1.34) and
+eu (1.33) serve `pods/resize` as beta (checked read-only 2026-11-24) but are refused until the beta
+differences are checked; all re-checked at apply; memory only when the container's memory
+`resizePolicy` is `RestartContainer` (no runtime guessing; JVM heap reason in the 2026-11-24 live entry above);
+no clamp — a request increase must fit the free capacity of the pod's own node; no QoS class change; a 403 on
+the dry run becomes a refusal naming the `pods/resize` rule. Tier `low` without a restart, `medium` with one.
+Verification `rollout.wait_resize`: status resources equal the approved values, no PodResizePending/
+InProgress, same uid, container ready and not restarting again for STABILITY_SECONDS; under
+`RestartContainer` it first waits for the one expected restart, counted from the state read just before the
+write (`ActionSpec.verify` now gets that state; None on a retried attempt); new statuses
+`resize_infeasible`, `resize_deferred`, `pod_replaced`, `container_failing` (docs/K8S_AGENT_INTERFACE.md).
+
+**Generic changes this needed:** `ActionSpec` gained `resolve_target`, `target`, `verify`, `lifetime_notice`,
+`rbac_rule`; `propose_change` / `apply_approved_change` call them instead of assuming a Deployment target
+(existing actions behave as before). The extraction prompt's action enum now comes from the registry and has
+a `pod` field. `find_workload` resolves a verbatim pod name (`<deployment>-<hash>-<suffix>`) to its
+Deployment without the model. New reads `get_pod`, `get_resize_support` (client: fixed-path `/version` and
+`/api/v1`); `pod_view` gains `uid`, `qos_class`, `resize_policy`, `status_resources`; `node_view` gains
+`kubelet_version`. `governance.deployment_of` moved out of `check_health`. RBAC: `patch` on `pods/resize`
+in `docs/examples/k8s-rbac.yaml` and the oncallari chart (charts branch `II-25740-Expand-k8s-agent-capabilities`,
+0.3.14, uncommitted; `helm template` ClusterRole rules identical to the example, 13 rules).
+
+**Verified:** full suite 998 passed, 11 skipped, 1 failed (the pre-existing `skills/.DS_Store` check; 963
+passed before this change). New `tests/test_k8s_resize_pod.py` (33, incl. the routing rule, the 1.35 floor and the restart wait) and two
+client tests. Against the test
+cluster with my kubeconfig (reads and server dry-run only, the pod unchanged afterwards): the real `Kube`
+client read discovery/`/version`, a pod (404 -> None) and node kubelet versions, and dry-ran the resize
+patch; `find_workload` + `propose_change` (LLM answer scripted) on `insightfinder-dailyreportworker` proposed
+cpu 2 -> 3 as `low` (no restart) and memory 3500Mi -> 4Gi as `medium` (RestartContainer), persistence hint
+to `insightfinder/test-fluxcd`. This is also the first real-API run of the phase 0 generic request path
+(auth header, strategic patch content type, list).
+
+**Live apply on test (2026-11-24, with the user's OK):** propose -> A2A round trip -> `apply_approved_change`
+(confirmed) run locally with my kubeconfig (context `test`, LLM answer scripted) on
+`insightfinder-dailyreportworker` (memory `RestartContainer` from the test-fluxcd postRenderer): cpu limit
+2 -> 3 `succeeded` in 64 s, no restart (restartCount 2 -> 2), same uid/node; memory limit 3500Mi -> 4Gi
+`succeeded` in 169 s, one restart (2 -> 3), same uid/node, `wait_resize` waited past the restart and the JVM's
+readiness (ResizeCompleted ~36 s after the kill, then startup probes, then 52 s stable); both reverted the
+same way (memory 4Gi -> 3500Mi in 162 s, restart 3 -> 4; cpu 3 -> 2 in 63 s). Right after the cpu revert,
+image automation (test-fluxcd `2febdfb8`, insightfinder-app 5.3.1.2611240733-test) rolled the Deployment and
+replaced the pod — the lifetime notice's case; the new pod has the template's values (2 / 3500Mi) and the
+resizePolicy. Its startup probe was failing at first (restart 1), as was anomalyinsightsworker's from the same
+image rollout: not ours, not chased.
+
+**Not verified:** the in-cluster ServiceAccount: the deployed `ari-k8s` lacks `pods/resize` until chart 0.3.14 is
+published and test-fluxcd bumps it. The real model's choice between `set_resources` and `resize_pod` was not
+run (extraction scripted). `scripts/k8s_agent_live_test.py` has no resize scenario yet.
+
+**Decision (user, 2026-11-24):** no automatic switch from `set_resources` to `resize_pod`. A CPU/memory request
+for a Deployment keeps rolling its pods through the template; `resize_pod` is used only when the request
+asks for an in-place change, one pod at a time. Rejected for now: in-place by default on >= 1.35, which
+would need several pods per approval (sequential, with a half-done state to handle) and leaves the template
+stale for pods created later.
+
+## 2026-11-24 - Default high-replica threshold 50 -> 30 (II-25740)
+
+The user lowered it: a replica target above 30 is now proposed as `critical` with the "[HIGH REPLICA COUNT >
+30]" prefix (`policy.DEFAULT_HIGH_REPLICA_THRESHOLD`, `K8sOptions`, DEVELOPER_GUIDE, the live script's
+scenario now asks for 31). Callers can still pass `options.high_replica_threshold`; mcp-service does not pass
+it (checked), so 30 applies there. `test_scale_up_that_needs_new_nodes_reports_ca_backoff` asked for 40
+replicas, which now crosses the threshold and masks the CA-backoff tier it checks; it asks for 30 instead
+(still more than the fixture's two nodes hold). New boundary test: 30 not critical, 31 critical. Suite: 1000
+passed, 1 failed (pre-existing `.DS_Store`). Not run live.
+
+## 2026-11-24 - II-25740 scope: what to add next, what later, what never (user decision)
+
+Discussed with the user after `resize_pod`; written into docs/K8S_AGENT_INTERFACE.md ("Action names" and the
+new "Never (permanent boundaries)" section), which is the list to check before adding any capability.
+- Add after the phase 1 reads, in order: `flux_reconcile` (requestedAt annotation, tier low; a merged fix
+  applies without waiting for the interval, 1h on `ari-k8s`), `resize_pod` for StatefulSet pods (in-place is
+  worth most where restarts are costly), `expand_pvc` (grow only, StorageClass must allow it, growth cap, tier
+  high, irreversible).
+- Later, needs design: suspend/resume Flux (expiry/reminder; parent Kustomization re-applies a suspended
+  HelmRelease on test), KEDA pause, StatefulSet/DaemonSet template CPU/memory.
+- Never: Secrets, ConfigMap values, nested CR content, exec/attach/port-forward, create/delete of workloads,
+  Services, Ingresses, Namespaces, PVCs (only controller-owned pod delete), editing Service/Ingress/
+  NetworkPolicy/ConfigMap content, node delete/labels/taints, HelmRelease rollback, writing CRs other than
+  KEDA min/max (+ Flux reconcile annotation), RBAC, Git writes, unapproved writes, scaling to 0.
+Documentation only; no code changed for this entry.
+
+## 2026-11-24 - Phase 1: `query_resources`, tables over any readable kind (II-25740)
+
+**Why.** The stg question of 2026-11-19 ("list all pods with cpu and memory limit, usage for insightfinder")
+got only unhealthy pods, from `check_health`. This answers it completely.
+
+**What.**
+- `tools/table.py` (new): rows from each kind's view/row (`catalog.py`), plus kind `Container` (one row per
+  container of every pod not Succeeded/Failed, joined with metrics.k8s.io: request, limit, usage in Mi / m,
+  usage as % of request and limit; null when unknown, never NaN). Filter (`= != > >= < <= contains
+  not_contains`; quantities compared by value; a missing value never matches an ordering filter), stable
+  multi-key sort with missing values last, column projection that keeps identity columns, cap 200 with
+  `matched` / `returned` / `truncated`.
+- `capabilities/query_resources.py` (new): the model proposes the query; code drops (and lists under
+  `ignored`) any namespace, label selector, filter value or limit the request does not itself state; the
+  namespace is checked against a live list (refusal with close matches if it does not exist; a note if
+  namespaces may not be listed); Secrets and unknown kinds are refusals; a 403 or a kind the cluster does
+  not serve is a gap, never an empty table. Tools `list_views`, `namespace_names` (read.py, typed
+  `ReadForbidden` / `KindNotServed`).
+- Planner: `query_resources` is plannable alone (no `find_workload`); guidance, agent description, skill and
+  examples mention listings. Artifact `query_result` appended (order of the others unchanged).
+- No formatting on our side (user decision, see the follow-up below): the respond note tells the model not
+  to reproduce rows; the rows reach the caller only in the `query_result` artifact.
+- `catalog.py` docstring no longer claims a `read.custom_kind` that does not exist.
+
+**RBAC: nothing added yet.** The stg question needs only `pods` list and `metrics.k8s.io` pods, both already
+granted, so it works with the deployed RBAC. Listing the other queryable kinds needs new get/list grants
+(statefulsets, daemonsets, replicasets, controllerrevisions, jobs, cronjobs, services, endpointslices,
+ingresses, networkpolicies, persistentvolumes, namespaces, resourcequotas, limitranges, storageclasses,
+customresourcedefinitions, Flux kinds list, configmaps); until granted they come back as gaps. ConfigMaps and
+Flux kinds are sensitive (a list returns ConfigMap values; HelmRelease inline values and source URLs can hold
+credentials) and wait for the user's decision.
+
+**Verified:** suite 1053 passed, 1 failed (pre-existing `.DS_Store`); new `tests/test_k8s_query_resources.py`
+(51, incl. every queryable kind against the canary fixtures, the A2A round trip, the plan policy) and two
+`test_respond.py` cases for the appendix. Against test with my kubeconfig (read-only, model answer
+scripted): the stg sentence on `insightfinder` returned 127 container rows = kubectl's 127 containers of
+non-terminal pods; the top row's memory usage (2488Mi) matched `kubectl top pod --containers`; Deployment,
+Node, StatefulSet, Service, ConfigMap and HelmRelease listings returned rows (my kubeconfig is admin, so
+RBAC gaps did not show).
+
+**Not verified:** the real planner choosing `query_resources` and the real model's query extraction
+(scripted here); the in-cluster ServiceAccount (gaps for ungranted kinds); how mcp-service shows the
+artifact/table.
+
+**Same day, follow-up (user approved the recommendations):**
+- RBAC: get/list added for services, persistentvolumes, namespaces, resourcequotas, limitranges,
+  statefulsets, daemonsets, replicasets, controllerrevisions, jobs, cronjobs, endpointslices, ingresses,
+  networkpolicies, storageclasses, customresourcedefinitions, in `docs/examples/k8s-rbac.yaml` and the
+  oncallari chart (charts branch, still 0.3.14, uncommitted); `helm template` ClusterRole = example (20
+  rules). ConfigMaps and listing Flux kinds stay ungranted on purpose (they come back as gaps).
+- Real model run (provider/model/key from the git-ignored `scripts/.env`, never printed; planner, step
+  policy, `query_resources` and `respond`, against test with my kubeconfig): the stg sentence planned
+  `query_resources` alone with namespace insightfinder and listed every container (112 at that moment; pods
+  were rolling); "more than 80% of their memory limit" became filter `memory_usage_pct_of_limit > 80` (0 rows,
+  top was ~71%); "top 5 ... by memory usage" became sort desc + limit 5 (5 of 116, truncated); "list the
+  statefulsets" -> StatefulSet (3); "check the health of the pods" still planned find_workload +
+  check_health. The respond model summarised the query, counts and notable rows without re-typing rows,
+  and the reply ended with the code-built table (112 rows). Nothing ignored in any run.
+
+**Same day: data only, no formatting (user decision).** The user asked whether we should format at all; we
+should not. Removed before it shipped: `table.markdown()`, the derived `age` column, and the
+`common/` `AgentMeta.respond_appendix` hook that appended a Markdown table to the reply (`common/` is back to
+origin/main). What stays is data: which rows and columns, filter/sort/cap, the usage join, unit
+normalisation of usage (m / Mi). The artifact now declares itself: `schema: "k8s.query_result/v1"` and
+`column_types` (string, integer, number, boolean, timestamp, cpu, memory, storage, percent,
+integer_or_string; `table.TYPES`, `table.column_type`). Found while typing it: `deployment_view` had no
+`created_at`, so Deployment rows always had it null (phase 0 bug, ours) — added. Verified: a test holds
+every value of every queryable kind to its declared type on the fixtures (Job/CronJob added there), and
+on test with my kubeconfig all 35,537 values across all 32 kinds conformed (0 mismatches). mcp-service is
+asked (interface doc) to render the artifact rather than have a model re-type rows.
+
+**Deployed to test (2026-11-24): oncallari 0.3.14 for `ari-k8s`.** Charts PR merged and published (release
+tgz checked: `pods/resize` and the listing reads present); test-fluxcd `b0edf6f6` bumped `ari-k8s` only
+(ari-oncall/jenkins/coordinator stay on 0.3.13). The HelmRelease first failed with "no 'oncallari' chart with
+version matching '0.3.14'": its HelmRepository caches the index for 1h, so a pinned-version bump needs
+`flux reconcile source helm ari-k8s -n insightfinder` (or `reconcile helmrelease --with-source`); after that
+`ari-k8s.v26` upgraded. Rendered diff 0.3.13 -> 0.3.14 with the release's values: ClusterRole rules and the
+chart label only; pod templates unchanged, and the api/worker pods were not restarted. `kubectl auth can-i`
+as `ari-k8s`: patch pods/resize yes; list statefulsets, customresourcedefinitions, namespaces, ingresses,
+jobs yes; list configmaps, helmreleases, secrets no; plain patch pods no. The agent image is still the old
+code until this branch reaches `test`.
+
+## 2026-11-24 - Deployed `query_resources` failed on import: an annotation that only Python 3.12 evaluates (II-25740)
+
+**Found in the first in-cluster run on test** (read-only, via the deployed API): every `query_resources` step
+failed with `TypeError: 'function' object is not subscriptable` at `tools/client.py` import. In class `Kube`,
+`async def core_resources(self) -> list[str]` comes after the method named `list`, so `list` there is that
+method; the worker image is Python 3.12, which evaluates annotations eagerly. All local runs used a Python
+3.15 venv (lazy annotations), so nothing caught it. The respond step reported the failure honestly (no empty
+table was shown). Fix: the annotation is a string. Verified: on a Python 3.12 venv the unfixed commit fails
+test collection (6 errors), the fixed tree passes (1081 passed, 1 pre-existing `.DS_Store` failure).
+Lesson: run the suite on 3.12, the images' version (`Dockerfile.*` FROM python:3.12-slim), not the local
+default Python.
+
+**In-cluster read-only end to end, passed (test, 2026-11-24, image `2611241029-test`).** Through the deployed
+API (port-forward to `svc/ari-k8s-api`, an AGENT_API_KEYS key and the LLM config read from the secret and
+`scripts/.env` without printing them) -> Temporal -> worker with its own ServiceAccount, real model:
+- "list all pods with cpu and memory limit, usage for insightfinder": COMPLETED in 23 s, `query_result` with
+  `schema` and `column_types`, 128 container rows = kubectl's 128 (non-terminal, incl. pods stuck Terminating
+  on two unreachable nodes), no gaps, nothing ignored; 79 pods had usage, and the only pod `kubectl top` had
+  that the table lacked was the API pod started seconds before (no metrics sample yet); pods on the dead nodes
+  have null usage, as designed. The reply summarised without a table.
+- "list the statefulsets in the insightfinder namespace": 3 rows = kubectl's 3.
+- "list the configmaps ...": 0 rows plus the gap "not allowed to list ConfigMap (HTTP 403 ...)", and the
+  reply said the 0 comes from the denied read, not an empty namespace.
+Numbers in the artifact arrive as doubles after the A2A round trip (128.0, replicas 1.0), as for every other
+artifact; `column_types` still says integer. Before this run the API rollout hung: node `ip-10-1-23-201` went
+unreachable (cluster issue, not ours), the old API pod stuck Terminating held the RWO task-store PVC under
+the `Recreate` strategy; the user force-deleted that pod and the new one came up. Not run yet: the write path
+(resize_pod) in-cluster.
+
+**In-cluster write end to end, passed (test, 2026-11-24, with the user's OK).** Same path (deployed API ->
+Temporal -> worker with its ServiceAccount, real model), each step proposed, then approved with
+`confirm_pending_action` on the same task, on `insightfinder-dailyreportworker-7fc445d554-fkspm` (memory
+`RestartContainer` from the test-fluxcd postRenderer):
+- cpu limit 2 -> 3: proposed `resize_pod` tier low (no restart), dry run through pods/resize; applied
+  `succeeded` in 72 s; same uid and node, restarts 0 -> 0, spec and status 3.
+- cpu limit 3 -> 2: same, 75 s.
+- memory limit 3500Mi -> 4Gi: tier medium (restart); `succeeded` in 172 s, restarts 0 -> 1, same uid/node,
+  spec and status 4Gi; `wait_resize` waited for the restart and the JVM's readiness, then 50 s stable.
+- memory limit 4Gi -> 3500Mi: same, 173 s, restarts 1 -> 2.
+`persistence.ready_to_persist` true after each, with the template field to change. The pod ends where it
+started (2 / 3500Mi, matching the template). Small gap seen: for a resize back to the template's value the
+persistence hint still lists a change ("from 2 to 2") instead of saying Git already holds it.
+
+**Decision (user, 2026-11-24): no staging until every phase is built and tested on test.** II-25740 keeps
+merging into `test` per batch; `staging` (and the PR to `main`) come once the whole plan is done and tested
+there.
+
+**Write batch 1: `restart_rollout`, `rollback`, `delete_pod` (2026-11-24, uncommitted until the user commits).**
+- `restart_rollout`: rolling restart of a Deployment, StatefulSet or DaemonSet, as `kubectl rollout restart`
+  (template annotation `kubectl.kubernetes.io/restartedAt`, value fixed at proposal time so a retried apply
+  verifies instead of restarting twice). Refused for a paused Deployment, `OnDelete`, or no pods. Deployment
+  verified by `wait_rollout`; StatefulSet/DaemonSet by the new `wait_workload_rollout`. Nothing to persist.
+- `rollback`: Deployment to the previous revision or a quoted one. The proposal carries identifiers and images
+  only; the pod template (env values) is read from the ReplicaSet inside the write tools (new
+  `ActionSpec.build_operations`) and sent as a JSON patch: `test` of the current revision, then `replace
+  /spec/template` (pod-template-hash label dropped, as kubectl does). Verified by `wait_rollout` with an
+  `images` target; image automation rolling forward shows as `reverted`.
+- `delete_pod`: one named pod a Deployment, StatefulSet or DaemonSet owns; plain delete with a uid
+  precondition; PDB reported, not waited for; `high` when no other pod of the workload is ready. Verified by
+  the new `wait_pod_replaced` (old uid gone, a pod created after the delete ready and stable). "restart pod X"
+  counts as a delete.
+- Intent gates in code (`policy.asks_restart/asks_rollback/asks_delete_pod`): these actions take no value, so
+  the model's pick alone never proposes one; health wording ("restarted 9 times", "restart count", "重启了 5
+  次", "without a restart") does not count. `ActionSpec.accepts` now refuses (`asked_for`) when there is no
+  fallback.
+- Shared: `find_workload` resolves StatefulSets and DaemonSets too (`scope: "workload"`, `kind`; Deployments
+  unchanged); `check_health` on one looks at its own pods only, plus a `ReplicasUnavailable` finding.
+  `propose_change` keys the rolling-pods and PDB risks on facts, not action names; `lifetime_risk` hook;
+  `persistence.needed: false` for changes with nothing to write to Git — which also fixes the "from 2 to 2"
+  hint of a resize back to the template's value.
+- RBAC: `patch` on statefulsets/daemonsets, `delete` on pods; `docs/examples/k8s-rbac.yaml` and oncallari
+  0.3.15 (charts branch `II-25740-k8s-agent-write-actions`, cut from main: the 0.3.14 branch was
+  squash-merged).
+- Verified: suite on Python 3.12, 1150 passed (the one failure is the known local `skills/.DS_Store`).
+  Server-side dry runs on test with my own kubeconfig: the agent's rollback patch (built by
+  `Rollback.build_operations` from a real ReplicaSet) replaced the template with revision 1083's image, and a
+  stale revision in the `test` op was rejected (422); a uid precondition that does not match answers 409.
+  Not verified yet: the in-cluster e2e of all three with the worker's ServiceAccount.
+
+**Incident while verifying (test, 2026-11-24 ~21:47 CST): one real pod delete.** Checking the delete
+precondition with `kubectl delete --raw "...pods/<pod>?dryRun=All" -f <DeleteOptions body>` deleted
+`insightfinder-dailyreportworker-7fc445d554-fkspm` for real: with a body present the API server reads
+DeleteOptions from the body only and ignores the query string, so `dryRun` in the query was dropped. Its
+Deployment replaced it (new pod ready after ~90 s; 1 replica, so the worker was down for that time). The
+agent's own client had the same bug (dryRun in the query, a body with propagationPolicy/preconditions): its
+`delete_pod` dry run at proposal time would have deleted the pod. Fixed before anything shipped: every delete
+option, `dryRun` included, goes in the body (`client._delete_sync`), as kubectl's `--dry-run=server` sends it
+(seen with `-v=8`: `{"propagationPolicy":"Background","dryRun":["All"]}`); a unit test pins the body, and the
+real client's request was captured on a local HTTP server to confirm the bytes. Lesson: for DELETE, options
+belong in the body; never test a "dry run" against a live object without confirming where the server reads it.
+
+**Batch 1 deployed to test (2026-11-25).** ari-action-agent `4e57836` merged into test (README table conflict
+resolved: test's rows kept, the k8s row extended); image `2611250642-test` on ari-k8s-api and ari-k8s-worker,
+worker started cleanly. oncallari 0.3.15 published; test-fluxcd `afaaf365` pins it; after reconciling the Git
+source, the `ari-k8s` HelmRepository and the HelmRelease, release v35 runs 0.3.15. Checked as the ServiceAccount
+(`kubectl auth can-i --as`): patch statefulsets/daemonsets and delete pods yes; create pods, delete deployments,
+get secrets no. Not run yet: the in-cluster e2e writes of the three actions.
+
+**Batch 1 e2e on test, first attempt (2026-11-25), stopped by cluster churn.** `restart_rollout` of
+`insightfinder-dailyreportworker`: proposal correct (tier high: strategy Recreate; dry run passed;
+`persistence.needed` false); after approval the write landed (template restartedAt `2026-11-25T07:09:48Z`).
+Verification never finished: the old pod was stuck Terminating on a NotReady node (Recreate waits for it),
+then the worker pod itself was replaced (node churn) and Temporal retried the step on the new worker; by then
+something else had set restartedAt to `2026-11-25T15:17:10+08:00` (not the agent; source not identified), so
+the retry refused with "restarted since the proposal" and wrote nothing, as designed. The other three steps
+did not run. Cause of the churn (read-only look): image automation bumped `insightfinder-app` 10 times in ~2 h;
+each bump redeploys 61 Deployments (59 `Recreate`), all JVMs start at once, spot t3a.2xlarge nodes sit at
+~100% CPU (namespace usage ~58 cores vs ~47 requested; 90m CPU reserved per node), probes fail, nodes go
+NotReady, and Cluster Autoscaler (default scale-down timings) adds and removes 2-3 nodes every ~20-30 min.
+Kubelet CPU starvation as the NotReady cause is inferred, not confirmed. Retry the e2e when the cluster is quiet.
+
+**Batch 1 write e2e passed on test (2026-11-25, image `2611250642-test`, chart 0.3.15), in `ari-k8s-e2e`.**
+At the user's request write tests now run in a dedicated namespace (fixtures `deploy/k8s-agent-e2e/fixtures.yaml`,
+batch-1 objects added: `e2e-rollback`, `e2e-sts`, `e2e-ds`), not on real services. Through the deployed API ->
+Temporal -> worker with its ServiceAccount, real model, each proposed then approved with `confirm_pending_action`:
+- restart Deployment e2e-plain: tier medium, `succeeded` in 67 s, new pods, restartedAt as approved.
+- restart StatefulSet e2e-sts: `succeeded` in 69 s (`wait_workload_rollout`), both pods new uids.
+- restart DaemonSet e2e-ds: `succeeded` in 91 s (node count moved 10 -> 9 -> 8 during the run: spot churn).
+- delete pod of e2e-plain: PDB listed as info; `succeeded` in 73 s, `replacement` named the new pod.
+- delete pod e2e-sts-1: `succeeded` in 72 s, same name, new uid.
+- rollback e2e-rollback to the previous revision (2 -> 1, pause:3.9 -> 3.10) and then to "revision 2" (3 -> 2):
+  both `succeeded` in ~68 s; the proposal carried images only; persistence listed the image change (unowned).
+`persistence.needed` false for the restarts and deletes. Every step's dry run left the cluster unchanged.
+`scripts/k8s_agent_live_test.py` gained the same scenarios (plus `health_statefulset`), its `rbac` scenario was
+updated for the new rules (it still listed `delete pods` as denied), and `tests/test_k8s_live_script.py` now
+holds the script's RBAC expectations against docs/examples/k8s-rbac.yaml and its fixtures against fixtures.yaml.
+Then `scripts/k8s_agent_live_test.py --allow-writes rbac health_statefulset restart_deployment restart_statefulset
+restart_daemonset delete_pod delete_sts_pod rollback rollback_revision` against the same agent: 9 scenarios, 0
+failed (each write 62-87 s). Fixtures: `ari-k8s-e2e` stays on test for the rest of II-25740 (later batches reuse
+it) and is deleted once every phase is built and tested (user, 2026-11-25). It was deleted once by mistake after
+this run and applied again at once.
+
+**`skills/.DS_Store` no longer fails the suite (2026-11-25).** `test_bundled_skills_directory_has_nothing_but_skills_and_its_readme`
+listed every file on disk, so a Finder `.DS_Store` (already in .gitignore) failed it on macOS checkouts. It now
+leaves out what `git check-ignore` reports (falling back to `.DS_Store`/`__pycache__` without git); an untracked,
+not-ignored stray file still fails it (checked). Full suite on 3.12: 1202 passed, 0 failed.
+
+## 2026-11-25 - II-25740 write batch 2: set_image, pause/resume rollout, CronJob suspend/resume (trigger built, then removed)
+
+Branch `II-25740-Expand-k8s-agent-capabilities` (batch 1 already merged into test). Six new actions, each
+proposed only when the request's own words ask for it (code gates in `tools/policy.py`, with Chinese
+state-description exclusions such as 被暂停/已恢复/恢复正常/告警触发 and longer negations 不要/不用/无需, which also
+apply to the batch 1 gates now):
+- `set_image` (Deployment/StatefulSet/DaemonSet, `actions/set_image.py`): strategic merge on one container by
+  name. The image must be written in the request verbatim and not as part of a longer reference (`app:1.2` is
+  not stated by `app:1.2.3` or `evil.io/app:1.2`; a sentence-final period is fine), or a tag written as a tag
+  ("tag 1.4", "version 1.4", "name:1.4"), put on the current repository (registry ports kept). The container
+  must exist in the live template (a strategic merge with an unknown name would add a container); a different
+  repository is a `high` risk. Restart's strategy refusals/risks were factored into
+  `restart_rollout.rollout_blocked` / `rollout_effects` and are shared. STS/DS verification passes the image
+  target to `wait_workload_rollout`, which now reports `reverted` too.
+- `pause_rollout` / `resume_rollout` (`actions/pause_rollout.py`): `spec.paused`. Checked on test first
+  (2026-11-25, e2e-plain): while paused, a template change leaves `status.updatedReplicas` unset (0) with
+  Progressing `DeploymentPaused`; with the template back to the current ReplicaSet's, `updatedReplicas` is
+  the replica count again; after resume the reason went straight to `NewReplicaSetAvailable`. So "a resume
+  will replace pods" = replicas - updated (or all, when the controller has not observed the latest
+  generation): `pending_pods`. Verified by new `rollout.wait_paused` (controller condition + value held), or
+  `wait_rollout` when pods roll.
+- CronJob: `find_workload` / `get_workload` / `list_workloads` resolve CronJobs (`governance.RESOLVABLE_KINDS`;
+  `WORKLOAD_KINDS` unchanged, so restart/delete are not offered for one). `check_health` of a CronJob takes
+  the pods of its Jobs by name (`<cronjob>-<minutes>` scheduled, `<cronjob>-manual-<5>` ours;
+  `governance.is_cronjob_job`) and reports `Suspended` (info). `cronjob_view` gained
+  `starting_deadline_seconds`; `_owner` in views gained `uid`.
+- `suspend_cronjob` / `resume_cronjob` (`actions/cronjob.py`): merge patch `spec.suspend`; persistence names the
+  `suspend` field (charts set it; a Helm upgrade puts it back). Resume without `startingDeadlineSeconds` lists
+  "may start one run at once" (Kubernetes documents it for unsuspend). Verified by `wait_cronjob_suspend`
+  (value held for 45 s; no controller acknowledges a suspend).
+- `trigger_cronjob`: creates a Job from the CronJob's own `jobTemplate`, built in `build_operations` (template
+  never in the proposal: env values), with a uid check of the CronJob. Body mirrors
+  `kubectl create job --from=cronjob/...` as checked on test with `--dry-run=client -o yaml`: annotation
+  `cronjob.kubernetes.io/instantiate: manual`, ownerReference to the CronJob with `controller: true` and no
+  `blockOwnerDeletion`. Name `<cronjob>-manual-<5 chars>` fixed at proposal time, so a retried apply finds the
+  Job (owned by the approved CronJob uid, read through the new `ActionSpec.load_apply_state` hook and `get_job`
+  tool) and only verifies. `summarize` returns metadata only. Verified by `wait_job`: `succeeded` (Complete),
+  `job_failed`, `new_pods_failing`, `unschedulable`, `in_progress`, `job_missing`.
+- Bug found before use: `Kube._create_sync` put the object name in the path, so a plain create would POST to
+  `.../jobs/<name>` (405); only the eviction (a subresource create) had used it. Now the name goes in the path
+  only with a subresource; a client test pins `POST /apis/batch/v1/namespaces/shop/jobs`.
+- RBAC: `patch` cronjobs and `create` jobs (batch): docs/examples/k8s-rbac.yaml and oncallari 0.3.16 (charts
+  branch `II-25740-k8s-agent-cronjob-actions`, from origin/main, uncommitted). `create jobs` cannot be limited
+  by RBAC to "from a CronJob"; the ServiceAccount could already run any pod spec through its existing `patch`
+  on deployments/statefulsets/daemonsets, so the grant adds no new class of power; what the agent creates is
+  limited in code. The "Never" list in K8S_AGENT_INTERFACE.md now records the Job carve-out.
+- Interface: K8S_AGENT_INTERFACE.md (fields, statuses, action names, mcp-service follow-up list), DEVELOPER_GUIDE,
+  README, meta (planner/agent card), capabilities.yaml descriptions and tool lists, tools.yaml.
+- e2e: fixture CronJob `e2e-cron` (fires once a year; busybox echo) applied to `ari-k8s-e2e` on test;
+  live scenarios `set_image`, `set_image_statefulset`, `pause_resume`, `health_cronjob`,
+  `suspend_resume_cronjob`, `trigger_cronjob`; RBAC lists in the script updated; tests hold them.
+
+Verified: suite on Python 3.12 — 1278 passed, 11 skipped (one existing test changed openly:
+`test_the_extraction_prompt_offers_every_registered_action...` now expects the Deployment's actions only, since
+CronJob actions are offered for CronJobs only). On test, with my kubeconfig and impersonating
+`system:serviceaccount:insightfinder:ari-k8s` (chart 0.3.15), the specs' own plans + server dry runs of
+set_image (Deployment, StatefulSet), pause_rollout, suspend_cronjob and trigger_cronjob: all passed as admin
+and changed nothing (generation, paused, suspend, image unchanged; no Job created by the dry-run create); as the
+ServiceAccount the first three passed and the CronJob two answered 403 naming the missing rule (the proposal
+then refuses with the rule).
+
+Review fixes and live checks (same day, after an advisor review):
+- The run-now gate allowed 30 characters between "run" and "now", so the live scenario's own prompt and the
+  refusal's example ("run cronjob <name> in namespace <ns> now") were refused. It now allows 100 but only where
+  "run" is the verb asked for (clause start, or after please / can you / to / and ...), so "its last run failed
+  now" does not count. A test runs every refusal example and every live-script prompt through its own gate.
+- `resume_rollout` approved as "replaces no pod" now refuses when the template changed while paused after the
+  proposal (image automation on test does this several times an hour), and its verifier picks `wait_rollout`
+  from the state the write starts from, not only from the proposal.
+- Checked on test (temporary Deployment `e2e-stuck` in ari-k8s-e2e, deleted after): pausing a Deployment
+  whose rollout already hit `ProgressDeadlineExceeded` keeps that reason (never `DeploymentPaused`), and so does
+  resuming it. `wait_paused` accepts it.
+- Checked on test with three `kubectl create job --from=cronjob/e2e-cron` Jobs (the agent's body): the CronJob
+  controller does not put manual Jobs in `status.active` (it records `UnexpectedJob` events), so
+  `concurrencyPolicy` does not hold back a scheduled run beside a manual one (the proposal says so for
+  Forbid/Replace); `successfulJobsHistoryLimit` 2 did prune the oldest manual Job. Probe Jobs deleted.
+- Known gap, not fixed: a retried trigger apply whose first Job is already gone (deleted, `ttlSecondsAfterFinished`,
+  or pruned by a history limit of 0) cannot see that the run happened and starts a second one.
+- Suite on 3.12 after the fixes: 1281 passed, 11 skipped.
+Not verified yet: the in-cluster e2e (needs this branch's image and chart 0.3.16).
+
+**`trigger_cronjob` removed (user decision, 2026-11-25).** Asked what creating Jobs was for (re-running a
+CronJob outside its schedule, e.g. a failed `insightfinder-keda-discovery-sync` run, the only CronJob on stg and
+prod), the user decided the agent does not do this; a run outside the schedule stays a person's
+`kubectl create job --from=cronjob/<name>`. Removed: `TriggerCronJob`, `asks_trigger_cronjob`, the `get_job` /
+`wait_job` tools, the `load_apply_state` hook, the manual Job naming helpers (`is_cronjob_job` now matches
+scheduled runs `<cronjob>-<minutes>` only), the owner `uid` added to views, the fake client's create, the
+`trigger_cronjob` live scenario and its tests. RBAC: no `create` on jobs anywhere (example manifest, oncallari
+0.3.16, which now adds only `patch` on cronjobs; the live script's `rbac` scenario expects `create jobs` denied).
+The "Never" list is unchanged apart from recording the declined `trigger_cronjob`. Kept: the `_create_sync` path
+fix and its client test (a plain create posts to the collection), since any future create needs it. The live
+findings above about manual Jobs (not in `status.active`, pruned by history limits) stay as facts about
+Kubernetes. Suite on 3.12 after the removal: 1268 passed, 11 skipped, 0 failed.
+
+
+**set_image gate tightened after a security review (2026-11-25).** The review of commit `a92bd7c` found the
+image-change gate too loose: a bare "upgrade"/"bump" anywhere, or "use", counted, so "after the upgrade, pods
+fail to pull <image>" or "we tried to upgrade to <image>, why did it fail?" could reach a `set_image` proposal
+(the image is verbatim in such prompts; approval would still be needed). Now a change verb must be followed in
+the same sentence by image/tag/version, or by "to <reference>" (a word with a digit, ":" or "@"); "use" no longer
+counts. The shared negation check (all intent gates) also treats reports of an attempt as not a request:
+didn't / can't / won't / wasn't, tried / failed / attempted / unable / trying to. Regression prompts added.
+Suite on 3.12: 1273 passed, 11 skipped.
+
+**Batch 2 deployed to test and e2e passed (2026-11-25).** ari-action-agent `14380ae` (merge into test, README
+table conflict resolved as before: test's rows kept, the k8s row extended); image `2611250918-test` on
+ari-k8s-api and ari-k8s-worker. oncallari 0.3.16 published; test-fluxcd `5095644d` pins it; after reconciling the
+Git source, the `ari-k8s` HelmRepository, the `apps` Kustomization (it had been waiting on a dependency, so the
+worker was still on the previous image until it was reconciled by hand) and the HelmRelease, the release runs
+0.3.16. ServiceAccount (`kubectl auth can-i --as`, ari-k8s-e2e): patch cronjobs yes, create jobs no, patch
+deployments yes, delete deployments no. `scripts/k8s_agent_live_test.py --allow-writes rbac health_cronjob
+set_image set_image_statefulset pause_resume suspend_resume_cronjob`: 6 scenarios, 0 failed — set_image of
+e2e-plain `succeeded` in 64 s and of e2e-sts in 68 s; pause 68 s, then (image changed by kubectl while paused)
+resume reported `pending_pods` 2 and its rollout `succeeded` in 62 s; suspend and resume of e2e-cron 53 s each;
+health of the CronJob resolved `kind: CronJob` (0 pods: it has never run). Fixtures were back to pause:3.10,
+unpaused, not suspended, no Jobs afterwards.
+
+## 2026-11-25 - II-25740 write batch 3: cordon_node, uncordon_node, drain_node
+
+User: one phase at a time; node operations may be tested live on test. New `actions/node.py`.
+- Target: `find_workload` resolves a node the request writes out (full name, or the part before the first dot,
+  e.g. `ip-10-1-21-112`) to `{"scope": "node", "kind": "Node", "namespace": null}` when a sentence asks for a node
+  action and names that node or says node/节点 ("drain the queue, then restart checkout; its pod is on node-a"
+  stays checkout), and otherwise only when the usual resolution finds no workload, or only the whole cluster
+  ("scale the payment workers to 5, node ... is full" stays the workers). On-call prompts quote node names while
+  asking about a workload. `health_report.scope.type` can be `node`. `stepkit`, `propose_change` (node context for the model, no
+  namespace) and `apply_approved_change` (no namespace required for a Node) follow; `check_health` gained a node
+  scope (pods on the node, `NotReady` / `Cordoned` findings). New reads `get_node` (None once removed) and
+  `list_pods_on_node` (field selector `spec.nodeName`); `node_view` gained `uid`, `pod_view` gained `mirror`,
+  `empty_dir`, `node_selector` / `required_node_affinity` / `tolerations`.
+- cordon/uncordon: merge patch `spec.unschedulable`; verified by `wait_node_schedulable` (value held 45 s;
+  `node_gone`, `reverted`). Uncordon of a node with Cluster Autoscaler / termination-handler / Karpenter taints
+  is `high`; cordoning the last schedulable node is `high`.
+- drain: a new `ActionSpec.executes_itself` / `execute` hook (the write tools call it instead of a fixed
+  operation list). Order: read the node (uid must match), list its pods, refuse before writing if a workload the
+  approver did not see, a bare pod, or unapproved emptyDir data is there; cordon; evict (policy/v1 Eviction,
+  `deleteOptions.preconditions.uid`, plus `dryRun` in the body on a dry run) the agent's own pod last; 429 is
+  retried every 10 s up to `eviction_seconds` (300), 404/409 count as gone, anything else lands in `failed`.
+  Nothing raises after the cordon. A dry run makes one pass; a 403 there becomes the RBAC refusal. Approved:
+  the node, the workloads seen on it and the rules — pods are listed again at write time (on test image
+  automation replaces pods every few minutes, so proposal-time names would all be 404 by approval). A retry
+  carries on from what is on the node. Verified by `wait_drain`, which never evicts: a pod still running and not
+  deleting ends it at once as `drain_incomplete` (otherwise a blocked drain would spend ~300 s retrying and then
+  the rest of the 900 s step waiting); it waits only for pods already shutting down. Also `succeeded` (the node is
+  empty of them — not that the replacements run yet), `in_progress`, `reverted`, `node_gone`. `apply_approved_change` now gives the verifier the step budget minus the write's time.
+  Proposal risks: emptyDir loss, budgets with 0 allowed, pods under two budgets, workloads with no ready pod
+  elsewhere, a first-fit estimate of pods that do not fit on the other nodes, the agent's own pod.
+- Eviction checked on test first (agent's client, dry run, one e2e-plain pod): dry run (query or body) leaves
+  the pod untouched; a stale uid precondition answers 409; a budget at 0 answers 429; a pod covered by two
+  budgets answers 500 "more than one PodDisruptionBudget" (a temporary second PDB, deleted after).
+- RBAC: `patch` nodes and `create` pods/eviction in docs/examples/k8s-rbac.yaml and oncallari 0.3.17 (charts
+  branch `II-25740-k8s-agent-node-actions`, from origin/main, uncommitted). RBAC cannot limit the node patch to
+  `spec.unschedulable` (labels and taints, on the Never list, become possible too; the code never sends them).
+  Eviction adds nothing beyond the existing pod delete. Live script: `rbac` expects both, and `delete nodes`
+  denied; new scenarios `cordon_uncordon` and `drain` (node chosen as the ready, schedulable node with the
+  fewest pods outside ari-k8s-e2e that runs neither the agent nor Temporal, or `E2E_NODE`; kubectl uncordons
+  afterwards; with --allow-writes they need `E2E_NODE`, the node agreed beforehand, since the pick can change).
+- Verified: suite on 3.12, 1313 passed, 11 skipped. On test with my kubeconfig (dry run only), the specs' own
+  plan + dry run on `ip-10-1-22-166` (7 non-DaemonSet pods): cordon dry run passed; drain dry run "evicted" 7
+  and changed nothing (still schedulable, every pod still there); as the ServiceAccount (chart 0.3.16) both
+  answered 403 on `patch nodes`, which the proposal turns into the RBAC refusal. Not run yet: the real cordon and
+  drain (need this image and chart 0.3.17, and the user's go-ahead on the node).
+
+**Node actions removed (user decision, 2026-11-25).** Before the live run the user asked about the `patch nodes`
+grant (RBAC cannot narrow it to `spec.unschedulable`, so labels and taints, on the Never list, would be allowed
+too). Options offered: a default-off chart flag plus a ValidatingAdmissionPolicy limiting the ServiceAccount's
+node updates to `spec.unschedulable`, or dropping the node actions. Recommended and chosen: drop them — on EKS with
+Cluster Autoscaler and spot nodes a bad node is usually replaced (instance termination, which the agent cannot
+do) rather than drained; a drain here stops several single-replica (mostly Recreate) services at once; and the
+grant needs extra machinery to be safe. The code stays in commit `80cd84c`. Removed: `actions/node.py`,
+`ActionSpec.executes_itself`/`execute`, `wait_node_schedulable`/`wait_drain`, the node intent gates, the drain
+helpers in governance, the pod-view fields only a drain used, the verifier budget change, the node branches of
+propose/apply, the RBAC rules (example manifest; the live script's `rbac` again expects `patch nodes` and
+`create pods/eviction` denied), the `cordon_uncordon`/`drain` scenarios and their tests. The charts branch
+`II-25740-k8s-agent-node-actions` (0.3.17, commit `6c65c53`, never pushed) is not needed. Kept, read-only:
+`find_workload` resolves a node the request names when no workload matches (or only the whole cluster), and
+`check_health` has a node scope (`get_node`, `list_pods_on_node`, `NotReady`/`Cordoned` findings);
+`propose_change` refuses a node target. The Never list now says nodes are not changed at all, with the reasons.
+No node was ever cordoned or drained on test (dry runs only). Suite on 3.12: 1280 passed, 11 skipped.
+
+**Read-only nodes deployed to test and checked live (2026-11-25).** Merge into test `c3ada4a` (no conflicts);
+images ari-k8s-agent-worker `2611251021-test`, ari-agent-api `2611251022-test`. New read-only live scenarios
+`health_node` (the node an e2e-plain pod runs on, asked by its short name), `refuse_node_change` ("cordon node
+...": no proposal, node unchanged) and `node_beside_workload` (a restart that also quotes the pod's node still
+targets e2e-plain; the proposal is cancelled). Run: `rbac`, `health_statefulset`, `health_node` (resolved
+ip-10-1-19-145, 31 pods), `node_beside_workload` passed at once. `health` failed only because `ari-k8s-e2e` held
+the batch-1 fixtures alone (no e2e-crash/oom/badimage): the full fixtures.yaml was applied (and e2e-rollback put
+back on its second revision, pause:3.9), after which `health` passed (crash, OOM and image findings). The first
+`refuse_node_change` failed on its own check: that time the planner answered "cordon node ..." directly
+("Cordoning a node is not one of the changes this agent can make"), with no propose_change step and so no
+`refusal` artifact; the scenario now passes when no proposal is made, the task completes and the node is
+unchanged. Its rerun went through propose_change, which refused with "This agent does not change nodes"; both
+paths seen. Final: 6 scenarios, 0 failed (health and refuse_node_change on the rerun). The product-facing
+capability list for PMs is a Claude Docs doc ("ARI Kubernetes agent: what you can ask"), test capabilities only
+plus a Planned section.
+
+**StatefulSet replica scaling built (2026-11-25, II-25740).** Next phase of the plan, kept inside
+`scale_replicas` (no new action name): `workload_kinds`/`target_kinds` are Deployment and StatefulSet (a
+DaemonSet is not scaled). A StatefulSet is written as a merge patch of `spec.replicas` on the StatefulSet
+itself, with `patch statefulsets` from oncallari 0.3.15, so no chart change (the `statefulsets/scale`
+subresource would have needed a new rule); a Deployment still goes through `deployments/scale`. Refused for a
+StatefulSet: an HPA/KEDA ScaledObject that targets it (`governance.find_autoscaler` and `read.find_autoscaler`
+now take the target kind; the refusal points at the autoscaler's own definition, since `set_autoscaler_bounds`
+is Deployment-only), a controller `ownerReference` (an operator's CR would reset the count; new view field
+`controller`), and a scale-down under `persistentVolumeClaimRetentionPolicy.whenScaled: Delete` (it would
+delete PVCs, which the Never list forbids). Tier `medium` up, `high` down. Risks/notes name the pods by ordinal
+(`ordinals_start`), the PVCs a scale-up creates from the volume claim templates or mounts again with old data
+(medium risk; a PVC list read through the new `ActionSpec.plan_inputs` hook, propose side only, so an approval
+never depends on it; `list_views` added to propose_change's tools), the PVCs a scale-down keeps, and not-ready
+pods under OrderedReady (the controller waits for them). The approval re-checks count, autoscaler, controller,
+retention policy and uid. Verified by `rollout.replicas_reached` (observed generation current, `spec.replicas`,
+`status.replicas` and ready all at the target; `status.replicas` still counts a terminating pod) inside
+`wait_workload_rollout` for a `{"kind": "replicas"}` target, not by `workload_rolled_out`, which would never
+finish for a StatefulSet with a pending template update. Proposals now carry `workload_kind`/`workload` on
+every scale; old Deployment proposals (only `deployment`, `snapshot.deployment_replicas`) still apply (test).
+`_SCALE_DOWN_PDB` no longer says "ReplicaSet". Checked on test (read-only): e2e-sts status carries replicas,
+readyReplicas, current/updateRevision; every StatefulSet on test has Retain/Retain and no controller owner;
+storage class gp3 is the default. New e2e fixture `e2e-sts-pvc` (1 replica, 1Gi PVC template; `volumeClaimTemplates`
+is immutable, so not added to e2e-sts) and live scenario `scale_statefulset` (1 -> 2 -> 1; checks the PVC
+named in the proposal, tier high on the way down, PVC kept). Tests: `tests/test_k8s_scale_statefulset.py` (27,
+including e2e-sts / e2e-sts-pvc resolving exactly despite the shared prefix). A 403 on the dry run now names the
+missing rule only for the kinds that rule covers (`ActionSpec.rbac_rule_kinds` / `missing_rule`): before, a
+Deployment restart, image change or scale that got a 403 would have blamed the statefulsets rule.
+
+Checked live on test before any deploy (local code, kubeconfig; scratchpad probe): only the `e2e-sts-pvc`
+object was applied (not the whole fixtures.yaml). The real plan read the real PVC list; the ServiceAccount's
+server dry run (impersonated) was allowed and left replicas at 1. Scaled 1 -> 2 for real: the real
+`wait_workload_rollout` returned `succeeded` after 64 s (no false `unschedulable` while the gp3 volume was
+provisioned), PVC `data-e2e-sts-pvc-1` created. 2 -> 1: proposal tier high, the kept PVC named; `succeeded` after
+65 s; the PVC stayed. A third proposal (1 -> 2, not applied) carried the medium "already exist" risk for
+`data-e2e-sts-pvc-1`. The fixture is at 1 replica with both PVCs. Suite on 3.12: 1307 passed, 11 skipped. Not yet
+deployed through the agent (live scenario `scale_statefulset` not run).
+
+**`batch` decisions (2026-11-26, user).** Before building it, the StatefulSet scaling phase is committed,
+merged into test and e2e-tested on its own (the two phases are not mixed). Batchable actions: `restart_rollout`,
+`scale_replicas`, `set_image` only. Targets: only names the request writes out, capped; no label selector and no
+"all Deployments in a namespace". Execution: one target at a time, each verified before the next, stop at the
+first failure and report done / not done. Recorded in docs/K8S_AGENT_INTERFACE.md "Planned".
+
+**StatefulSet scaling deployed to test and e2e-tested (2026-11-26).** Feature commit `178afbb`, merged into test
+as `03f5811` (conflicts in README.md and docs/MEMORY.md only, both sides kept); images ari-k8s-agent-worker and
+ari-agent-api `2611260237-test`. Run with `--allow-writes`: `rbac`, `scale_statefulset` (e2e-sts-pvc 1 -> 2
+`succeeded` in 68 s, 2 -> 1 tier high `succeeded` in 68 s, PVC `data-e2e-sts-pvc-1` kept), and the Deployment
+scale scenarios after the `scale_replicas` rewrite: `scale` (e2e-plain 2 -> 3, 65 s), `refuse_managed` (KEDA and
+HPA refused), `refuse_zero`, `high_replicas` (critical, prefixed name), `drift`, `persist`. 8 scenarios, 0
+failed. Fixtures back afterwards: e2e-plain 2, e2e-helm-labelled 1, e2e-sts-pvc 1 with both PVCs.
+
+**No PVC deletes (2026-11-26, user).** Asked whether the agent could delete the PVCs a StatefulSet scale-down
+leaves (a narrow `delete_pvc`: only ordinals past the replica count, not mounted, named in the request). Declined:
+the agent runs no dangerous operation. Reasons given: gp3 on test has `reclaimPolicy: Delete`, so the EBS volume
+and its data are gone for good; `delete persistentvolumeclaims` cannot be narrowed by name in RBAC. Recorded in
+the Never list of docs/K8S_AGENT_INTERFACE.md. Also checked on test (server dry run, nothing written): shrinking
+a PVC is refused by the API server ("field can not be less than status.capacity"), and EBS volumes only grow.
+
+
+**Safety review of every capability (2026-11-26, user decisions).** Rule from the user: no operation that could
+break a product environment. Recreate strategies are an environment choice made at deploy time (test/stg), so
+not a concern here. To be removed (built, on test): `rollback`, `set_image`, `suspend_cronjob` /
+`resume_cronjob`, StatefulSet scaling (`scale_replicas` back to Deployments only), restart of StatefulSets and
+DaemonSets, deleting a StatefulSet's or DaemonSet's pod; `delete_pod` to refuse the only ready pod. Not to be
+built: `batch`, `flux_reconcile` (patch on HelmReleases/Kustomizations cannot be narrowed to the annotation),
+`resize_pod` for StatefulSet pods. Kept: Deployment scale, autoscaler bounds, Deployment CPU/memory, in-place
+pod resize, Deployment restart, Deployment pod delete, pause/resume rollout, reads; `expand_pvc` stays planned
+(costs money, does not break anything). New: protected namespaces (kube-system, flux-system, cert-manager,
+vault, monitoring proposed) refused in code; the agent runs in `insightfinder` beside the services, so its own
+workloads (and its approval path) are protected by name rather than by namespace. RBAC drops patch on
+statefulsets/daemonsets/cronjobs. Plan and open questions in the session reply; nothing changed yet.
+Follow-up decisions (same day): protected namespaces = kube-system, kube-public, kube-node-lease, flux-system,
+cert-manager, vault, keda, traefik (not monitoring: Prometheus/Loki there often need fixing; not knative-*,
+reloader). Protected workloads by name = the agent's own API/worker Deployments (always) plus its approval
+path: insightfinder-mcp-service, insightfinder-mcp-service-worker, temporal-*, ari-coordinator. Both lists are
+chart values (one source for the code check and a ValidatingAdmissionPolicy that denies the agent's
+ServiceAccount those writes). pause/resume_rollout: first proposed for removal (worry: a Flux HelmRelease
+upgrade might time out on a paused Deployment); the user asked for it to be verified first, so it stays until
+decided (result below). VAP needs Kubernetes >= 1.30: test, stg and prod API servers report v1.37.3.
+
+**Safety tightening built (2026-11-26, II-25740; uncommitted).** Per the decisions above.
+- Removed: `actions/rollback.py`, `set_image.py`, `cronjob.py`; StatefulSet scaling (scale_replicas,
+  base, governance, read, views, propose_change and tests reverted to their 72ac95d state); restart and
+  pod delete of StatefulSets/DaemonSets; the intent gates and image helpers, `wait_workload_rollout`,
+  `wait_cronjob_suspend`, `list_replicasets` and the rollback/image `moved_away` kind; scenarios
+  restart_statefulset/daemonset, delete_sts_pod, rollback(_revision), set_image(_statefulset),
+  scale_statefulset, suspend_resume_cronjob; fixtures e2e-rollback and e2e-sts-pvc (e2e-cron kept for
+  `health_cronjob`). Kept: pause/resume (the user wants it verified first, see below).
+- `propose_change` refuses any non-Deployment target before asking the model; `apply_approved_change` refuses
+  a proposal whose target kind its action no longer takes (a StatefulSet restart made before the deploy).
+- `delete_pod`: Deployment pods only; refused when no other pod is ready, at proposal and again at approval.
+- New `tools/protection.py`: protected namespaces (default kube-system, kube-public, kube-node-lease,
+  flux-system, cert-manager, vault, keda, traefik) and workloads (`ns/name`, trailing `*` = prefix; no default
+  in code: names are installation-specific, and a test forbids hard-coded InsightFinder names in k8s_agent),
+  from `K8S_AGENT_PROTECTED_NAMESPACES` / `_WORKLOADS`; checked in propose (refusal `protected: true`) and
+  apply. A dry run denied by a ValidatingAdmissionPolicy is a refusal too.
+- charts branch `II-25740-k8s-agent-protection` (from main, oncallari 0.3.17): RBAC drops patch on
+  statefulsets/daemonsets/cronjobs; `ariK8sAgent.protection` values (namespaces; workloads where a bare name is
+  in the release namespace; the agent's API and worker always added) feed the worker env and a new
+  ValidatingAdmissionPolicy + binding (on by default; rendering fails without the v1 API). The local branch
+  `II-25740-k8s-agent-node-actions` remains obsolete.
+- Policy checked live on test with a probe copy (`ari-k8s-protected-probe`, rendered for release ari-k8s,
+  deleted afterwards), as the worker's ServiceAccount with server dry runs: denied kube-system/coredns,
+  insightfinder/ari-k8s-worker, insightfinder-mcp-service, a scale of temporal-frontend, delete and
+  pods/resize of the worker's pod (resize through the API with impersonation: kubectl's GET of the
+  subresource is itself refused by RBAC); allowed insightfinder-metricagentworker, e2e-plain (patch, scale,
+  pod delete) and the e2e-keda ScaledObject. Confirmed afterwards that no probe annotation was written.
+- New live scenarios: refuse_statefulset_change, refuse_protected_namespace, refuse_self, admission_policy;
+  the `rbac` scenario now expects patch on statefulsets/daemonsets/cronjobs/PVCs and delete on PVCs denied.
+- Suite on 3.12: 1235 passed, 11 skipped. Docs: K8S_AGENT_INTERFACE (actions, protection, Never, RBAC,
+  cross-repo, change log), DEVELOPER_GUIDE, README, e2e README, agent card (meta.py), capabilities.yaml.
+  Not yet deployed.
+
+**Pause vs a Flux HelmRelease upgrade, checked on test (2026-11-26).** Temporary HelmRepository + HelmRelease
+`e2e-podinfo` (podinfo 6.17.0) in ari-k8s-e2e, deleted afterwards. Installed, `kubectl rollout pause`, then the
+HelmRelease values changed (ui.message v1 -> v2): the upgrade succeeded within seconds (Ready=True,
+UpgradeSucceeded, history v2 deployed) and stayed so for 13 minutes with no failure, timeout or remediation;
+Helm kept `spec.paused: true`; the Deployment's template had v2 but no pod was replaced (updatedReplicas 0,
+condition DeploymentPaused). After `rollout resume` the new ReplicaSet rolled out (1/1 on v2 within a minute)
+and the HelmRelease stayed Ready. The earlier worry (an upgrade timing out on a paused Deployment) does not
+hold with helm-controller v1.6.3; the real effect is that Flux reports a version the pods do not run yet. The
+pause proposal's risk now says so. Log: scratchpad pausecheck/run.log (not kept). Read-only check of the real
+HelmReleases: drift detection is unset on all of them (test 33, stg 35, prod 59), so Helm does not put a
+pause back; stg and prod run older helm-controllers (v1.3.0, v1.1.0) and most releases there have
+`upgrade.remediation.retries: 3`, so the "upgrade succeeds while paused" result is verified for v1.6.3 with
+default settings only, not for stg/prod.
+
+**Retired fixtures deleted on test (2026-11-26, user left it to me).** `kubectl --context test -n ari-k8s-e2e
+delete` of Deployment `e2e-rollback`, StatefulSet `e2e-sts-pvc` and PVCs `data-e2e-sts-pvc-0/1`; their PVs
+(gp3, reclaimPolicy Delete) are gone too. The rest of `fixtures.yaml` is unchanged on the cluster.
+
+**Admission policy optional for older clusters (2026-11-26).** The agent may be open-sourced and installed on
+clusters without ValidatingAdmissionPolicy (Kubernetes < 1.30). Chart: `ariK8sAgent.protection.admissionPolicy`
+is now `auto` (render when the API is served, else skip with a NOTES.txt warning), `true` (required; render
+fails without the API) or `false`. Helper `insightfinder.ariK8sAgentAdmissionPolicy`. Checked with helm
+template/install --dry-run=client: with the API auto/true render the policy and binding, false does not;
+without the API auto renders nothing and prints the warning, true fails. The worker's own check runs either
+way. Recommended: set `true` in test-fluxcd/eks-fluxcd (recorded in K8S_AGENT_INTERFACE.md). Plain `helm
+template` without `--api-versions` does not report the API, so auto skips there; Flux and Argo CD pass the
+cluster's API list.
+
+**pause/resume_rollout removed (2026-11-26, user).** After the HelmRelease check above showed a pause does not
+break a release, the user still removed it for its narrow value: once paused the agent has no next step
+(rollback is gone), a pause holds back fixes too, and `kubectl rollout pause` is one command. Removed:
+`actions/pause_rollout.py`, its intent gates (and the `_ZH_STATE_*` patterns), `wait_paused` and the `paused`
+kind of `moved_away`, the `pause_resume` live scenario and the pause tests; docs, agent card and capability
+descriptions updated; recorded in the "Never" list. Kept: the read-only `paused` field in views/queries and the
+restart refusal for a paused Deployment. Remaining writes: scale_replicas, set_autoscaler_bounds, set_resources,
+resize_pod, restart_rollout, delete_pod (Deployments only). Suite on 3.12: 1216 passed, 11 skipped.
+
+**Two fixes from the automated security review of the commits (2026-11-26).**
+- Chart policy: an autoscaler was judged by its target before the request only, so the agent's ServiceAccount
+  could have pointed an HPA/ScaledObject at a protected Deployment. The policy now also checks the target after
+  the request and denies any change to `spec.scaleTargetRef` (the agent only changes bounds). Probe copy on test
+  again (deleted after): retargeting e2e-hpa and e2e-keda denied; max changes (3 -> 5, server dry run) still
+  allowed; the earlier denials/allowances unchanged; nothing written.
+- `delete_pod` approval: a pod delete proposed before 2026-11-26 for a StatefulSet's or DaemonSet's pod has
+  target kind `Pod`, which the target-kind guard lets through; its drift check now refuses unless the pod's
+  owner (and the proposal's `workload_kind`) is a Deployment. Test added. Suite on 3.12: 1217 passed, 11 skipped.
+
+**Safety build e2e on test (2026-11-26, image `2611260419-test`, chart still 0.3.16).** 18 scenarios with
+`--allow-writes`: 17 passed (health, health_statefulset, health_cronjob, health_node, refuse_managed,
+refuse_zero, high_replicas, drift, persist, scale, keda_max, hpa_min, restart_deployment, refuse_node_change,
+node_beside_workload, refuse_statefulset_change, refuse_protected_namespace). Fixtures back to e2e-plain 2,
+e2e-keda 1/3, e2e-hpa 1/3. `delete_pod` failed: "delete pod e2e-plain-<hash>-<id> in namespace ari-k8s-e2e" came
+back "Which workload to change is not clear; candidates: ari-k8s-e2e/ari-k8s-e2e". Cause in `find_workload`: a
+workload named verbatim was looked for before a pod name, and the fixture Deployment `ari-k8s-e2e` (named like
+its namespace; re-applied 2026-11-25, after the last delete_pod pass) matched the namespace in the prompt, so the
+pod's name was never looked at. Fix: when every workload-name hit is only the prompt's namespace, a pod named
+verbatim decides. Test added (fails without the fix). Suite on 3.12: 1218 passed, 11 skipped. Not yet verified
+live (needs a new image); `rbac`, `refuse_self` and `admission_policy` wait for chart 0.3.17 with
+`admissionPolicy: true` in test-fluxcd.
+
+**Chart 0.3.17 on test (2026-11-26).** test-fluxcd `41cc16cd`: ari-k8s on oncallari 0.3.17 with
+`ariK8sAgent.protection.admissionPolicy: true` (the HelmRepository index had to be refreshed before the release
+found 0.3.17). Policy and binding `ari-k8s-protected` created; worker env carries both protection lists; the
+ServiceAccount can no longer patch statefulsets. Live, image `2611260419-test`: `rbac`, `refuse_self` (worker
+refused with `protected: true`), `admission_policy` (server dry runs as the SA: kube-system and the worker denied
+by the policy, e2e-plain allowed) all passed. Still open: `delete_pod` rerun once the find_workload fix is deployed.
+
+**delete_pod passes on the fixed build (2026-11-26).** Merge into test `80f1f62`; images ari-k8s-agent-worker and
+ari-agent-api `2611260543-test`. `delete_pod` (67 s, replacement pod named, old uid gone; e2e-plain back to 2/2)
+and `refuse_protected_namespace` passed. With the earlier runs every scenario of the safety build has passed on
+test (21 of 21). Not covered live: in-place `resize_pod` (no scenario in the script; its write path was checked
+on 2026-11-24 before the safety changes).
+PM doc "ARI Kubernetes agent: what you can ask" (Claude Docs, rev 20) updated to match: rollback, image, pause
+and CronJob rows removed; StatefulSet scaling note removed; delete pod never takes the only ready copy; "What it
+does not do" lists the removed changes, the read-only kinds and the protected namespaces/services; Planned keeps
+only disk growth.
+
+**`resize_pod` live scenario (2026-11-26).** The live script had no in-place resize scenario (the 2026-11-24
+check ran propose/apply locally against test, not through the deployed agent). Added `resize_pod`: one
+e2e-plain pod, "resize pod <pod> in namespace ari-k8s-e2e in place: cpu limit 100m"; passes when the result is
+`succeeded`, the pod uid is unchanged, spec and kubelet-reported cpu limit are 100m and restartCount did not
+move; the pod is resized back with kubectl. Run on test against `2611260543-test`: passed in 67 s (tier low,
+restarts 0->0); both e2e-plain pods back at 50m. tests/test_k8s_live_script.py: 59 passed.
+
+## 2026-11-26 - expand_pvc groundwork: a Helm-owned PVC grown by hand breaks the release's next upgrade (II-25740)
+
+**Checked on test** (helm-controller v1.6.3; temporary HelmRelease `e2e-pvchelm`, bjw-s app-template 5.3.0, one
+Deployment mounting a 1Gi gp3 PVC rendered by the chart, in ari-k8s-e2e; removed afterwards, PVC and PV gone).
+`kubectl patch pvc` 1Gi -> 2Gi: capacity 2Gi within seconds (EBS online expansion). Then an unrelated values
+change (a Deployment annotation): the upgrade FAILED, `server-side apply failed ... PersistentVolumeClaim ... is
+invalid: spec.resources.requests.storage: Forbidden: field can not be less than status.capacity`; the release
+went `Stalled=True RetriesExceeded` (revision 2 failed), although the Deployment change itself landed. Raising
+`persistence.data.size` to 2Gi in the values recovered it (revision 3 deployed). So a Helm-rendered PVC may only
+be grown through its chart values (Git); growing it in the cluster stalls every later upgrade of that release
+until Git catches up. A Kustomization-applied PVC fails the same way on its next apply (server-side apply of the
+smaller size; reasoned, not run). PVCs a StatefulSet's volumeClaimTemplates created carry no Helm/Flux
+ownership (test: redis, rabbitmq, loki, vault data) and are not re-applied by Helm or Flux.
+Not checked: stg (helm-controller v1.3.0) and prod (v1.1.0); older Helm uses a three-way merge patch rather than
+server-side apply, which also sends the chart's smaller size.
+
+**The StatefulSet case, run (same day).** Temporary HelmRelease `e2e-stshelm` (app-template 5.3.0 as a
+StatefulSet with a 1Gi `data` claim template; removed afterwards, PVC and PV deleted). The PVC
+`data-e2e-stshelm-0` carries only the chart's template labels (no Helm/Flux marker, no ownerReferences). Grown
+by hand 1Gi -> 2Gi, then an unrelated values change: upgrade succeeded (v2), StatefulSet template still 1Gi, PVC
+still 2Gi. Read-only census (`kubectl get pvc -A`): test, stg and prod have claim-template PVCs without markers
+(rabbitmq, kafka, redis, valkey, loki, alertmanager, temporal-stg-postgres) and Helm/Flux-rendered PVCs (ari-*
+task stores and caches, grafana, prometheus-server, modelserving) plus Kustomization ones (jaeger-badger-data,
+openvpn-pvc). Decision for `expand_pvc`: fail closed - only a PVC that a StatefulSet's volumeClaimTemplates
+created (name `<template>-<statefulset>-<ordinal>` of an existing StatefulSet, no Helm/Flux/Argo marker, no
+other owner) is grown; everything else is refused with "change the size in Git".
+
+**`expand_pvc` built (2026-11-26, last II-25740 phase; uncommitted).**
+- Action `actions/expand_pvc.py`, grow only. Target `PersistentVolumeClaim`; fields `pvc`, `pvc_uid`, `storage`,
+  `workload_kind`/`workload` (the StatefulSet). Eligible only: a StatefulSet claim-template PVC (name
+  `<template>-<sts>-<ordinal>`), no Helm/Flux/Argo label, annotation or field manager, no other owner, StatefulSet
+  and namespace not protected, StorageClass `allowVolumeExpansion`, Bound, not resizing. Size read by code
+  (`policy.requested_storage`: unit required; "by/add/加/增加 N" refused; several sizes need one "to" target
+  and the rest "from"). Cap max(2x capacity, capacity + 50Gi). Tier high; EBS 6-hour note; note that the
+  StatefulSet template keeps its size. Verified by `rollout.wait_pvc_expanded` (`succeeded` /
+  `resize_pending` / `resize_failed` / `pvc_replaced`).
+- `find_workload`: a disk-size request (`policy.asks_disk_size_change`) naming a PVC verbatim resolves to
+  `{"scope": "pvc", ...}` before workloads (the prometheus-server Deployment/PVC collision); a health question
+  about the same name stays with the Deployment. `stepkit.resolved_target` maps the kind to scope `pvc`
+  (check_health treats it as the namespace). `propose_change` plans a PVC without the model
+  (`_propose_pvc`); its tail is now `_proposal(...)`, shared. A disk request about a StatefulSet is refused
+  with its PVC names.
+- New reads `list_pvcs`, `get_pvc` (`views.pvc_change_view`), `get_storageclass`, `list_statefulsets`; tool
+  `wait_pvc_expanded`. Agent card, planner text, capability descriptions, interface doc, README, guide, e2e
+  README updated.
+- Charts branch `II-25740-k8s-agent-expand-pvc` (from main, no upstream), oncallari 0.3.19 (0.3.18 was taken
+  by II-25793): RBAC `patch` on persistentvolumeclaims; the admission policy also matches PVCs and denies a
+  write to a Helm/Flux/Argo-marked PVC and to a PVC named `<anything>-<protected workload>-<n>`.
+  `helm lint` clean. Probe on test (temporary copy of the policy bound to a temporary ServiceAccount
+  `ari-k8s-e2e/vap-probe` with patch on PVCs; all removed after; annotation patches, server dry run only):
+  denied vault/data-vault-0, monitoring/prometheus-server (Helm), monitoring/jaeger-badger-data (Kustomization),
+  insightfinder/ari-k8s-task-store, insightfinder/redis-data-redis-cluster-0 and valkey-data-valkey-primary-0
+  (probe-only protected patterns `redis-cluster`, `valkey-*`); allowed data-rabbitmq-0, storage-loki-0,
+  ashvat-test redis PVC. Which rule produced each denial message was not captured.
+- Live script: scenarios `expand_pvc` (recreates data-e2e-disk-0 at 1Gi first), `refuse_pvc_shrink`,
+  `refuse_pvc_helm`; `admission_policy` also checks a Helm-rendered PVC (denied) and data-e2e-disk-0
+  (allowed); RBAC lists updated. Fixture StatefulSet `e2e-disk` (1 replica, `data` 1Gi) added to fixtures.yaml
+  and applied on test.
+- Review fixes the same day: (1) the PVC shortcut now needs a disk word within 12 characters of the PVC's name
+  ("pvc X", "the disk of X", "X 这个 pvc") and no CPU/memory/replica/limit/ephemeral-storage/disk-pressure words in
+  the request, so "increase the memory limit of grafana to 2Gi, its volume is slow" stays with the Deployment
+  (charts name Deployment and PVC alike: prometheus-server, grafana, ari-coordinator, modelserving). (2) Also
+  refused: a PVC with `kubectl.kubernetes.io/last-applied-configuration` (kubectl apply; a StatefulSet's own PVCs
+  never carry it) and a PVC whose StatefulSet has an owner (an operator may reconcile its PVCs). Read-only check
+  of `get sts -A` on test, stg, prod: no StatefulSet with a claim template has an owner today.
+- Verified: suite on 3.12: 1284 passed, 11 skipped (new tests/test_k8s_expand_pvc.py, 60); a local run against test with my kubeconfig (find_workload +
+  propose_change, real reads and server dry runs, no model): data-e2e-disk-0 1Gi -> 2Gi proposed (high, dry run
+  ok); prometheus-server refused (Flux HelmRelease monitoring/prometheus), jaeger-badger-data refused
+  (Kustomization apps), data-vault-0 refused (protected namespace), shrink and 100Gi (cap 51Gi) refused; a
+  Chinese request for redis-data-redis-cluster-0 -> 10Gi was proposed (dry run only; size still 8Gi after).
+  Not yet: the deployed agent (needs merge, image, chart 0.3.19).
+
+**`expand_pvc` accepts an amount to add (2026-11-26, user).** The user asked why "加 10Gi" was refused; the refusal
+was my own caution, not needed. Now "by/add/+/加/增加/再加 N" is read as relative (`requested_storage(...)["relative"]`):
+the plan adds it to `status.capacity` at proposal time, writes that size (`_quantity`: 30Gi, 1536Mi, or bytes),
+and shows `requested.computed` ("10Gi + 10Gi = 20Gi"); a retried or late approval sets the same size, never adds
+again (drift refuses if the size changed meanwhile). A size to reach and an amount to add in one request are
+refused; "增加到 100Gi" is a size to reach. Cap and grow-only unchanged. "add"/"加" now count as asking for a size
+change. Suite on 3.12: 1295 passed, 11 skipped. Local run against test (dry run only): "by 1Gi" -> 1Gi to 2Gi,
+"增加 512Mi" -> 1Gi to 1536Mi; the PVC still 1Gi.
+
+**EBS limit corrected (2026-11-26).** The proposal's EBS note said "one change about every 6 hours"; that was an old
+rule. AWS docs now (ebs-modify-volume.html, Considerations; re:Post "VolumeModificationRateExceeded"): a size
+increase is usable once the modification reaches `optimizing` (seconds); the next modification of the same
+volume needs the previous one `completed` (optimizing can take minutes to 24 h+, scaling with size), and at most
+four modifications per volume in a rolling 24 hours. The note now says that.
+
+**Audit of AWS/EKS claims against current AWS docs and the clusters (2026-11-26, user asked after the EBS
+6-hour mistake).** Read-only `kubectl` on test, stg, prod, eu, prod-standby, prod-monitoring; AWS docs via the
+AWS documentation search.
+- EBS (docs: ebs-modify-volume.html, re:Post VolumeModificationRateExceeded and "stuck in optimizing"): size
+  usable once `optimizing` (seconds); the filesystem can be extended without waiting; next change after
+  `completed`; 4 per rolling 24 h. The proposal's note matches now. Online expansion with the CSI driver also
+  seen live on test (1Gi -> 2Gi with the pod running).
+- Fixed: the EBS note was shown only for provisioner `ebs.csi.aws.com`; eu's gp3 and every cluster's gp2 use the
+  in-tree name `kubernetes.io/aws-ebs` (migrated to the CSI driver, still EBS). Now both. Test added.
+- Fixed wording: Cluster Autoscaler scale-up failures were called "most often an EC2 quota"; with mostly spot
+  node groups (test mng-spot 8 of 9 nodes, stg 38 of 53, prod 42 of 68) missing instance capacity is as likely,
+  so the text says both (capacity.py, rollout.py). "Every EKS cluster has CA" softened: prod-monitoring has none.
+- resize_pod's comment named prod 1.34 / eu 1.33; now generic. Live versions: test, stg, prod 1.37.3 (user),
+  prod-standby 1.35.9, prod-monitoring 1.34.12, eu 1.33.13 (so in-place resize is refused on eu and
+  prod-monitoring by the 1.35 floor, as intended).
+- Found, not changed: the agent parses `cluster-autoscaler-status` only in the YAML format newer CA writes. test
+  (CA v1.36.1) and prod-standby (v1.35.0) write it; stg (v1.25.0), prod (v1.27.3) and eu (v1.26.2) write the old
+  free-text format, so there the capacity outlook says "Cluster Autoscaler state unknown" (an info risk; no
+  backoff or max-size warnings). Known since the parser was written ("older ones a free-text block ... reported
+  as unrecognised"), but not that stg/prod are on it.
+Suite on 3.12: 1296 passed, 11 skipped.
+
+**Older Cluster Autoscaler status read too (2026-11-26, user).** `capacity.parse_ca_status` falls back to
+`_parse_ca_text` for the free-text format CA 1.25-1.27 writes (stg, prod, eu): node group name, min/max size,
+cloudProviderTarget, registered, health, scale-up state (`Backoff` counts as backoff; this format has no error
+code or message, so the warning says "no detail"), and the cluster-wide scale-up state. A group missing its sizes
+makes the whole status "could not be read completely" rather than half-read. Checked on the live texts
+(`kubectl get cm cluster-autoscaler-status`, read only): stg 11 groups, prod 12, eu 7, every group with sizes
+(e.g. prod webapp 7/15/60, stg webapp 1/8/8 at max). The live texts show only Healthy/NoActivity, so the Backoff
+line in the test fixture follows the format, not an observed backoff. Suite on 3.12: 1298 passed, 11 skipped.
+
+**Security review of the expand_pvc commits (2026-11-26), two fixes, one accepted.**
+- Chart (oncallari 0.3.20, charts branch `II-25740-k8s-agent-pvc-grow-only`; 0.3.19 was merged as PR #115 before this fix): `patch` on PVCs let the ServiceAccount change any PVC field the API
+  allows: labels, annotations, finalizers (dropping `kubernetes.io/pvc-protection`), ownerReferences (a bogus
+  owner gets the PVC garbage-collected, and with reclaimPolicy Delete its volume) or volumeAttributesClassName.
+  The admission policy now allows a PVC UPDATE only when the storage request grows (CEL `quantity(...)
+  .isGreaterThan`) and labels, annotations, ownerReferences, finalizers, volumeAttributesClassName and limits are
+  unchanged. Probe on test (temporary policy copy + ServiceAccount, server dry runs, removed after): 1Gi -> 2Gi
+  and -> 1536Mi allowed; same size, annotation, label, grow + label, finalizers cleared, ownerReference added
+  denied with that message; vault and prometheus-server still denied by their own rules. The live
+  `admission_policy` scenario now dry-runs a larger size (allowed) and an annotation (denied).
+- Code: a PVC name can fit two StatefulSets (`data-a-b-0`: template `data` of `a-b`, or `data-a` of `b`); the
+  first match was taken, possibly the unprotected one. Now every match is collected and more than one is refused.
+  Test added. Suite on 3.12: 1299 passed, 11 skipped.
+- Accepted, not changed: the policy finds a protected StatefulSet's PVCs by name pattern only; a PVC of a
+  protected workload that is neither claim-template-named nor Helm/Flux/Argo-marked passes the policy. The
+  agent's code refuses it (it grows only claim-template PVCs), and with the grow-only rule the most any allowed
+  PVC write can do is make a disk larger.
+
+
+**expand_pvc live on test (2026-11-26).** test-fluxcd moved ari-k8s from oncallari 0.3.17 to 0.3.20 (0.3.19
+skipped); HelmRelease reports `Helm upgrade succeeded ... oncallari@0.3.20`; ClusterRole `ari-k8s` has `patch` on
+`persistentvolumeclaims`; policy `ari-k8s-protected` carries the three PVC rules. Images
+`ari-k8s-agent-worker` / `ari-agent-api` `2611260734-test` (from merge `b0509a8`; `expand_pvc.py` with
+`ambiguous_owners` and `capacity._parse_ca_text` present in the worker). Live script, `--allow-writes`:
+- `rbac`, `admission_policy` (Helm-rendered PVC `ari-coordinator` denied, `data-e2e-disk-0` grow allowed,
+  annotation denied), `expand_pvc` (1Gi -> 2Gi, status succeeded, 64s), `refuse_pvc_shrink`, `refuse_pvc_helm`,
+  `delete_pod`, `resize_pod`: 7 passed.
+- Regression: health (namespace/StatefulSet/CronJob/node/cluster), refuse_managed, refuse_zero, high_replicas,
+  drift, persist, scale, keda_max, hpa_min, restart_deployment, refuse_node_change, node_beside_workload,
+  refuse_statefulset_change, refuse_protected_namespace, refuse_self, ambiguous: 20 passed.
+Not run live: the text-format Cluster Autoscaler status (test runs CA 1.36, YAML format); covered by unit tests
+and the read-only parse of the stg/prod/eu texts above. `data-e2e-disk-0` is left at 2Gi (the scenario recreates
+it at 1Gi on its next run).
+
+
+## 2026-11-26 - II-25740 branch review: fixes, and approvals that arrive late
+
+Full review of the branch against `origin/main` (code-review pass plus a manual read of the write path, RBAC
+three ways: code, docs/examples/k8s-rbac.yaml, oncallari 0.3.20). Write path held: target kind and protection
+re-checked at approval, `patch_workload` only on `apply_approved_change`, RBAC identical in all three. Fixed:
+
+- **Intent gates.** `asks_restart` / `asks_delete_pod` took health reports and questions as requests
+  ("pod 重启了很多次，请检查" passed both; "why does it restart?", "rollout restart failed" passed restart). The
+  verbs now exclude `restart failed/failing/errors`, `重启了很多次/好几次/N 次`, `重启失败/不了`; the words right
+  before the verb are checked for negations and for reports or questions (`why`, `does it`, `为什么`, `一直在`,
+  `反复`, `正在`, `在`; `现在重启` still counts; a question word followed by "and"/"then"/a comma before the verb
+  does not count: "check why it fails and restart checkout" is a request). The delete-pod patterns are split per word order so the check
+  looks before the verb itself: "checkout-1 这个 pod 不要删掉" used to count as a request.
+- **PVC names in the disk check.** `asks_disk_size_change(prompt, names)` leaves the PVC names and namespaces out
+  (namespace `memory-db` had the same problem) before looking
+  for cpu/memory/replicas/limit words: `redis-data-redis-replicas-0` (Bitnami Redis) could never be grown. None
+  of the PVC names on test/stg/prod hit it (checked read-only). find_workload lists PVCs once a disk word
+  appears (a failed list only skips the PVC match), then judges without their names.
+- **expand_pvc write carries the PVC's uid** (`metadata.uid` in the merge patch). Checked on test with server
+  dry runs as `system:serviceaccount:insightfinder:ari-k8s` on `data-e2e-disk-0`: matching uid allowed through
+  RBAC and the admission policy, a different uid answered 422 `metadata.uid ... field is immutable`; nothing
+  written (still 2Gi).
+- `wait_pvc_expanded`: a `ControllerResizeError` / `NodeResizeError` at the end of the wait is named in the
+  `resize_pending` detail (the resizer retries; EBS waits out its modification cooldown) instead of "it grows
+  on its own".
+- find_workload lists nodes only after no single workload settled the request, and a failed node list only
+  loses the node match.
+- expand_pvc on a chart whose ServiceAccount cannot read StatefulSets/StorageClasses (older than 0.3.14) is a
+  refusal naming the rule, not a raw 403.
+- Removed what only the dropped actions used: `create` verb, `Kube.create`, JSON patch, the async
+  `build_operations` hook, the fake's RFC 6902 support and their tests; non-Deployment branches in
+  restart_rollout/delete_pod. Stale comments (rollback, StatefulSet pod names, CronJob suspend) and
+  DEVELOPER_GUIDE's "rolled-back image" fixed. `resize_pod.plan`'s local `policy` renamed (it shadowed the
+  module). Test files renamed to what they hold now: `test_k8s_cronjob_read_only.py`,
+  `test_k8s_nodes_read_only.py` (plain `mv`, not staged). Sync tests no longer carry the module asyncio mark.
+
+**Late approvals (user question).** An approval can arrive hours later; image automation, a Helm upgrade or a
+person may have moved the target. What each action already compared: replicas, the container's whole
+resources dict, autoscaler identity/bounds/generation, restartedAt/paused/strategy, pod uid and siblings'
+readiness, PVC uid/requested size/eligibility. Added:
+- Deployment uid in every Deployment action's snapshot (`deployment_uid`): deleted and made again is refused.
+- restart_rollout snapshots the Deployment's `deployment.kubernetes.io/revision` (new `revision` in the
+  Deployment view): a rollout since the proposal already replaced the pods, so the restart is refused. Its own
+  retried write still verifies (the write moves restartedAt, so `at_target` holds).
+- expand_pvc re-checks at approval that the PVC is Bound and its StorageClass still allows expansion.
+- A scale-up is refused when its containers' CPU/memory changed since the proposal (its estimate of where the
+  new pods fit was made from the old requests); a scale-down does not depend on them and still applies.
+- `options.proposal_max_age_hours` (default 24, read from the approving request; 0 off): an older proposal is
+  refused before any write, but a retry whose earlier attempt already wrote still verifies. The on-call path
+  (mcp-service) closes its approval window after 25 minutes anyway; this covers chat and direct A2A callers.
+- An already-applied result lists `applied.changed_since_proposal` (the drift found).
+Deliberately still not compared: the Deployment's generation/image for scale and resources changes (image
+automation bumps it several times an hour, see 2026-10-13), and the cluster's free capacity (nodes come and go;
+a scale-up that no longer fits shows as `unschedulable` at verification).
+
+Verified: suite on Python 3.12, 1332 passed, 11 skipped, 2 failed — `test_a2a_agent_card` and
+`test_a2a_executor`, which fail the same way on `origin/main` and pass alone (test-order leak, not this branch).
+Not run: the live e2e script (needs a merge into test and a deploy). Docs: K8S_AGENT_INTERFACE.md (request
+option, refusal list, change log), DEVELOPER_GUIDE.md. Open, other repo: insightfinder-mcp-service still lists
+only three action names in `KUBERNETES_CHANGE_ACTIONS` and maps none of the new statuses.
+
+**Review fixes live on test (2026-11-26).** Merge into test `1cf2786`; images ari-k8s-agent-worker and
+ari-agent-api `2611260856-test` (`proposal_max_age_hours` present in the worker). Live script, `--allow-writes`:
+`rbac`, `restart_deployment` (59 s), `delete_pod` (63 s), `expand_pvc` (1Gi -> 2Gi, 57 s, the patch now carrying
+the PVC's uid), `drift`, `node_beside_workload`, `scale` (2 -> 3, 63 s), `gate_stale`, `refuse_pvc_shrink`:
+9 passed. Fixtures afterwards: e2e-plain 2/2 ready, data-e2e-disk-0 at 2Gi (recreated at 1Gi on the next
+`expand_pvc` run). Not exercised live: the new late-approval refusals (revision moved, scale-up after a
+resources change, max age) and the new intent-gate phrasings; unit tests only.
+
+**Lowering CPU/memory; ingress-nginx and istio-system protected (2026-11-26, II-25740, uncommitted).** From a
+second capability review with the user. Why: a failed rollout or resize is only reported (`rollout_failed`,
+`new_pods_failing`), never undone, and nothing compared a lowered value with what the container uses; prod's
+`insightfinder` namespace has 61 of 119 Deployments on Recreate and 81 with one replica (read-only `kubectl`,
+2026-11-26), where a memory limit below usage leaves nothing running. User decisions:
+- `set_resources` and `resize_pod` (shared `decrease_check` in `actions/set_resources.py`): a memory request or
+  limit is lowered only to at least 1.2 x the container's current usage from metrics.k8s.io
+  (`policy.DECREASE_USAGE_MARGIN`; the busiest of the Deployment's pods, or the resized pod's own); no sample
+  (metrics-server missing, pods crash-looping) refuses the decrease. A decrease is also a limit where there was
+  none, or a request below the limit it defaulted to. Any decrease, CPU included, is a `high` risk showing the
+  usage. The approval re-reads usage (`drift`: "usage changed: ..."). Raises need no metrics.
+- `set_resources` on a Recreate Deployment is `high`, as `restart_rollout` already was (revisits the earlier
+  "Recreate is not a concern here" for this action only).
+- Protected namespaces add ingress-nginx and istio-system (code defaults and oncallari 0.3.21 values; charts
+  branch `II-25740-k8s-agent-protect-ingress`, uncommitted). Not openvpn (user), not kserve or metrics-server.
+  The test cluster has neither namespace; stg and prod have both.
+- Live versions read the same day: test 1.36.5, stg 1.35.9, prod 1.34.12, prod-standby 1.35.9, prod-monitoring
+  1.34.12, eu 1.33.13 (the 1.37.3 noted above for test/stg/prod is not what the API servers report), so
+  `resize_pod` is refused on prod and eu by its 1.35 floor.
+Verified: suite on Python 3.12, 1353 passed, 11 skipped (17 new in `tests/test_k8s_resource_decrease.py`, two in
+`test_k8s_protection.py`; two resize tests now give their pod a limit so they still test a raise). Margin
+mutated to 0.5: the two refusal tests fail. Local proposal run against the test API (real reads, server dry runs,
+scripted model; generation unchanged): `insightfinder-dailyreportworker` (usage 1123Mi) request 1Gi refused
+("lowest 1348Mi"), limit 3500Mi -> 3000Mi high with the Recreate risk, 4Gi high (Recreate); new fixture
+`e2e-memuse` (~104Mi) 110Mi refused, 200Mi high, 300Mi medium. oncallari 0.3.21 `helm lint` and `helm template`:
+both namespaces reach the worker env and the admission policy. New live scenarios `refuse_memory_decrease`,
+`memory_decrease_high` (fixture applied on test). Not run: the live script against a deployed build (needs
+commit, merge into test, deploy, and chart 0.3.21 released + test-fluxcd bumped).
+
+**Memory decrease guard and protected ingress namespaces live on test (2026-11-26).** Merge into test `6e028e1`;
+images ari-k8s-agent-worker and ari-agent-api `2611261023-test`; oncallari 0.3.21 via test-fluxcd (the
+HelmRepository's cached index did not list 0.3.21 yet: `flux reconcile source helm ari-k8s -n insightfinder` on
+test, then the release applied). Worker env and the `ari-k8s-protected` admission policy both list ingress-nginx
+and istio-system. Live script, `--allow-writes`, 15 scenarios: `refuse_memory_decrease` (110Mi refused, usage
+104Mi), `memory_decrease_high` (256Mi -> 200Mi proposed high with the usage, cancelled), `rbac`, `refuse_limit`,
+`clamp`, `clamp_sidecar`, `refuse_protected_namespace`, `refuse_self`, `admission_policy`, `drift`, `scale`,
+`fix_stuck`, `slow_start` (384 s), `resize_pod`, `gate_stale`: all passed (`refuse_memory_decrease` first failed
+with "connection refused", the port-forward not up yet; passed on a rerun). Fixtures restored afterwards
+(e2e-slow 64Mi, e2e-memhungry 32Mi, e2e-plain 2 replicas). Not run this round: the other 38 scenarios (reads,
+restart, delete_pod, expand_pvc, autoscaler bounds, the remaining gates, worker/API restarts), unchanged paths.
+
+**Late approvals live; full e2e on fresh fixtures (2026-11-26).** Four live scenarios for the approval-time
+refusals that were unit-only (`scripts/k8s_agent_live_test.py`, section "approvals that arrive late"). Each
+proposes, changes what one check compares, then approves; it passes only if nothing is written and the worker's
+log holds that check's `RuntimeError: apply_approved_change: ...` for the task id (the reason otherwise reaches
+the task only through the LLM-written summary). They need `ARI_WORKER_DEPLOYMENT`. `_send_approval` /
+`_approval_after` take request options.
+- `late_restart_after_rollout`: a template annotation `ari-e2e/late-approval` rolls e2e-plain (revision 10 -> 11)
+  before a restart is approved -> "a rollout since the proposal already replaced its pods". Annotation removed.
+- `late_scale_after_resources`: e2e-plain memory limit 32Mi -> 48Mi before a scale-up is approved -> "its
+  containers' CPU/memory changed". Both fields put back.
+- `late_too_old`: approved 15 s later with `options.proposal_max_age_hours=0.002` -> too old. The message reads
+  "made 0.0 hours ago, more than the 0.002 hours" (one decimal); harmless at the 24 h default, not changed.
+- `late_memory_usage`: e2e-memuse 256Mi -> 200Mi proposed at ~104Mi usage; a second process in the pod
+  (`kubectl exec`, 80Mi) brings usage to 188Mi -> "usage changed: ... below 1.2 x ...". Process killed afterwards.
+(The list of checks still unit-only that stood here is superseded by the next entry: all are now live.)
+
+Full run, test, images `2611261053-test` (image automation moved them from `2611261023-test` before the run; the
+k8s agent code is the same): namespace `ari-k8s-e2e` deleted and re-applied from `fixtures.yaml` (every live
+object was a fixture or generated from one), preconditions checked (Deployments Available, PVC Bound,
+e2e-memhungry ProgressDeadlineExceeded, e2e-memuse sample 103Mi). `--allow-writes`, all 57 scenarios: 57 passed,
+no reruns, about 50 minutes. Fixtures afterwards as in `fixtures.yaml`, except data-e2e-disk-0 at 2Gi (recreated
+at 1Gi by the next `expand_pvc`) and e2e-plain's restartedAt.
+
+**Every approval-time check live (2026-11-26, user: "all of them, nothing left out").** 26 more `late_*`
+scenarios, 30 in all, one per check that `apply_approved_change` and the actions' `drift` run, read from the
+code (`actions/*.py` `drift`, `base.py`, `apply_approved_change.py`). Same pattern (propose, change, approve, the
+worker's log must hold that check's refusal, nothing written):
+- Deployments: recreated from its own manifest (scale and restart both refused, new uid); an HPA added; e2e-hpa's
+  HPA deleted, or its max changed; e2e-keda's ScaledObject min changed; the CPU limit changed under a memory
+  change; plus the earlier scale-after-resources, too-old and usage-changed.
+- Restarts: another rollout, `kubectl rollout restart`, paused, strategy Recreate.
+- Pod deletes: pod deleted by hand / held terminating by a finalizer -> the approval completed as
+  `already_at_target` (`at_target` is "the pod is gone or going"); changed the same day, see the next entry; pod
+  orphaned from its ReplicaSet -> refused (bare pod); Deployment scaled to that one pod (pod-deletion-cost) ->
+  refused (no other ready pod).
+- Pod resizes: pod deleted; pod resized by hand; usage raised (e2e-memuse, which now has
+  `resizePolicy memory: RestartContainer` in fixtures.yaml, because resize_pod refuses memory under NotRequired).
+- PVC growth: deleted, then recreated (two proposals: "no longer exists", "replaced (new uid)"); left Terminating;
+  grown by hand to 1536Mi; Helm annotations added; an extra owner (ConfigMap); its StatefulSet given a controlling
+  owner (ConfigMap as the operator); a second StatefulSet `disk` with template `data-e2e` (same PVC name, ambiguous);
+  the StatefulSet deleted with `--cascade=orphan`; the fixtures' own StorageClass `ari-k8s-e2e-expand` (new,
+  cluster-scoped, with new StatefulSet `e2e-vol`) set to no expansion, or deleted.
+- `late_protected`: the worker's `K8S_AGENT_PROTECTED_WORKLOADS` extended with ari-k8s-e2e/e2e-plain and
+  ari-k8s-e2e/e2e-disk via `kubectl set env` (worker restarts), both approvals refused, original value put back
+  (read back afterwards: identical). The only scenario that changes the agent's own configuration.
+Not reachable on any cluster, so not live (listed in the script's section comment): a proposal for a kind this
+build no longer changes (only an older build made those), a Bound PVC turning unbound (PV protection), a pod's
+resizePolicy changing (immutable: the API server answered "only cpu and memory resources are mutable"), in-place
+resize becoming unavailable (needs a downgrade). Deployment pods are never replaced under the same name.
+
+Run on test (images `2611261053-test`): 29 of 30 passed first time. `late_resize_pod_usage` failed on the
+fixture (NotRequired, above); after the fixture change it first failed again because metrics-server still showed
+the previous scenario's 187Mi, so the memory hold now waits for the usage to fall back under 130Mi after it ends;
+then `late_memory_usage`, `late_resize_pod_usage`, `refuse_memory_decrease` passed back to back, and
+`memory_decrease_high` on the new pod. Fixtures checked afterwards: no leftover HPA, ConfigMap, StatefulSet `disk`,
+orphan pod, finalizer, owner reference or annotation; data-e2e-disk-0 at 1Gi; StorageClass expandable.
+Wording seen in the refusals (agent text, not changed): PVC eligibility and protection refusals at approval reuse
+their proposal-time sentence ("nothing was proposed", "Nothing was proposed; use kubectl..."), followed by
+"Nothing was changed"; the too-old one says "0.0 hours ago" for sub-6-minute ages. `tests/test_k8s_live_script.py`
+gains fixture checks (68 passed). README: the late-approval list, the StorageClass in scope and cleanup.
+
+**A pod someone else deleted is not reported as deleted; refusals are not retried (2026-11-26, user).** The user,
+on `late_delete_pod_gone`: if the pod is already gone, the agent could not delete it, so that is not a success.
+Why it was a success: `apply_approved_change` treats "drift, but the target already holds the approved result" as
+an earlier attempt of its own (the worker lost after the write), so a retry verifies instead of refusing; for a
+delete, "the pod is gone" cannot tell whose delete it was. Changes:
+- `StepContext.attempt` (common, from `activity.info().attempt`; None outside an activity) and
+  `common.capabilities_base.StepRefused` (a `RuntimeError`), which `execute_step` turns into a non-retryable
+  `ApplicationError` (type `StepRefused`, same message). Every `apply_approved_change` refusal raises it. Before,
+  each refusal ran twice (worker logs showed attempt 1 and 2), and the second look 10 s later could act on a
+  state the first ruled out (e.g. `no other pod ... is ready now`, a sibling ready again by then). Other errors
+  stay retryable (a read timeout).
+- Every action (user, after the pod delete: "其他操作也按同样规则改"): on attempt 1, a target already holding
+  the approved result (pod gone or terminating, replicas, resources, bounds, pod resources, PVC size) is refused
+  with the drift text plus "; it already holds what was approved, done by someone else, not this agent"; from
+  attempt 2 on it still counts as done (`already_at_target`). A 404/409 from the write itself on attempt 1 is
+  refused too ("had already been changed by someone else when this agent's write reached the API"). Residual:
+  attempt 1 fails for another reason (a read timeout) before writing and someone makes the change in the 10 s
+  before attempt 2 -> reported done. Restart has no such case (its restartedAt is the proposal's own).
+- Too-old refusal: `_duration` ("7 seconds", "10 minutes", "24 hours", "25.5 hours", "3 days") instead of
+  "0.0 hours" / "0.002 hours" (user: looked odd).
+- Live script: `_refusals_in` reads a refusal line of any exception class (the new traceback ends in
+  `...StepRefused: apply_approved_change: ...` then `temporalio.exceptions.ApplicationError: StepRefused: ...`);
+  `late_delete_pod_gone` now expects both refusals; new `late_delete_pod_retry` kills the worker right after the
+  agent's own delete and expects `already_at_target` from the retry.
+Live script: `late_already_scaled`, `_resources`, `_bounds`, `_resized`, `_grown` (kubectl sets exactly the
+proposed value before the approval; refusal expected). Tests: unit (pod gone / terminating / 404 race on
+attempt 1, retry on attempt 2; scale, resources, KEDA bounds, resize, PVC size done by someone else; durations), `test_activities.py` (attempt passed, StepRefused non-retryable, other errors retryable),
+`test_k8s_workflow.py` through the real Temporal worker (a refusal runs once; a RuntimeError runs twice; a pod
+deleted before the approval -> failed, drift checked once, nothing deleted). Mutations (delete counting others'
+pods as done; `non_retryable=False`): the new tests no longer pass (they hang in verification waiting for a
+replacement). Suite on 3.12: 1471 passed, 11 skipped, 2 failed (`test_a2a_agent_card`, `test_a2a_executor`: the
+same 2 fail on HEAD without these changes and pass alone; test order).
+Docs: K8S_AGENT_INTERFACE.md (delete_pod status, change log), the e2e README.
+Not verified live yet: needs commit, merge into test, push and deploy, then the live script.
+
+**Live on test: approvals done by someone else refused; full run, 89 scenarios (2026-11-27).** Merge into test
+`b858a4b`; images ari-k8s-agent-worker and ari-agent-api `2611261446-test` (`StepRefused` and `_duration` present
+in the worker). Live script, `--allow-writes`, all 89 scenarios: 84 passed first time. The 5 others:
+`late_too_old` (the agent refused correctly, "made 25 seconds ago, more than the 7 seconds an approval stays
+valid"; the scenario still looked for "hours an approval stays valid", now "an approval stays valid"), and
+`late_memory_usage`, `late_already_scaled`, `worker_restart`, `resume_after_restart` (the local `kubectl
+port-forward` dropped: connection reset / refused; the API pod did not restart). Rerun of the 5: all passed. New
+behaviour seen live: `late_delete_pod_gone` both refused ("... no longer exists; it already holds what was
+approved, done by someone else, not this agent" / "is already being deleted"); `late_delete_pod_retry` worker
+killed after the agent's own delete -> COMPLETED, `already_at_target`, succeeded (81 s); `late_already_*`
+(scaled, resources, bounds, resized, grown) all refused with that wording. A refusal runs only once,
+checked afterwards in Temporal's own history (namespace k8s-ari-agent, read-only, temporal-admintools): all 42
+failed `execute_step` activities of this run (worker 7bf95c99f9 / 64df78969d, from 15:14Z) are `StepRefused`,
+`nonRetryable: true`, started once (`attempt: 1`); the 34 of the earlier run on the old image (12:45-13:22Z) were
+`RuntimeError`, retryable, started twice (`attempt: 2`). Fixtures afterwards as in fixtures.yaml (data-e2e-disk-0 recreated at 1Gi, StorageClass
+expandable, worker env as before).
+
+**Live script reaches the API through `kubectl proxy`, not a port-forward (2026-11-27).** The 4 port-forward
+drops in the 89-scenario run (connection reset / refused, no pod restart) failed scenarios that were otherwise
+fine. `ARI_BASE_URL` can now be the API server's service proxy
+(`http://127.0.0.1:18001/api/v1/namespaces/<ns>/services/ari-k8s-api:80/proxy` behind `kubectl proxy
+--port=18001`): each request is its own call to the API server and goes to whichever pod backs the Service; the
+`x-api-key` header passes through (no key -> 401, key -> 404 on an unknown task). With such a URL
+`resume_after_restart` keeps using it instead of opening its own port-forward (`_through_service_proxy`). A
+port-forward URL still works. Docs: script docstring, e2e README. Verified: tests/test_k8s_live_script.py 72
+passed (3.12); live on test through the proxy: `card`, `auth`, `resume_after_restart` (API restarted, approval
+COMPLETED in 63 s) all passed. Not yet a full run through the proxy.
+
+**`late_pvc_lost` live; a retry tells its own write from someone else's by field owner (2026-11-27).**
+- `late_pvc_lost` (live script): a Bound PVC can leave Bound only for `Lost`, which the earlier "no cluster can
+  reach" list wrongly ruled out. The scenario sets the PV of `data-e2e-disk-0` to `Retain`, then its
+  `claimRef.uid` to a random uid: the PV controller marks the PVC `Lost` (ClaimMisbound) and the PV `Released`.
+  The approval must be refused; afterwards the PV goes back to `Delete` and is removed with its EBS volume
+  (`kubectl wait --for=delete pv`), and the disk is recreated at 1Gi. Live on test through `kubectl proxy`: PASS,
+  "PVC data-e2e-disk-0 is Lost now, not Bound", size untouched; old PV gone, new PVC Bound 1Gi. Unreachable list
+  now three (withdrawn kind, resizePolicy change, in-place resize going away) plus the same-name pod case. The
+  README's change scope adds that PV.
+- Residual case closed for patches (user, 2026-11-27): attempt 1 failed before writing and someone made the same
+  change before the retry used to be reported as applied. `apply_approved_change` now asks, on attempt 2+, who
+  owns the fields the change sets (`ActionSpec.written_fields`, new read tool `get_field_owners`, module
+  `tools/ownership.py`): done only when `ari-k8s-agent` is among the owners of every changed field; another
+  manager -> refused ("done by someone else"); no owner on record -> refused as undecidable (its own wording,
+  without "Nothing was changed"). The write-error branch uses it too (someone else's write landed, ours errored ->
+  refused). Attempt 1 still refuses any at-target state (the attempt gate stays: ownership has no per-task
+  identity, and the scale subresource's entry has no `time`). Delete has no owner to read: a retried delete still
+  counts a gone pod as its own, so (user, 2026-11-27) a delete step that fails before the DELETE is sent is not
+  retried: `ActionSpec.retry_before_write` (False for delete_pod) turns any non-refusal error from the pre-write
+  part (`_before_write`: rebuild the action, re-read, drift, owners, age) into `StepRefused` ("failed before its
+  change was sent ... It is not retried"). Reads already retry transient errors 3 times inside. Only a lost worker
+  (timeout), which may have sent the DELETE, reaches the retry; the hole left is a worker dying just before the
+  DELETE plus someone deleting that pod within the 10 s backoff. Tests: delete refused on a failed read (mutation:
+  flag True -> fails), a patch's pre-write failure stays retryable. Not exercised live (no clean way to make the
+  pre-write read fail on test); `late_delete_pod_retry` stays the live check of the lost-worker side.
+  Remaining hole for patches: two approved proposals of the same change, where the second one's attempt 1 fails
+  before writing and the first is applied before its retry (the retry then sees this agent's own manager).
+- Checked on test before coding: a write that changes a value moves the field to the writer's manager; a no-op
+  write leaves it (kubectl, scale subresource and plain patch). The agent's real writes (scale, keda_max, hpa_min,
+  slow_start, resize_pod, expand_pvc, dumped right after each approval) are recorded exactly at the paths
+  `written_fields` returns: `f:spec.f:replicas` (subresource scale), `f:spec.f:maxReplicaCount`,
+  `f:spec.f:minReplicas`, `f:spec.f:template.f:spec.f:containers.k:{"name":"app"}.f:resources.f:limits.f:memory`,
+  the pod's `f:spec.f:containers.k:{"name":"app"}.f:resources.f:limits.f:cpu` (subresource resize),
+  `f:spec.f:resources.f:requests.f:storage`. All 6 scenarios passed; fixtures restored (disk recreated at 1Gi).
+- Tests: the fake cluster models ownership (`field_manager` on `patch`, moved only when a value changes); new
+  tests for kubectl-owned retries of scale/resources/bounds/resize/PVC, shared ownership, no owner, the
+  write-error branch both ways, `changed_resource_paths`, and `tools/ownership`. Mutation (gate removed): all 7
+  new refusal tests fail or hang. Suite on 3.12: 1492 passed, 11 skipped. No new lint findings.
+- New live scenario `retry_done_by_someone_else` (ResourceQuota `e2e-retry-quota` makes attempt 1's PVC growth
+  fail at the API; in the 10 s backoff the quota goes and kubectl grows the PVC to 2Gi; the retry must refuse).
+  Baseline on the deployed image (2611261446-test, before this change): FAIL as expected, the residual case
+  reproduced live: kubectl grew the PVC 9 s after the approval, the size stayed owned by `kubectl-patch`, and
+  the task still ended COMPLETED (reported as the agent's change). Must pass once this code is deployed.
+  `worker_restart` now also requires `applied.field_manager == "ari-k8s-agent"` (fails on the old image).
+  A failed ownership read on a retry is refused with its own wording ("who set it could not be read"); in the
+  write-error branch it leaves the write's own outcome (tests for both). RBAC: the agent's ServiceAccount can
+  get all five kinds (`kubectl auth can-i`, test). Live coverage after deploy will be: agent-owned branch via
+  `worker_restart` (set_resources), other-owned via `retry_done_by_someone_else` (PVC); scale, bounds and
+  resize decisions are unit-tested only. Docs: K8S_AGENT_INTERFACE.md (rule, `applied.field_manager`, change
+  log), e2e README.
+- Full run on the deployed images (2611270245-test, both api and worker), all through `kubectl proxy`, no
+  port-forward: every registered scenario passed. The first pass got 54 passes, then the session ended and
+  killed it; resumed with nohup for 3 more (`late_delete_pod_retry`, `retry_done_by_someone_else`: refused,
+  owner `kubectl-patch`; `late_delete_pod_orphaned`). During the resume, node ip-10-1-19-82 went NotReady with
+  a worker pod stuck Terminating on it; `kubectl logs -l` then failed for that pod and 7 scenarios that read
+  worker logs failed (not the agent's fault). Fix in the live script: `_worker_pod_logs` lists the worker pods,
+  skips those with a deletionTimestamp, and reads each one's log with `--request-timeout=20s`, ignoring a pod
+  whose log can't be read; `_worker_refusals` and `_worker_logs_since` use it (72 live-script unit tests pass
+  on 3.12). The remaining 34 scenarios, rerun with this fix: 34 passed, 0 failed, including `late_pvc_lost`,
+  `worker_restart` (`applied.field_manager == "ari-k8s-agent"`, `already_at_target`) and
+  `resume_after_restart`. Fixtures after the run: data-e2e-disk-0 and data-e2e-vol-0 Bound at 1Gi, no
+  Released PVs, no ResourceQuota left, worker env unchanged (AGENT_KIND and the two protection lists), api and
+  worker 1/1. Two other nodes (ip-10-1-18-19, ip-10-1-21-212) were NotReady afterwards; not touched.
+
+## 2026-11-27 - Health check names what restarted a container: OOM, startup probe, liveness probe (II-25740)
+
+Asked by the user after a RabbitMQ incident (eu): an index rebuild at start outlasted the startup probe, so the
+kubelet restarted it forever; a longer startup probe fixed it. The agent could not tell that from an OOM kill.
+
+- Checked on test first (two throwaway Deployments, kubelet v1.36): a probe restart is SIGTERM then SIGKILL, so it
+  ends 137 / `Error` (process ignores SIGTERM) or 0 / `Completed` (exits on it); only the runtime's `OOMKilled`
+  reason and the kubelet's Normal `Killing` event ("Container app failed startup|liveness probe, will be
+  restarted", `involvedObject.fieldPath` `spec.containers{app}`) tell the causes apart. `list_events` reads
+  Warning only, so it never saw these. Field selector `reason=Killing` works on core/v1 events.
+- New read tool `list_probe_kills` (tools.yaml, check_health's tools); `pod_view` gains `probes` (timing and
+  handler kind, never the check: an exec command can hold a password) and `termination_grace_seconds`;
+  terminated states gain `started_at`; `event_view.involved.field_path`.
+- `health_rules.kill_cause` / `pod_findings(pod, kills)`: `killed_by` `oom` | `startup_probe` | `liveness_probe` |
+  `not_recorded` (signal exit with nothing on record: events expire), `diagnosis`, and for probe kills `probe`
+  (`allows_seconds` = initialDelaySeconds + failureThreshold x periodSeconds), `probe_kills`, `last_run_seconds`,
+  `during_startup` (liveness kill within its allowance plus period, timeout and grace, and no startup probe:
+  suggest adding a startup probe with the liveness check, not loosening liveness). Reasons name the probe;
+  1-2 probe restarts are a new `Restarted (...)` warning; probe-killed containers get their previous log.
+  The respond note says an exit code 137 alone is not an OOM kill.
+- Not built: changing or adding probes. Discussed with the user: a startup probe cloned from the liveness check
+  is the only probe the agent could safely add (on a Deployment); RabbitMQ is a Helm StatefulSet (read only, and
+  its chart `rabbitmq-16.0.15` already has `startupProbe.enabled`, default off with 100s), so its fix is a values
+  change in Git.
+- Fixtures `e2e-slowstart` (startup probe 15s, exit 137) and `e2e-slowstart-liveness` (liveness kill while
+  starting, exit 0), applied on test; live scenario `health_probe_kills`.
+- Verified: suite on 3.12 1508 passed, 11 skipped (12 new tests in `tests/test_k8s_probe_kills.py`; mutation
+  with the kill list ignored: 5 fail). Read-only against test through my kubeconfig (local code, not the deployed
+  image): `check_health` reported `FrequentRestarts (killed by startup probe)` (ran 19s, allows 15s, previous log
+  "Rebuilding message store indices"), `FrequentRestarts (killed by liveness probe)` (ran 14s, during start), and
+  e2e-oom `CrashLoopBackOff (OOMKilled)`. No new lint findings. Not verified: the deployed agent and
+  `health_probe_kills` (need a new image), and the LLM summary of the new fields.
+
+## 2026-11-27 - New action `set_startup_probe`: more time for a Deployment's container to start (II-25740)
+
+User decision after the probe-kill diagnosis: Deployments may get a startup probe; liveness and readiness are never
+changed (added to the Never list: loosening them affects the running service).
+
+- `actions/set_startup_probe.py`. Asked only when the request is about the startup probe or how long the container
+  may take to start (`policy.asks_startup_change`), with a time in its words (`policy.stated_duration`: one duration
+  with a unit, read by code from the quote) or failureThreshold/periodSeconds (quoted). No startup probe: one is
+  added copying the liveness check (readiness when no liveness; neither: refused). Existing one: failureThreshold
+  (and a stated periodSeconds) grows, check kept. Only ever more time than now (startup allowance, or liveness's
+  without one), at most 3600 s (one hour; the user considered 30 min and kept the hour: a start that hangs is
+  restarted only after what was approved, never more than that). Tier medium (high under Recreate); a start time past progressDeadlineSeconds is a
+  medium risk.
+- The copied check never travels in the proposal (an exec command can hold a password, e.g. the RabbitMQ chart's
+  `curl --user`): new `ActionSpec.build_operations(kube, action)` (default: `operations`) builds the patch from the
+  live Deployment for the dry run and the write; the proposal carries `copy_check_from` and `check_digest`
+  (`views.probe_digest`, sha256 of the check, 16 hex) and the copy is refused when it changed. `write._run` calls
+  `build_operations`. Probe views gained `check_digest`; extraction gets each container's probe timing (never the
+  check) and new keys `startup_time_quote`, `failure_threshold(_quote)`, `period_seconds(_quote)`.
+- Approval: any probe change of the container since the proposal is drift; at target = approved threshold, period
+  and copied check; retry ownership on `f:startupProbe.f:failureThreshold` / `f:periodSeconds`; `wait_rollout`
+  target kind `startup_probe` (`moved_away` reports it `reverted` when put back). RBAC unchanged (patch
+  deployments); no chart change.
+- Health diagnosis of a Deployment pod killed by a probe now says the agent can propose the fix when asked with a
+  time.
+- Live scenario `startup_probe` (write; fixtures recreated afterwards: their Deployments got `app` labels for a
+  selective re-apply). Docs: interface (action, Never, change log, mcp-service follow-up now lists it), meta/agent
+  card, capabilities.yaml, e2e README.
+- Verified: suite on 3.12 1526 passed, 11 skipped (18 new tests in `tests/test_k8s_set_startup_probe.py`); mutations:
+  drift check removed -> 1 fails, "never less" removed -> 1 fails, write-time digest check removed -> covered by its
+  own test. On test with local code and my kubeconfig (the worker's flow, extraction scripted): proposed, dry-run,
+  approved and applied on both fixtures, both `succeeded` with 46 s stable: e2e-slowstart-liveness got a startup
+  probe copying its tcpSocket liveness check (24 x 5s; new pod ready after its 60 s start, waited 122 s),
+  e2e-slowstart's 15 s probe became 24 x 5s (waited 444 s: a first new pod sat on a NotReady node and was replaced).
+  The first try found a fixture bug: busybox `nc -l` exits after one connection, so the probe's own connect ended
+  the container; the fixtures now serve with `httpd -f -p 8080`. Fixtures recreated afterwards. Not verified: the
+  deployed worker (needs a new image), field ownership live (unit-tested), the real model's extraction.
+
+## 2026-11-27 - OOM kills get a suggested memory limit (II-25740)
+
+User decision: an OOMKilled finding now says what to ask for. `check_health._oom_suggestions` adds `suggestion`
+`{field: limits.memory, container, from, to, basis, note, request}`: `to` = 2 x the current limit
+(`OOM_LIMIT_FACTOR`, the user chose 2 over 1.5: small limits need several rounds at 1.5), rounded up to Mi, capped
+by `capacity.resource_cap` (largest eligible node, headroom option); `request` only for a Deployment's pod (the
+agent can propose it). No limit set: no value, the note says the node ran out of memory and a request should
+reserve it. At the node cap: no value, note. It is a first step, not a measured need (the peak before the kill is
+not on record). check_health's tools gain `list_nodes` (already granted); nodes and all active pods are read only
+when an OOM finding exists. Respond note: give the value with its basis and note and use `request` verbatim.
+Before this, the reply showed the limits and a request with `<value>` left for a person or the coordinator.
+- Verified: suite on 3.12 1532 passed, 11 skipped (5 new tests: 2x with request, node cap, at cap, no limit, no
+  Deployment). Read-only on test with local code: e2e-oom and e2e-memhungry (32Mi) -> suggestion 64Mi with the
+  request (e2e-memhungry needs ~55Mi, so 64Mi is its fix). `health_probe_kills` now also checks e2e-oom's 64Mi.
+  Not verified: the deployed worker, the model's wording of it.
+- Same day, user decision after weighing it (a value people may approve without thinking, which a leak only
+  postpones): keep the value, and tell the two cases apart by `last_run_seconds` (now also on OOM findings):
+  `suggestion.pattern` `early` (< 1 h, `LONG_RUN_SECONDS`) keeps the "first step" note; `long_run` says it looks
+  like a leak or growth that a larger limit only delays. 2 new tests (1534 passed on 3.12). Live read-only:
+  e2e-oom and e2e-memhungry are `early`.
+- Commit security review (automated) on ff14ba9: the probe check fingerprint was a plain truncated sha256, shown in
+  proposals and health findings, so a low-entropy password in an exec check could be guessed offline against it.
+  Fixed: `views.probe_digest` is HMAC-SHA256 keyed with a key derived from the worker's
+  `TEMPORAL_PAYLOAD_ENCRYPTION_KEY` (in `ari-k8s-secret` on test); without the key there is no fingerprint and
+  `set_startup_probe` refuses to add a probe (it could not tell at approval whether the check changed); health
+  findings no longer carry the fingerprint. Rotating that key makes pending add-a-probe approvals refuse as drift
+  (conservative). Tests: keyed (differs by key, not the plain hash), no key -> refused, no digest in findings;
+  suite 1536 passed on 3.12.
+- Live on the deployed images (2611270743-test, api and worker, real model), through kubectl proxy:
+  `health_probe_kills` PASS (e2e-slowstart `CrashLoopBackOff (killed by startup probe)` with the 15s allowance and
+  the previous log, e2e-slowstart-liveness `killed by liveness probe` while starting, e2e-oom `OOMKilled` with the
+  64Mi suggestion and its request) and `startup_probe` PASS (both proposed from "give deployment X ... 2 minutes to
+  start", approved, `succeeded` in about 125 s, 24 x 5s; fixtures recreated afterwards). Pods of the earlier
+  manual runs stay Terminating on NotReady nodes (node issue on test, not touched).
+
+## 2026-11-27 - ARI chat e2e on TST with mcp-service, and fixes found there (II-25740)
+
+Driven in the ARI Agent chat on test.insightfinder.com (account bo, system TST, Kubernetes card ->
+`https://test-ari-k8s-agent.insightfinder.com`) with Playwright, agent images 2611270743-test. Prompts from the test
+document (user's Downloads); every approval agreed with the user first, fixtures only.
+
+With the deployed mcp-service (2611242139-test):
+- Health checks (namespace, Deployment, StatefulSet, DaemonSet, CronJob, a missing one), the OOM 64Mi suggestion, the
+  probe-kill diagnosis, the log-injection case and the refusals reached through Deployments (scale to 0, a
+  KEDA-managed replica count, limit below request, memory below 1.2 x usage) all passed.
+- Not routed to the agent: PVC grow/shrink, a Helm PVC, StatefulSet/DaemonSet restart, Deployment restart, Secrets.
+  The coordinator called them "outside the scope" (arik8s.yaml described three changes) and handed out kubectl
+  commands for exactly what the agent refuses (patch a Helm PVC, restart a StatefulSet, decode a Secret).
+- Listings came back as prose only (no `query_result` table); one listing was answered as a health summary.
+- "Give it 2 minutes to start" reached the agent as "allow 2 minutes (120 seconds)": refused (two durations); the
+  coordinator then retried with values it made up and a 25 s proposal resulted (cancelled by hand).
+- A bare "reject" was once answered by the model ("cancelled") without calling the agent, leaving the proposal
+  paused (cancelled by hand); another time the agent got it but the UI showed "No answer returned from MCP service".
+- One DaemonSet check failed transiently: InfrastructureCore gRPC "Socket closed" during an appserver rollout
+  (mcp-service does not retry that lookup; not fixed).
+
+Fixed in this repo (uncommitted at the time of writing):
+- Probe-kill diagnosis: the run time before the kill is a lower bound; how long the start needs is unknown (the chat
+  had proposed 20 s from an 18 s run). Respond note says the same about `last_run_seconds`.
+- `policy.stated_duration` accepts one duration restated in another unit ("2 minutes (120 seconds)").
+- An in-place request the model extracted as `set_resources` is planned as `resize_pod` (the chat's "resize pod X in
+  place: cpu limit 100m" rolled every pod of e2e-plain instead), and `resize_pod` takes the pod named verbatim in
+  the request when the model leaves it out. Suite 1543 passed on 3.12.
+
+mcp-service (branch `II-25740-k8s-agent-capabilities` from origin/main at c12bf93, local only; not committed from here): arik8s.yaml description lists
+every read, change and refusal, and tells the coordinator to call it for anything about the cluster, never give
+kubectl commands for it, pass values verbatim and not retry refused requests with other values; on-call rule K2 the
+same; `is_kubernetes_change` reads `kubernetes_change: true` (and the new action names); `query_result` rows are
+rendered as a Markdown table under the final answer by code (`a2a.query_tables`, coordinator `with_tables`), the
+coordinator sees only a summary; a message that is only approve/reject (or 批准/拒绝, yes, cancel, ...) is passed to
+the agent in code (`chat_decision`), the reply is the agent's own message without artifact JSON
+(`decision_reply`), and a proposal the next message did not answer is cancelled with a note
+(`_drop_unanswered`; `K8sChatApproval.peek_answerable`). Its suite: no new failures against main's baseline (13
+failing tests and one stale import on main, unrelated); 20 new tests.
+
+Swapped on test to try it: HelmRelease insightfinder annotated `kustomize.toolkit.fluxcd.io/reconcile: disabled` and
+suspended at 08:50 UTC, mcp-service + worker set to `insightfinder/mcp-service:ii25740-<time>` (tags without
+`-test`, so image automation ignores them). `ii25740-2611271656` carried merge-conflict markers in coordinator.py
+(a worktree re-apply) for about 2 minutes before `ii25740-2611271657` replaced it. With the new mcp-service: PVC
+requests routed (100Gi refused with the 51Gi limit), listings shown as a 17-row table, reject answered in code.
+Approved through chat (all `succeeded`, agent tasks checked): scale e2e-plain 2->3, restart e2e-plain, delete one
+e2e-plain pod, startup probe for e2e-slowstart-liveness (2 min, 24 x 5s, coordinator passed the time verbatim),
+expand data-e2e-vol-0 1Gi->2Gi. The in-place resize went through as set_resources (cpu limit 50m->100m on the
+template; fixed above). A first e2e-slow memory 64Mi->96Mi approval was reported `reverted` because I re-applied the
+fixtures during its rollout (the agent's revert detection was right); rerun follows.
+- e2e-slow rerun with mcp-service `ii25740-2611271728`: the first rerun (96Mi) was reported "did not finish within
+  300s ... cancelled" although the change was in place: the chat waits `timeout_s` 300 after an approval and a
+  rolling update of the slow fixture takes about 6 minutes. mcp-service now waits 960 s for arik8s (the agent's
+  apply step allows 900 s) and, when it still cancels, says the approved change may already be made. 64Mi->...->128Mi
+  then `succeeded` after about 6.5 minutes in the chat. The existing "deadline cancels the task" behaviour of
+  `a2a_resume.confirm` was kept (its test pins it).
+- Restored at 09:38 UTC: fixtures re-applied (e2e-plain 2 x 50m/32Mi, e2e-slow 64Mi, startup probe removed,
+  data-e2e-vol-0 recreated at 1Gi), HelmRelease insightfinder resumed and its reconcile annotation removed;
+  `flux reconcile` applied revision 0.9.477 and mcp-service and its worker are back on 2611242139-test. Temporary
+  Docker Hub tags `mcp-service:ii25740-*` (4) remain to be deleted by someone with delete rights.
+- User decision (2026-11-27): mcp-service is only used here for integration testing, swapped on test for a run;
+  its developers (and any other caller) adapt from this repository's docs, which describe the agent's capabilities
+  and interface for every caller, not one consumer: K8S_AGENT_INTERFACE.md "Capabilities" and "Behaviour a caller relies on"
+  (added from the findings above) and its "Needed from other repositories" rows. No per-consumer docs here, and no
+  rules for callers: the agent is called by them and cannot set what a coordinator does (user, 2026-11-27); the
+  docs state what the agent does, returns and takes.
+- Swapping mcp-service on test for a run: build from mcp-service `origin/test` plus the change, linux/amd64, a tag
+  NOT ending in `-test` (the ImagePolicy `^(.*)-test$` would make it the official image; e.g. `ii25740-<time>`);
+  check for conflict markers and run its tests first; push; annotate HelmRelease insightfinder
+  `kustomize.toolkit.fluxcd.io/reconcile=disabled` and suspend it (this pauses every insightfinder deploy on test:
+  keep it to about an hour); `kubectl set image` on insightfinder-mcp-service and -worker; test; then remove the
+  annotation, unsuspend, `flux reconcile helmrelease insightfinder`, and set both Deployments back to the tag in
+  test-fluxcd `apps/insightfinder/insightfinder/values/mcp-service.yaml` (a reconcile with no new chart revision
+  does not upgrade, so it does not put the image back: seen on the second swap); check both run it. Re-apply the
+  e2e fixtures only after approved rollouts finish.
+- Retest on agent 2611270957-test with mcp-service swapped again (10:01-10:12 UTC, `ii25740-2611271728`, then
+  `ii25740-2611271805`): the in-place resize is now `resize_pod` (same pod, low tier; proposal left unanswered,
+  and the next message cancelled it on the agent with the note); the e2e-slowstart health reply no longer proposes
+  a time from the run time but still says "takes ~18 seconds to start" (coordinator wording); shrink and Helm PVC
+  reached the agent and were refused with its reasons. StatefulSet/DaemonSet restart, rollback, set image, delete
+  Deployment, exec, Secrets and kube-system coredns: with the description listing refusals the coordinator
+  answered StatefulSet/DaemonSet itself (claiming the agent could delete StatefulSet pods); with a description
+  that lists only what it does, 4 of 5 reached the agent, but the coordinator still added kubectl commands to the
+  refusals, and set image / delete Deployment / exec were answered without the agent. What the coordinator does with a refusal is the caller's
+  matter; the interface doc only states what the agent does. No approvals in this round; fixtures untouched. Restored 10:12 UTC: Flux
+  resumed, and both Deployments set back to 2611242139-test by hand (the reconcile alone kept the swapped image).
+- User decision (2026-11-27): the agent says nothing beyond its own scope ("不要提示超出范围的东西", "做好自己的事就行了").
+  Removed from refusal reasons: "use kubectl if a change is really needed" (protected namespaces/workloads), "Use
+  kubectl" (nodes), "or change it in Git" (disk beyond one step), "Change it where the Deployment is defined if it
+  really needs longer" (start time over an hour); a Helm/Flux PVC's refusal now says its size is set in Git instead of
+  telling the reader to change it there. The persistence hint and the health diagnosis's suggested fix stay (they
+  describe this agent's own change or finding). Suite 1543 passed on 3.12. Not deployed yet.
+  The persistence hint is needed (user, same day): another sub-agent changes the fluxcd repositories, and the
+  coordinator uses the hint (repository, file chain, fields, from -> to) to call it. The Helm/Flux PVC refusal keeps
+  naming the HelmRelease or Kustomization that renders the PVC and that its size is set in Git, for the same reason.
+- Live check after the refusal change reached test (agent 2611271028-test, 10:31 UTC): the refusal reasons are
+  clean (kube-system scale, Helm PVC ari-coordinator, disk 500Gi, start time 2 hours: none mentions kubectl or
+  changing Git), but the reply text still did: the reply model added `kubectl rollout restart statefulset ...`,
+  "use kubectl or the GitOps repository", "your CI pipeline", and kubectl commands for a node cordon and a Secret
+  request (those two run no steps, so no refusal artifact; the reply is all there is). Fix: the respond domain note
+  in `k8s_agent/meta.py` now says, for every response also with no steps run, to say only what the agent found,
+  did, proposed or refused and what it can do, and never to suggest commands, tools or other ways to do the rest;
+  the persistence hint and a finding's suggested fix stay. `common/respond.py` is unchanged. Verified locally with
+  the respond step and the live script's LLM on node cordon, Secrets, StatefulSet restart and Deployment delete,
+  twice each: old note 7 of 8 replies suggested kubectl/GitOps/CI, new note 0 of 8. A live scale proposal (cancelled,
+  e2e-plain still 2) written with the new note keeps the drift notice and persistence line. Suite 1543 passed on
+  3.12. Not deployed yet; the interface doc's "Scope of the reply" states it.
+  Deployed and checked live (agent 2611271052-test, 10:55 UTC): node cordon, Secrets, StatefulSet restart,
+  Deployment delete and set image, once each: no reply contains kubectl, `helm upgrade` or `git ` (the
+  check searched the whole task JSON for those strings).
+- Interface doc made complete for any caller (user: whoever uses the k8s agent should be able to match it from
+  the doc alone): new section "Calling it, step by step" (Agent Card, x-api-key, message:send with the llm data
+  part on every message, polling, end states, approve with `confirm_pending_action.id` on the same task,
+  decline by cancel, follow-ups). Checked against the code and live: the card answers 200 without a key,
+  `/tasks/...` 401 without or with a wrong key (2611271052-test); history is the task's own messages only
+  (`_extract_history` reads `current_task.history`), so a new task in the same context does not see earlier
+  turns. Four mcp-service rows added from the ARI chat e2e (reply mapped to confirm/cancel in code, artifact
+  JSON shown after approve, unanswered proposals left paused, "cancelled" text after a wait ran out), taken
+  from the temporary test patch (never committed). Documentation only.
+- PM doc "ARI Kubernetes agent: what you can ask" (Claude Docs, rev 29) brought up to date: new question row (why a
+  service keeps restarting) and a paragraph on what stopped it (out of memory with the 2x suggestion and the
+  over-an-hour leak note, or a startup/liveness check with how long it allows); new change row "More time to start"
+  (startup probe, at most 1 hour, other checks never changed); the Helm/Flux disk refusal says its size is set in
+  Git; "What it does not do" adds exec/port-forward, liveness/readiness changes, less time to start or more than
+  an hour, and several changes under one approval; "Good to know" adds that a refusal says why.
+  Then, in the same single doc (user: one doc, not split into tabs; a second tab was made and folded back in): "How
+  to ask" (target + namespace, "on system X" in ARI chat, exact values, approve/reject); the questions table is now
+  16 scenarios with prompt and example answer; under the change table, 19 scenario prompts with example
+  proposals; a worked example (OOM -> suggested request -> proposal -> approve -> verified); "What it does not do"
+  gives a refused prompt per item, then 31 refused prompts with example replies. Scenarios are those run on test
+  (e2e script and chat e2e); names and numbers in the examples are illustrations.
+  The doc describes the capabilities from outside, with no particular caller (user, same day: it may be used
+  through ARI chat or not): no ARI chat steps, "approve or decline each proposal", and a listing "returns the
+  matching rows (up to 200, `table.MAX_ROWS`) with a summary", with no promise of how the rows are shown.
+  No Chinese prompts or "English and Chinese both work" (user: the agent and InsightFinder are used in English).
+
+## 2026-11-27 - II-25740 branch review: write-path, proposal and doc fixes; admission policy narrows Deployment fields
+
+A full review of the branch (three Opus reviewers: write path; proposal/read path; docs, RBAC, tests and fixtures),
+each finding re-run or read before acting, then fixed at the user's request ("全部按你的建议修复").
+Uncommitted; charts repo branch `II-25740-k8s-agent-write-fields` (from origin/main, no upstream), uncommitted.
+
+Write path (`apply_approved_change`, actions):
+- A DELETE the API answered with an error was re-raised as retryable; a retry then counted a pod someone else
+  deleted meanwhile as this agent's delete (reproduced). Now `_after_write_error`: a spec with
+  `retry_before_write = False` (delete_pod) that finds the target not deleted, or cannot read it, is refused
+  (StepRefused, not retried). A write error that leaves the approved values with no field owner on record is
+  refused as undecidable (was `applied_despite_error`); owned by this agent, or owners unreadable, keeps
+  `applied_despite_error` (the pinned unreadable test is unchanged).
+- `resize_pod` approval re-check did not look at who owns the pod: a pod taken out of its Deployment was resized
+  (reproduced). Drift now compares the owning Deployment. delete_pod and resize_pod read the pod's ReplicaSet
+  controller (new read tool `get_replicaset_controller`, get on replicasets already granted) instead of trusting
+  the `<deployment>-<hash>` name, which an Argo Rollout's ReplicaSets share.
+- `set_startup_probe` no longer copies the readiness check: a container with no liveness or startup probe is
+  refused (user decision 2026-11-27, replacing the earlier "readiness when no liveness"): nothing restarts it while
+  it starts, so more time changes nothing, and a copied readiness check would add restarts it does not have.
+- Template writes (set_resources, set_startup_probe, restart_rollout) carry `metadata.uid` from the snapshot.
+- set_startup_probe's write-time "check changed" is StepRefused; `write._run` redacts build errors.
+- Refusal and agent-card texts that pointed elsewhere removed (expand_pvc x2, resize_pod, meta). Unused `eviction`
+  subresource dropped from the catalog; client docstring updated.
+- A proposal without a readable `created_at` is refused (the age limit was silently skipped).
+- Not changed: the EBS "cooldown" the review brief named is only a note by design (the doc already says so).
+
+Proposal/read path:
+- find_workload settled a single name match even when the request named another namespace ("restart checkout
+  -n prod" -> shop/checkout, reproduced); now no resolution when a stated namespace differs (also for PVCs and the
+  model's pick). Stated means "-n X", "namespace: X", "in (the) namespace X", "in the X namespace", or "namespace X"
+  when X exists; "the other namespaces", "in its namespace restart ..." name none. The model's own reasoning text is no longer passed on (find_workload, propose_change refusal).
+- set_resources: a raise capped by the node at or below the current value became a decrease (64 -> 5600m CPU,
+  reproduced); now refused. Bare numbers or non-numeric values from the model are refused, not crashes.
+- Probe-kill attribution matches the kill event's time to the run it ended (+-5 s): an older kill, or one of an
+  earlier pod of the same name, no longer labels an exit-1 crash (reproduced). The probe-kill test fixtures had
+  fixed 2026-11-27T06:38 run times against "1 minute ago" kills; they now end when the kill is seen.
+- Quote checks (`policy._states`): a "from" value ("from 5 to 3", "5 -> 3") does not back the change, a number
+  inside a name ("checkout-3") or an amount of something else ("2 replicas" as CPU, "2Gi" or "10 minutes" as a
+  count) does not either, while any other word after a number leaves it a bare number ("to 5 and", "cpu limit 2
+  for app"); 512M/MB, 1500KB,
+  "500 millicores" now read as people mean them; "1e3" is not a unit. In-place and restart intent gates no longer
+  fire on "without restarting the job queue", "no restart loop", "the restart of web failed".
+- query_resources: the planner's namespace param applies only when the request states it (the pinned test
+  `test_the_callers_namespace_param_is_used_and_said` asserted the opposite of the doc and module docstring; replaced
+  by two tests); filter values and limits must stand on their own in the request; a list capped at 5,000 by the
+  client (`Listing.incomplete`) is a gap with `truncated` (also a check_health gap for pods).
+- Time to add ("10 more minutes", "add 5 minutes", "another 5 minutes", "by 5 minutes", "再加 10 分钟") is refused
+  with a request for the total (`policy.duration_is_added`; the add-word must stand right before the number, so
+  "add a 10 minute startup probe" and "more time to start: 10 minutes" still pass). User decision 2026-11-27.
+- Messages the cluster wrote are fenced as untrusted everywhere they reach an artifact (user: do it all at once so
+  callers adapt once): `stepkit.cluster_message` wraps them in `<<<UNTRUSTED CLUSTER MESSAGE ...>>>` lines in
+  health_report evidence (conditions, waiting states) and warning_events, rollout/resize verification detail and
+  note, Cluster Autoscaler error messages and scheduling event messages in capacity outlooks. Listings keep the text
+  as written (tables show it) and type `message` columns `cluster_text` (new `table.TYPES` value). The respond
+  note names both. Callers' part is a row in the interface doc's "Needed from other repositories".
+
+Docs/scripts: K8S_AGENT_INTERFACE.md (timing up to ~1,900 s with a retried apply, refusal artifact shape, status
+values incl. verification_unavailable/reverted, applied_despite_error, request options, field fixes, review
+change-log entry, a test-fluxcd/eks-fluxcd row for oncallari 0.3.22); README, ARCHITECTURE, DEVELOPER_GUIDE §10,
+e2e README, fixtures comment. `scripts/k8s_agent_live_test.py` refuses to start unless `KUBE_CONTEXT=test` and builds
+every kubectl command with `--context test` (one helper); its `admission_policy` scenario now expects a restart
+allowed and `spec.paused` denied on e2e-plain (fails on 0.3.21 until the chart is upgraded). Fake client's dead
+StatefulSet/DaemonSet rollout code removed; base fake cluster has each Deployment's ReplicaSet.
+
+oncallari 0.3.22 (charts repo, uncommitted): the ValidatingAdmissionPolicy also lets the agent's ServiceAccount change
+on a Deployment only replicas, containers' resources/startupProbe and the template's restartedAt annotation (field
+lists generated by a helper), and delete or resize only a ReplicaSet-controlled pod. Checked on local kind clusters
+(Kubernetes 1.37 and 1.30) with server dry runs as the ServiceAccount: 25/25 on 1.37 (6 allowed agent writes, 17
+denials by the policy's own messages, admin unaffected, protected namespace still denied); 1.30 the same except
+pods/resize, which 1.30 does not serve. A Helm-labelled Deployment with two containers, init container, env/envFrom,
+volumes, affinity, tolerations, securityContext and probes: the agent's five write shapes allowed, four other field
+changes denied (9/9). A first render failed every Deployment update with "no such key:
+subResource" (failurePolicy Fail): the check now uses `has(request.subResource)`.
+
+Verified: suite on 3.12 1660 passed, 6 skipped, 2 failed (the known a2a test-order failures, same on main). New
+tests run against HEAD's code fail (policy, probe kills, client, live script, capabilities, query, startup probe,
+and the write-path ones: failed or hung writing; the four that pass on HEAD cover existing behaviour).
+Re-run 2026-12-01 before commit, fresh 3.12 env with all extras: 1723 passed, 3 skipped, 0 failed.
+2026-12-01, after a security review of the chart commit: 0.3.22 still let the ServiceAccount write any startupProbe,
+so an exec check could run a command of its choosing in the container. The policy now requires a startupProbe's
+check (exec/httpGet/tcpSocket/grpc) to equal the one it had, or the container's livenessProbe check when the probe
+is added (what set_startup_probe copies); only timing fields may differ. kind v1.37.3, server dry runs as the SA:
+13/13 (copying liveness allowed; another command, httpGet over an exec liveness, a changed existing check, a probe
+without liveness denied; timing, replicas, restartedAt, resources allowed; image, liveness, paused denied).
+A second review finding: the pod template's metadata other than labels/annotations (name, generateName, namespace,
+finalizers, ownerReferences) was not compared, and fields newer than the list (pod-level resources,
+hostnameOverride, container restartPolicyRules) were not either. All are compared now. kind v1.37.3 16/16 (adds
+template finalizers, generateName and pod-level resources denied) and v1.30.13 15/15 (pod-level resources is not
+served there).
+Not verified: no image built or deployed, no live run on test, chart 0.3.22 not installed on test (needs the user's
+OK and a test-fluxcd bump).
+
+
+## 2026-12-01 - Health check says what events and scheduling failures mean (II-25740)
+
+The user showed an ARI chat answer from prod ("show me problematic pods in IF Prod", agent 2611260229-main, chart
+0.3.13) and asked whether the branch would now answer it right. It would not: the reply read raw Warning events as
+faults. Checked read-only on prod (kubectl get with my kubeconfig): `configmap/alloy` exists ("missing Alloy
+config object" was the kubelet's `object "monitor"/"alloy" not registered`, a new node's first seconds); node
+ip-172-31-8-29 no longer existed (the "failed DaemonSet pods" were `FailedDaemonPod` on a node CA removed);
+"memory pressure on 41 nodes" was FailedScheduling's "N Insufficient memory" (requests vs allocatable); the
+"degraded" workers were autoscaled and scaling up (2/2 an hour later). The user said do the fix ("做").
+
+- New `tools/event_context.py`: `scheduling_failure` parses "0/N nodes are available: ..." into counts per reason
+  with a plain meaning; `event_context` gives a sentence for not-registered / cache-sync / CNI / FailedDaemonPod /
+  FailedScheduling wordings; `settled_because` says an event group is over (pod gone with a complete listing, a
+  start-up event last seen before the pod's containers started, on a pod now ready, a node gone). Names from an
+  event are repeated only when DNS-1123 shaped (security review of the commit: event fields are writable by any
+  event creator).
+- `check_health`: `warning_events` keep only ongoing groups (with `context` / `scheduling`); new `settled_events`;
+  summary counts. Pending pods get `scheduling` with Cluster Autoscaler's verdict (`capacity.classify_pending` per
+  pod, at most 5 namespaces, kube-system read once). The finding becomes info only with the pod's own
+  TriggeredScaleUp, CA's status ConfigMap showing a scale-up (InProgress or a group target above registered: a
+  TriggeredScaleUp event alone can be forged by anything that may create events, per the security review), and the
+  pod Pending <= 600 s (advisor review: a per-Deployment, unbounded verdict hid a pod pending 25 min). A Deployment
+  whose missing pods are new (< 600 s, no failure; a near-limit usage reading is not a failure, seen on prod: a new
+  JVM pod at 100% CPU) or waiting on a CA node gets `ReplicasStarting` (info) and is not counted as degraded. The
+  workload scope keeps its listing's incomplete flag (it was lost by the filter). Tools `list_scheduling_events` and `get_ca_status` added to check_health (configs; no new RBAC).
+- `meta.py` respond note: read events through `context` / `scheduling`, `settled_events` only as past, info
+  findings are not faults. Live script: the prefix scenario also checks `settled_events`. Interface doc section and
+  changelog entry.
+
+Verified: suite on 3.12 1738 passed, 3 skipped (tests/test_k8s_event_context.py, 7 check_health tests incl. a forged
+TriggeredScaleUp without CA status, a pod pending 25 min, a mount failure after the pod started, odd names).
+Read-only run of the new check_health against prod (local, my kubeconfig, cluster scope, no LLM): 5 FailedDaemonPod
+groups (~810 each) on removed node ip-172-31-4-16 and FailedScheduling / FailedMount / NetworkNotReady of pods
+since gone or ready moved to `settled_events`; 4 groups stayed ongoing (an ebs-csi FailedKillPod, two Unhealthy,
+an InvalidDiskCapacity); two Deployments with a running-but-not-ready pod near its CPU limit stayed
+`ReplicasUnavailable` (correct: not new pods). A second run, during a real scale-up on prod: causalworker 2/4 with
+two pods under 2 min old became `ReplicasStarting` (info); logsavenidworker 2/4 stayed `ReplicasUnavailable` until
+the near-limit exclusion (its new pod at 100% CPU), after which the same rule applies; ~200 events of pods on
+removed nodes (NodeShutdown, FailedDaemonPod) settled. The CA `scaling_up` path (Pending pods) is covered by unit
+tests only: no pod was Pending during the runs. Not verified: the reply model's wording (no LLM key locally;
+the live e2e on test will run it), deployed image.
+
+
+## 2026-12-01 - II-25740 deployed to test: oncallari 0.3.22 and images 2612010328-test
+
+- Images ari-agent-api and ari-k8s-agent-worker `2612010328-test` (built from test `17e0cad`, which carries the
+  branch review fixes, the 0.3.22 doc notes and the health-check event rules). The API rollout had been stuck since
+  03:01 UTC: Recreate strategy, and the old pod sat Terminating on node ip-10-1-21-76, which stopped reporting at
+  03:01 (8 test nodes NotReady at the time, not looked into). The user force-deleted the pod; the new one came up.
+- test-fluxcd `ca4145c0` (pushed by the user) moved ari-k8s to oncallari 0.3.22. The HelmRepository index was still
+  cached without 0.3.22 ("no 'oncallari' chart with version matching '0.3.22'"); `flux reconcile source helm ari-k8s`
+  then `flux reconcile helmrelease ari-k8s` (both --context test) applied it: release v74, policy
+  `ari-k8s-protected` observedGeneration 4, no type-checking warnings.
+- First full live run (`--allow-writes`, kubectl proxy, 04:26 UTC) stopped after 22 scenarios: card and auth passed,
+  every LLM step failed with "anthropic rejected the API key (HTTP 401)": the key in scripts/.env is no longer valid.
+  Card, auth, rbac and pods passed (the rbac check found nothing missing or unexpectedly allowed). No change was
+  proposed or applied; the ari-k8s-e2e fixtures were checked unchanged afterwards. Live run pending a new key.
+- Without the LLM, `check_health.run` was called directly inside the worker pod (`kubectl exec -i ... python -`, the
+  deployed image, Python 3.12, the worker's own ServiceAccount, read only), cluster scope and namespace ari-k8s-e2e.
+  Both returned `warning_events` and `settled_events` with no gaps, so the new kube-system event and CA status reads
+  are allowed. Cluster: 156 Deployments (8 degraded), 30 findings, 83 ongoing and 56 settled event groups. Settled ones
+  included alloy FailedMount "not registered" with its context sentence (one pod gone, one since ready) and
+  FailedScheduling of insightfinder workers that have since started, each with the parsed `scheduling` counts
+  ("9 node(s) have less unrequested memory ... not a MemoryPressure condition"). The e2e Unschedulable fixture
+  stayed critical with cause `autoscaler_cannot_help` (max node group size reached), and the e2e crash, OOM and
+  bad-image fixtures were all found. Still not verified: the reply model's wording and the write scenarios under
+  the 0.3.22 policy (both need the live run).

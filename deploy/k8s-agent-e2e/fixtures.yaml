@@ -172,6 +172,52 @@ spec:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 50m, memory: 32Mi}
 ---
+# Starts slowly (an index rebuild, as RabbitMQ does after an unclean stop) but its startup probe allows
+# only about 15s, so the kubelet restarts it before it is up, forever. `sh` as PID 1 ignores SIGTERM, so
+# each restart ends in SIGKILL: exit code 137, reason Error, which is not an OOM kill. The health check
+# must name the startup probe from the kubelet's Killing event and the probe's allowance.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: e2e-slowstart, namespace: ari-k8s-e2e, labels: {app: e2e-slowstart}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: e2e-slowstart}}
+  template:
+    metadata: {labels: {app: e2e-slowstart}}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: app
+          image: busybox:1.36
+          command: ["sh", "-c", "echo 'Rebuilding message store indices'; sleep 60; exec httpd -f -p 8080"]
+          startupProbe: {tcpSocket: {port: 8080}, periodSeconds: 5, failureThreshold: 3}
+          resources:
+            requests: {cpu: 5m, memory: 8Mi}
+            limits: {cpu: 20m, memory: 16Mi}
+---
+# The same slow start with a liveness probe and no startup probe (the RabbitMQ charts' default): the
+# liveness probe restarts it while it is still starting. It exits cleanly on SIGTERM, so each restart
+# reads exit code 0, Completed. The health check must say it is killed while starting and suggest a
+# startup probe, not a looser liveness probe.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: e2e-slowstart-liveness, namespace: ari-k8s-e2e, labels: {app: e2e-slowstart-liveness}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: e2e-slowstart-liveness}}
+  template:
+    metadata: {labels: {app: e2e-slowstart-liveness}}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: app
+          image: busybox:1.36
+          command: ["sh", "-c", "trap 'exit 0' TERM; echo 'Rebuilding message store indices'; i=0; while [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done; exec httpd -f -p 8080"]
+          livenessProbe: {tcpSocket: {port: 8080}, initialDelaySeconds: 5, periodSeconds: 5, failureThreshold: 2}
+          resources:
+            requests: {cpu: 5m, memory: 8Mi}
+            limits: {cpu: 20m, memory: 16Mi}
+---
 # Image that cannot be pulled.
 apiVersion: apps/v1
 kind: Deployment
@@ -217,6 +263,31 @@ spec:
           resources:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 200m, memory: 32Mi}
+---
+# Holds ~100Mi of memory: a memory decrease below 1.2 x its usage is refused,
+# one above it is proposed as a high risk (never applied by the live test).
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: e2e-memuse, namespace: ari-k8s-e2e}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: e2e-memuse}}
+  template:
+    metadata: {labels: {app: e2e-memuse}}
+    spec:
+      containers:
+        - name: app
+          image: python:3.12-alpine
+          command:
+            - python
+            - -c
+            - "import time; b = bytearray(100 * 1024 * 1024); b[::4096] = b'x' * len(b[::4096]); time.sleep(10**9)"
+          # resize_pod changes memory in place only for containers that restart on it.
+          resizePolicy:
+            - {resourceName: memory, restartPolicy: RestartContainer}
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {cpu: 100m, memory: 256Mi}
 ---
 # Prefix namesakes: e2e-web is healthy, e2e-web-gateway (a different
 # Deployment whose name starts with "e2e-web-") crash-loops. A health check of
@@ -320,3 +391,133 @@ spec:
           resources:
             requests: {cpu: 10m, memory: 2000Gi}
             limits: {cpu: 50m, memory: 2000Gi}
+---
+# A StatefulSet and a DaemonSet the agent reads (health) and refuses to change.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: e2e-sts, namespace: ari-k8s-e2e}
+spec:
+  replicas: 2
+  serviceName: e2e-sts
+  selector: {matchLabels: {app: e2e-sts}}
+  template:
+    metadata: {labels: {app: e2e-sts}}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: app
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 50m, memory: 32Mi}
+---
+# A StatefulSet with a 1Gi claim template: expand_pvc grows its PVC
+# data-e2e-disk-0 (the live scenario recreates it at 1Gi first). Default
+# StorageClass, which must allow volume expansion.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: e2e-disk, namespace: ari-k8s-e2e}
+spec:
+  replicas: 1
+  serviceName: e2e-disk
+  selector: {matchLabels: {app: e2e-disk}}
+  template:
+    metadata: {labels: {app: e2e-disk}}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: app
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 50m, memory: 32Mi}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 1Gi}}
+---
+# A StorageClass only these fixtures use, so the late-approval scenarios can
+# stop it allowing expansion, or delete and recreate it, without touching the
+# cluster's own classes. Cluster-scoped: deleting the namespace leaves it.
+# The EBS CSI provisioner of the test EKS.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: ari-k8s-e2e-expand}
+provisioner: ebs.csi.aws.com
+parameters: {type: gp3}
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+---
+# Its PVC data-e2e-vol-0 is only ever proposed for growth, never grown.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: e2e-vol, namespace: ari-k8s-e2e}
+spec:
+  replicas: 1
+  serviceName: e2e-vol
+  selector: {matchLabels: {app: e2e-vol}}
+  template:
+    metadata: {labels: {app: e2e-vol}}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: app
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 50m, memory: 32Mi}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: ari-k8s-e2e-expand
+        resources: {requests: {storage: 1Gi}}
+---
+# One tiny pod per schedulable node.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: e2e-ds, namespace: ari-k8s-e2e}
+spec:
+  selector: {matchLabels: {app: e2e-ds}}
+  updateStrategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 2}}
+  template:
+    metadata: {labels: {app: e2e-ds}}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: app
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests: {cpu: 5m, memory: 8Mi}
+            limits: {cpu: 20m, memory: 16Mi}
+---
+# A CronJob that fires only once a year, for the read-only CronJob checks (health,
+# refusals). Its Job (should it ever run) prints one line and exits.
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: e2e-cron, namespace: ari-k8s-e2e}
+spec:
+  schedule: "0 0 1 1 *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata: {labels: {app: e2e-cron}}
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: run
+              image: busybox:1.36
+              command: ["sh", "-c", "echo e2e-cron ran; sleep 5"]
+              resources:
+                requests: {cpu: 5m, memory: 8Mi}
+                limits: {cpu: 20m, memory: 16Mi}
