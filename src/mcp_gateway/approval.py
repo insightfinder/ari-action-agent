@@ -103,8 +103,9 @@ class ApprovalPages:
         if pending is None:
             return self._expired_page()
         if not self._signed_in(request, pending):
-            pending.binding = secrets.token_urlsafe(32)
-            pending.login_state = STATE_PREFIX + secrets.token_urlsafe(32)
+            if not (pending.binding and pending.login_state):
+                pending.binding = secrets.token_urlsafe(32)
+                pending.login_state = STATE_PREFIX + secrets.token_urlsafe(32)
             response = RedirectResponse(self.login.authorize_url(pending.login_state), status_code=303)
             self._set_cookie(response, "ari_mcp_approve_login", pending.binding, LINK_SECONDS)
             return response

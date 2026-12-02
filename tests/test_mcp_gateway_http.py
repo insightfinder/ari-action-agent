@@ -306,6 +306,31 @@ def test_consent_without_the_browser_cookie_is_refused(http):
     assert submitted.status_code == 400
 
 
+def load_without_cookies(http, path):
+    saved = dict(http.cookies)
+    http.cookies.clear()
+    response = http.get(path)
+    http.cookies.clear()
+    for name, value in saved.items():
+        http.cookies.set(name, value)
+    return response
+
+
+def test_consent_page_loaded_again_elsewhere_keeps_the_sign_in_working(http):
+    client_id = register(http)
+    _, challenge = pkce()
+    login = start_login(http, client_id, challenge)
+    path = login.headers["location"].removeprefix(BASE)
+    request_id = parse_qs(urlsplit(path).query)["request"][0]
+    assert http.get(path).status_code == 200
+    assert load_without_cookies(http, path).status_code == 200
+    submitted = http.post("/oauth/consent", data={"request": request_id, "decision": "allow"})
+    assert submitted.status_code == 303
+    assert load_without_cookies(http, path).status_code == 200
+    callback = http.get("/oauth/github/callback", params={"code": "alice-code", "state": request_id})
+    assert callback.status_code == 302, callback.text
+
+
 def test_github_callback_from_another_browser_is_refused(http):
     client_id = register(http)
     _, challenge = pkce()
@@ -587,6 +612,20 @@ def test_browser_decline_cancels_the_task(http, agent):
     done = approve_in_browser(http, link, "alice-code", decision="decline")
     assert "Declined" in done.text
     assert agent.confirmed == [] and agent.canceled == ["t1"]
+
+
+def test_approval_link_loaded_again_elsewhere_keeps_the_sign_in_working(http, agent):
+    _, _, link = browser_proposal(http, agent)
+    path = link.removeprefix(BASE)
+    start = http.get(path)
+    assert start.status_code == 303, start.text
+    state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+    assert load_without_cookies(http, path).status_code == 303
+    back = http.get("/oauth/github/callback", params={"code": "alice-code", "state": state})
+    assert back.status_code == 303, back.text
+    page = http.get(path)
+    done = http.post(path, data={"csrf": page_csrf(page), "decision": "approve", "reviewed": "yes"})
+    assert "Approved" in done.text
 
 
 def test_approval_link_works_once(http, agent):
