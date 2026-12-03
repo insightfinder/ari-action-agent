@@ -542,5 +542,52 @@ def test_resolve_target_declares_the_job_index_tools():
     caps = yaml.safe_load((root / "capabilities.yaml").read_text())["capabilities"]
     tools = yaml.safe_load((root / "tools.yaml").read_text())["tools"]
     for name in ("jenkins_list_jobs", "jenkins_jobs_named_in"):
+        assert name in caps["inspect"]["tools"]
         assert name in caps["resolve_target"]["tools"]
         assert tools[name]["module"] == "jenkins_agent.tools.jenkins_rest"
+
+
+@pytest.mark.asyncio
+async def test_inspect_builds_the_job_index_when_resolve_target_was_skipped(tmp_path):
+    opencode = AsyncMock(return_value={"text": "status: SUCCESS", "trace": _STUB_TRACE})
+    list_jobs = AsyncMock(return_value=_INDEX)
+    ctx = _ctx(
+        "inspect",
+        results={},
+        tools={
+            "opencode_config": Mock(),
+            "opencode": opencode,
+            "jenkins_list_jobs": list_jobs,
+            "jenkins_jobs_named_in": jenkins_rest.jobs_named_in,
+        },
+    )
+    ctx.workspace = str(tmp_path)
+    ctx.prompt = "What parameters does For-ARI-Jenkins-Agent-Testing-Do-Nothing take?"
+
+    await inspect.run(ctx)
+
+    list_jobs.assert_awaited_once()
+    assert (tmp_path / resolve_target.JOB_INDEX_FILE).exists()
+    assert "- CI_Pipelines/Kservectl/For-ARI-Jenkins-Agent-Testing-Do-Nothing (WorkflowJob)" in opencode.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_inspect_does_not_rebuild_the_index_after_resolve_target(tmp_path):
+    opencode = AsyncMock(return_value={"text": "status: SUCCESS", "trace": _STUB_TRACE})
+    list_jobs = AsyncMock(return_value=_INDEX)
+    ctx = _ctx(
+        "inspect",
+        results={"resolve_target": {"resolution": "CI_Pipelines/Kservectl/For-ARI-Jenkins-Agent-Testing-Do-Nothing"}},
+        tools={
+            "opencode_config": Mock(),
+            "opencode": opencode,
+            "jenkins_list_jobs": list_jobs,
+            "jenkins_jobs_named_in": jenkins_rest.jobs_named_in,
+        },
+    )
+    ctx.workspace = str(tmp_path)
+
+    await inspect.run(ctx)
+
+    list_jobs.assert_not_awaited()
+    assert resolve_target.JOB_INDEX_FILE not in opencode.await_args.args[1]

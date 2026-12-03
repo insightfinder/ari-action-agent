@@ -8,9 +8,12 @@ read list).
 a belt-and-suspenders guard: this agent has no state between requests, so
 if the planner ever schedules `inspect` without `resolve_target` having
 run first in the same plan, there would otherwise be no opencode.json on
-disk yet at all."""
+disk yet at all. For the same reason it builds the job index itself when
+no resolve_target result exists, so a plan that skips resolve_target does
+not fall back to walking folders one getJobs call at a time."""
 
 from common.capabilities_base import StepContext
+from jenkins_agent.job_index import job_index_hint
 from jenkins_agent.timefmt import humanize, with_time_rule
 
 
@@ -29,5 +32,7 @@ async def run(ctx: StepContext) -> dict:
         + (f"Resolved target: {target}\n\n" if target else "")
         + f"Request: {ctx.prompt}"
     )
+    if not target:
+        instruction += await job_index_hint(ctx)
     result = await opencode(ctx, with_time_rule(instruction))
     return {"findings": humanize(result["text"]), "trace": result["trace"]}
