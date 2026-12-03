@@ -2,9 +2,12 @@
 first opencode call of a request that touches Jenkins at all, so it's
 also the one that writes this request's opencode.json (mirroring
 ari_oncall_agent's clone_repo — there's no clone step here, so this is
-where that setup naturally lands instead)."""
+where that setup naturally lands instead). The job index from
+jenkins_agent.job_index is added to the instruction before the model
+starts."""
 
 from common.capabilities_base import StepContext
+from jenkins_agent.job_index import JOB_INDEX_FILE, job_index_hint  # noqa: F401  (JOB_INDEX_FILE re-exported)
 from jenkins_agent.timefmt import humanize, with_time_rule
 
 
@@ -23,5 +26,6 @@ async def run(ctx: StepContext) -> dict:
         "or stop anything.\n\n"
         f"{ctx.prompt}"
     )
+    instruction += await job_index_hint(ctx)
     result = await opencode(ctx, with_time_rule(instruction))
     return {"resolution": humanize(result["text"]), "trace": result["trace"]}

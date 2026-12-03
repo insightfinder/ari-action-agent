@@ -17,11 +17,22 @@ Not yet verified against a real Jenkins instance — in particular:
   fetched and attached when available; harmless if the instance ignores it.
 """
 
+import asyncio
 import base64
+import re
+import ssl
 
 import httpx
 
 from common.http_retry import request_with_retry
+
+# One level per request, and `jobs[name]` on each child only to learn whether
+# it is a container (folder, multibranch project, organization folder): the
+# MCP plugin's getJobs also lists one level at a time, and walking that from
+# the model is what missed CI_Pipelines/Kservectl on 2026-12-03.
+_LEVEL_TREE = "jobs[name,fullName,_class,jobs[name]]"
+MAX_INDEXED_JOBS = 20000
+_INDEX_CONCURRENCY = 8
 
 
 def _auth_header(auth: dict) -> str:
@@ -39,6 +50,81 @@ def job_url(base_url: str, job_full_name: str) -> str:
     convention, one "/job/<segment>" per path segment."""
     segments = "/job/".join(part for part in job_full_name.split("/") if part)
     return f"{base_url.rstrip('/')}/job/{segments}"
+
+
+def _verify(jenkins: dict) -> bool | ssl.SSLContext:
+    if jenkins.get("ca_bundle"):
+        return ssl.create_default_context(cadata=jenkins["ca_bundle"])
+    return jenkins.get("verify_tls", True)
+
+
+async def list_all_jobs(jenkins: dict, max_jobs: int = MAX_INDEXED_JOBS) -> list[dict]:
+    """Every item the configured account can see, folders included, as
+    [{"full_name", "name", "kind", "container"}], breadth first. Stops at
+    `max_jobs` rather than paging through an unbounded instance."""
+    base_url = jenkins["base_url"].rstrip("/")
+    headers = {"Authorization": _auth_header(jenkins["auth"])}
+    found: list[dict] = []
+    gate = asyncio.Semaphore(_INDEX_CONCURRENCY)
+
+    async with httpx.AsyncClient(verify=_verify(jenkins), timeout=30) as client:
+
+        async def children(folder: str) -> list[dict]:
+            url = f"{job_url(base_url, folder)}/api/json" if folder else f"{base_url}/api/json"
+            async with gate:
+                resp = await request_with_retry(
+                    client,
+                    "GET",
+                    url,
+                    what=f"Jenkins API job list of {folder or 'the top level'}",
+                    headers=headers,
+                    params={"tree": _LEVEL_TREE},
+                )
+            resp.raise_for_status()
+            return resp.json().get("jobs") or []
+
+        level = [""]
+        while level and len(found) < max_jobs:
+            batches = await asyncio.gather(*(children(folder) for folder in level))
+            level = []
+            for items in batches:
+                for item in items:
+                    if len(found) >= max_jobs:
+                        break
+                    full_name = item.get("fullName") or item.get("name", "")
+                    container = isinstance(item.get("jobs"), list)
+                    found.append(
+                        {
+                            "full_name": full_name,
+                            "name": item.get("name", full_name.rsplit("/", 1)[-1]),
+                            "kind": (item.get("_class") or "").rsplit(".", 1)[-1],
+                            "container": container,
+                        }
+                    )
+                    if container:
+                        level.append(full_name)
+    return found
+
+
+def _name_pattern(name: str) -> re.Pattern | None:
+    words = re.findall(r"[a-z0-9]+", name.lower())
+    if not words:
+        return None
+    return re.compile(r"(?<![a-z0-9])" + r"[^a-z0-9]*".join(map(re.escape, words)) + r"(?![a-z0-9])")
+
+
+def jobs_named_in(index: list[dict], text: str, min_length: int = 4) -> list[dict]:
+    """Index entries whose name appears in `text` as whole words, ignoring
+    case and whether the words are joined by spaces, hyphens or underscores
+    ("test" does not match inside "Testing"); longest names first, so
+    "deploy-prod" outranks "deploy" when both are mentioned."""
+    haystack = text.lower()
+    hits = []
+    for job in index:
+        pattern = _name_pattern(job["name"])
+        if pattern and len(re.sub(r"[^a-z0-9]", "", job["name"].lower())) >= min_length and pattern.search(haystack):
+            hits.append(job)
+    return sorted(hits, key=lambda j: (-len(j["name"]), j["full_name"]))
 
 
 async def stop_build(jenkins: dict, job_full_name: str, build_number: int) -> None:

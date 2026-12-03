@@ -472,3 +472,122 @@ def test_jenkins_rest_auth_header_basic_for_api_token():
 def test_jenkins_rest_auth_header_bearer():
     header = jenkins_rest._auth_header({"type": "bearer", "token": "tok"})
     assert header == "Bearer tok"
+
+
+_INDEX = [
+    {"full_name": "CI_Pipelines", "name": "CI_Pipelines", "kind": "Folder", "container": True},
+    {"full_name": "CI_Pipelines/Kservectl", "name": "Kservectl", "kind": "Folder", "container": True},
+    {
+        "full_name": "CI_Pipelines/Kservectl/For-ARI-Jenkins-Agent-Testing-Do-Nothing",
+        "name": "For-ARI-Jenkins-Agent-Testing-Do-Nothing",
+        "kind": "WorkflowJob",
+        "container": False,
+    },
+]
+
+
+@pytest.mark.asyncio
+async def test_resolve_target_writes_the_job_index_and_names_the_matching_job(tmp_path):
+    opencode = AsyncMock(return_value={"text": "found it", "trace": _STUB_TRACE})
+    list_jobs = AsyncMock(return_value=_INDEX)
+    ctx = _ctx(
+        "resolve_target",
+        results={},
+        tools={
+            "opencode_config": Mock(),
+            "opencode": opencode,
+            "jenkins_list_jobs": list_jobs,
+            "jenkins_jobs_named_in": jenkins_rest.jobs_named_in,
+        },
+    )
+    ctx.workspace = str(tmp_path)
+    ctx.prompt = "Find the Jenkins job For-ARI-Jenkins-Agent-Testing-Do-Nothing. Which folder is it in?"
+
+    await resolve_target.run(ctx)
+
+    list_jobs.assert_awaited_once_with(_JENKINS_CONFIG)
+    written = (tmp_path / resolve_target.JOB_INDEX_FILE).read_text().splitlines()
+    assert "CI_Pipelines/Kservectl/For-ARI-Jenkins-Agent-Testing-Do-Nothing\tWorkflowJob" in written
+    instruction = opencode.await_args.args[1]
+    assert resolve_target.JOB_INDEX_FILE in instruction
+    assert "- CI_Pipelines/Kservectl/For-ARI-Jenkins-Agent-Testing-Do-Nothing (WorkflowJob)" in instruction
+
+
+@pytest.mark.asyncio
+async def test_resolve_target_still_runs_when_the_job_index_cannot_be_built(tmp_path):
+    opencode = AsyncMock(return_value={"text": "walked folders", "trace": _STUB_TRACE})
+    ctx = _ctx(
+        "resolve_target",
+        results={},
+        tools={
+            "opencode_config": Mock(),
+            "opencode": opencode,
+            "jenkins_list_jobs": AsyncMock(side_effect=RuntimeError("connection refused")),
+            "jenkins_jobs_named_in": jenkins_rest.jobs_named_in,
+        },
+    )
+    ctx.workspace = str(tmp_path)
+
+    result = await resolve_target.run(ctx)
+
+    assert result["resolution"] == "walked folders"
+    assert resolve_target.JOB_INDEX_FILE not in opencode.await_args.args[1]
+    assert not (tmp_path / resolve_target.JOB_INDEX_FILE).exists()
+
+
+def test_resolve_target_declares_the_job_index_tools():
+    import yaml
+
+    root = Path(__file__).resolve().parents[1] / "configs" / "jenkins"
+    caps = yaml.safe_load((root / "capabilities.yaml").read_text())["capabilities"]
+    tools = yaml.safe_load((root / "tools.yaml").read_text())["tools"]
+    for name in ("jenkins_list_jobs", "jenkins_jobs_named_in"):
+        assert name in caps["inspect"]["tools"]
+        assert name in caps["resolve_target"]["tools"]
+        assert tools[name]["module"] == "jenkins_agent.tools.jenkins_rest"
+
+
+@pytest.mark.asyncio
+async def test_inspect_builds_the_job_index_when_resolve_target_was_skipped(tmp_path):
+    opencode = AsyncMock(return_value={"text": "status: SUCCESS", "trace": _STUB_TRACE})
+    list_jobs = AsyncMock(return_value=_INDEX)
+    ctx = _ctx(
+        "inspect",
+        results={},
+        tools={
+            "opencode_config": Mock(),
+            "opencode": opencode,
+            "jenkins_list_jobs": list_jobs,
+            "jenkins_jobs_named_in": jenkins_rest.jobs_named_in,
+        },
+    )
+    ctx.workspace = str(tmp_path)
+    ctx.prompt = "What parameters does For-ARI-Jenkins-Agent-Testing-Do-Nothing take?"
+
+    await inspect.run(ctx)
+
+    list_jobs.assert_awaited_once()
+    assert (tmp_path / resolve_target.JOB_INDEX_FILE).exists()
+    assert "- CI_Pipelines/Kservectl/For-ARI-Jenkins-Agent-Testing-Do-Nothing (WorkflowJob)" in opencode.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_inspect_does_not_rebuild_the_index_after_resolve_target(tmp_path):
+    opencode = AsyncMock(return_value={"text": "status: SUCCESS", "trace": _STUB_TRACE})
+    list_jobs = AsyncMock(return_value=_INDEX)
+    ctx = _ctx(
+        "inspect",
+        results={"resolve_target": {"resolution": "CI_Pipelines/Kservectl/For-ARI-Jenkins-Agent-Testing-Do-Nothing"}},
+        tools={
+            "opencode_config": Mock(),
+            "opencode": opencode,
+            "jenkins_list_jobs": list_jobs,
+            "jenkins_jobs_named_in": jenkins_rest.jobs_named_in,
+        },
+    )
+    ctx.workspace = str(tmp_path)
+
+    await inspect.run(ctx)
+
+    list_jobs.assert_not_awaited()
+    assert resolve_target.JOB_INDEX_FILE not in opencode.await_args.args[1]

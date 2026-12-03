@@ -20,7 +20,7 @@ capabilities:
       always the first step whenever a specific job/build is named or
       implied; skip only for a bare question needing no Jenkins lookup at
       all.
-    tools: [opencode_config, opencode]
+    tools: [opencode_config, opencode, jenkins_list_jobs, jenkins_jobs_named_in]
     retry:
       max_attempts: 2
       backoff_seconds: 5
@@ -32,7 +32,7 @@ capabilities:
       the Jenkins MCP tools — status, parameters, build history, queue
       position, which node it ran on. LLM-driven tool use, not a fixed
       fetch list.
-    tools: [opencode_config, opencode]
+    tools: [opencode_config, opencode, jenkins_list_jobs, jenkins_jobs_named_in]
     retry:
       max_attempts: 2
       backoff_seconds: 5
