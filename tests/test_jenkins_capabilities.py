@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -289,13 +290,17 @@ async def test_execute_action_refuses_stop_build_without_the_structural_confirme
     stop_build.assert_not_awaited()
 
 
+def _running():
+    return AsyncMock(return_value={"building": True, "result": None})
+
+
 @pytest.mark.asyncio
 async def test_execute_action_stops_a_build_once_structurally_confirmed():
     stop_build = AsyncMock()
     ctx = _ctx(
         "execute_action",
         results={},
-        tools={"jenkins_stop_build": stop_build},
+        tools={"jenkins_stop_build": stop_build, "jenkins_build_state": _running()},
         params={"action": "stop_build", "job": "deploy/checkout-service", "build_number": 42},
         confirmed=True,
     )
@@ -317,7 +322,7 @@ async def test_a_build_number_that_came_back_as_a_float_still_builds_an_integer_
     ctx = _ctx(
         "execute_action",
         results={},
-        tools={"jenkins_stop_build": stop_build},
+        tools={"jenkins_stop_build": stop_build, "jenkins_build_state": _running()},
         params={"action": "stop_build", "job": "deploy/checkout-service", "build_number": 42.0},
         confirmed=True,
     )
@@ -368,10 +373,11 @@ async def test_no_mutating_action_can_run_on_params_alone():
 @pytest.mark.asyncio
 async def test_execute_action_stops_via_direct_rest_not_opencode():
     stop_build = AsyncMock()
+    opencode = AsyncMock()
     ctx = _ctx(
         "execute_action",
         results={},
-        tools={"jenkins_stop_build": stop_build},
+        tools={"jenkins_stop_build": stop_build, "jenkins_build_state": _running(), "opencode": opencode},
         params={"action": "stop_build", "job": "deploy/checkout-service", "build_number": 42},
         confirmed=True,
     )
@@ -379,7 +385,41 @@ async def test_execute_action_stops_via_direct_rest_not_opencode():
     result = await execute_action.run(ctx)
 
     stop_build.assert_awaited_once_with(_JENKINS_CONFIG, "deploy/checkout-service", 42)
-    assert result["result"] == {"action": "stop_build", "job": "deploy/checkout-service", "build_number": 42}
+    opencode.assert_not_awaited()
+    assert result["result"]["stopped"] is True
+    assert result["result"]["build_number"] == 42
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_stop_of_a_build_that_already_ended_says_so_and_sends_nothing():
+    """On 2026-12-03 build #9 was already ABORTED when the stop was approved,
+    and the reply still said it "has been stopped", so the approval looked
+    like what stopped it."""
+    stop_build = AsyncMock()
+    ctx = _ctx(
+        "execute_action",
+        results={},
+        tools={
+            "jenkins_stop_build": stop_build,
+            "jenkins_build_state": AsyncMock(return_value={"building": False, "result": "ABORTED"}),
+        },
+        params={"action": "stop_build", "job": "deploy/checkout-service", "build_number": 9},
+        confirmed=True,
+    )
+
+    result = await execute_action.run(ctx)
+
+    stop_build.assert_not_awaited()
+    assert result["result"]["stopped"] is False
+    assert "no longer running" in result["result"]["outcome"]
+    assert "ABORTED" in result["result"]["outcome"]
+
+
+def test_execute_action_declares_the_build_state_tool():
+    import yaml
+
+    caps = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs/jenkins/capabilities.yaml").read_text())
+    assert "jenkins_build_state" in caps["capabilities"]["execute_action"]["tools"]
 
 
 def test_only_ari_jenkins_act_can_call_a_mutating_jenkins_tool():
@@ -390,7 +430,7 @@ def test_only_ari_jenkins_act_can_call_a_mutating_jenkins_tool():
     # replayBuild would be arbitrary Groovy on the controller.
     assert act["jenkins_triggerBuild"] is True
     assert read["jenkins_triggerBuild"] is False
-    for name in ("updateBuild", "rebuildBuild", "replayBuild"):
+    for name in ("updateBuild", "rebuildBuild", "replayBuild", "cancelBuild", "createPipeline"):
         assert read[f"jenkins_{name}"] is False
         assert act[f"jenkins_{name}"] is False
 
@@ -433,16 +473,124 @@ def test_no_tools_permission_anywhere_uses_a_wildcard(tmp_path):
 
 
 def test_mutating_tool_names_match_the_plugins_destructive_set():
-    """Pinned from a live `tools/list` against the Jenkins MCP Server plugin
-    (19 tools, 15 readOnlyHint / 4 destructiveHint) — docs/MEMORY.md,
-    2026-09-18 and 2026-09-28. No stop/cancel tool exists, which is why
-    jenkins_rest.stop_build is a direct-REST fallback rather than a tool."""
+    """Pinned from a live `tools/list` on test Jenkins, 2026-12-03: 23 tools,
+    6 without readOnlyHint. cancelBuild and createPipeline arrived with a
+    plugin upgrade after the 2026-09-18 list of 4; run_opencode also denies
+    whatever the live list adds beyond these."""
     assert set(opencode_cli._MUTATING_TOOLS) == {
         "triggerBuild",
         "updateBuild",
         "rebuildBuild",
         "replayBuild",
+        "cancelBuild",
+        "createPipeline",
     }
+
+
+_LIVE_TOOLS = [
+    {"name": "getJob", "annotations": {"readOnlyHint": True, "destructiveHint": False}},
+    {"name": "getBuild", "annotations": {"readOnlyHint": True}},
+    {"name": "triggerBuild", "annotations": {"readOnlyHint": False, "destructiveHint": True}},
+    {"name": "cancelBuild", "annotations": {"readOnlyHint": False, "destructiveHint": True}},
+    {"name": "deleteJob", "annotations": {"destructiveHint": True}},
+    {"name": "unannotatedTool"},
+]
+
+
+def _write(tmp_path):
+    return Path(
+        opencode_cli.write_config(
+            str(tmp_path), {"provider": "anthropic", "api_key": "k", "model": "m"}, _JENKINS_CONFIG
+        )
+    )
+
+
+def test_every_tool_not_marked_read_only_is_denied_by_exact_name(tmp_path):
+    path = _write(tmp_path)
+
+    denied = opencode_cli.deny_tools_not_marked_read_only(path, _LIVE_TOOLS)
+
+    cfg = json.loads(path.read_text())
+    read = cfg["agent"]["ari-jenkins-read"]["tools"]
+    act = cfg["agent"]["ari-jenkins-act"]["tools"]
+    assert denied == ["jenkins_cancelBuild", "jenkins_deleteJob", "jenkins_triggerBuild", "jenkins_unannotatedTool"]
+    for block in (cfg["tools"], read, act):
+        assert block["jenkins_deleteJob"] is False
+        assert block["jenkins_unannotatedTool"] is False
+        assert block["jenkins_cancelBuild"] is False
+        assert "jenkins_getJob" not in block
+    assert read["jenkins_triggerBuild"] is False
+    assert act["jenkins_triggerBuild"] is True
+
+
+def _opencode_ctx(tmp_path, capability):
+    ctx = _ctx(capability, results={}, tools={})
+    ctx.workspace = str(tmp_path)
+    return ctx
+
+
+@pytest.mark.asyncio
+async def test_a_tool_the_live_plugin_adds_is_denied_before_opencode_starts(tmp_path, monkeypatch):
+    _write(tmp_path)
+    seen = {}
+
+    async def fake_run(ctx, instruction, agent, **kwargs):
+        seen["cfg"] = json.loads((tmp_path / "opencode.json").read_text())
+        return {"text": "ok", "trace": {"tool_call_counts": {"jenkins_getJob": 1}}}
+
+    monkeypatch.setattr(opencode_cli.jenkins_rest, "list_mcp_tools", AsyncMock(return_value=_LIVE_TOOLS))
+    monkeypatch.setattr(opencode_cli, "_run_opencode", fake_run)
+
+    await opencode_cli.run_opencode(_opencode_ctx(tmp_path, "resolve_target"), "find it")
+
+    assert seen["cfg"]["agent"]["ari-jenkins-read"]["tools"]["jenkins_deleteJob"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_read_step_that_called_cancel_build_fails(tmp_path, monkeypatch):
+    """The 2026-12-03 incident: resolve_target called jenkins_cancelBuild on
+    builds #7, #8 and #9 before any proposal was shown."""
+    _write(tmp_path)
+
+    async def fake_run(ctx, instruction, agent, **kwargs):
+        return {"text": "stopped it", "trace": {"tool_call_counts": {"jenkins_getJob": 1, "jenkins_cancelBuild": 1}}}
+
+    monkeypatch.setattr(opencode_cli.jenkins_rest, "list_mcp_tools", AsyncMock(return_value=_LIVE_TOOLS))
+    monkeypatch.setattr(opencode_cli, "_run_opencode", fake_run)
+
+    with pytest.raises(RuntimeError, match="jenkins_cancelBuild"):
+        await opencode_cli.run_opencode(_opencode_ctx(tmp_path, "resolve_target"), "stop the build")
+
+
+@pytest.mark.asyncio
+async def test_execute_action_may_still_trigger_a_build(tmp_path, monkeypatch):
+    _write(tmp_path)
+
+    async def fake_run(ctx, instruction, agent, **kwargs):
+        return {"text": "triggered", "trace": {"tool_call_counts": {"jenkins_triggerBuild": 1}}}
+
+    monkeypatch.setattr(opencode_cli.jenkins_rest, "list_mcp_tools", AsyncMock(return_value=_LIVE_TOOLS))
+    monkeypatch.setattr(opencode_cli, "_run_opencode", fake_run)
+
+    result = await opencode_cli.run_opencode(_opencode_ctx(tmp_path, "execute_action"), "trigger")
+
+    assert result["text"] == "triggered"
+
+
+@pytest.mark.asyncio
+async def test_when_the_live_tool_list_fails_the_static_denies_still_hold(tmp_path, monkeypatch):
+    _write(tmp_path)
+
+    async def fake_run(ctx, instruction, agent, **kwargs):
+        return {"text": "", "trace": {"tool_call_counts": {"jenkins_createPipeline": 1}}}
+
+    monkeypatch.setattr(
+        opencode_cli.jenkins_rest, "list_mcp_tools", AsyncMock(side_effect=httpx.ConnectError("down"))
+    )
+    monkeypatch.setattr(opencode_cli, "_run_opencode", fake_run)
+
+    with pytest.raises(RuntimeError, match="jenkins_createPipeline"):
+        await opencode_cli.run_opencode(_opencode_ctx(tmp_path, "inspect"), "look")
 
 
 def test_permission_prefix_follows_the_mcp_server_key(tmp_path):

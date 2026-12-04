@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -6,7 +7,14 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from jenkins_agent.tools.jenkins_rest import job_url, jobs_named_in, list_all_jobs, stop_build  # noqa: E402
+from jenkins_agent.tools.jenkins_rest import (  # noqa: E402
+    build_state,
+    job_url,
+    jobs_named_in,
+    list_all_jobs,
+    list_mcp_tools,
+    stop_build,
+)
 
 _RealAsyncClient = httpx.AsyncClient
 
@@ -30,6 +38,70 @@ def _no_sleeping(monkeypatch):
         return None
 
     monkeypatch.setattr("common.http_retry.asyncio.sleep", no_sleep)
+
+
+@pytest.mark.asyncio
+async def test_list_mcp_tools_reads_the_event_stream_and_follows_the_cursor(monkeypatch):
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append((str(request.url), body["method"], request.headers.get("mcp-session-id")))
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {}}, headers={"Mcp-Session-Id": "s1"})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if not body["params"].get("cursor"):
+            page = {"tools": [{"name": "getJob", "annotations": {"readOnlyHint": True}}], "nextCursor": "c2"}
+        else:
+            page = {"tools": [{"name": "cancelBuild", "annotations": {"destructiveHint": True}}]}
+        event = "event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": page}) + "\n\n"
+        return httpx.Response(200, text=event, headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(
+        "jenkins_agent.tools.jenkins_rest.httpx.AsyncClient", _mock_async_client_factory(handler)
+    )
+
+    tools = await list_mcp_tools(_JENKINS)
+
+    assert [t["name"] for t in tools] == ["getJob", "cancelBuild"]
+    assert seen[0][0] == "https://jenkins.test/mcp-server/mcp"
+    assert [s[2] for s in seen[1:]] == ["s1", "s1", "s1"]
+
+
+@pytest.mark.asyncio
+async def test_list_mcp_tools_refuses_a_reply_without_a_tool_list(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["method"] == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "error": {"code": -1}})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "result": {}})
+
+    monkeypatch.setattr(
+        "jenkins_agent.tools.jenkins_rest.httpx.AsyncClient", _mock_async_client_factory(handler)
+    )
+
+    with pytest.raises(RuntimeError, match="no tool list"):
+        await list_mcp_tools(_JENKINS)
+
+
+@pytest.mark.asyncio
+async def test_build_state_reads_building_and_result(monkeypatch):
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"_class": "x", "building": False, "result": "ABORTED"})
+
+    monkeypatch.setattr(
+        "jenkins_agent.tools.jenkins_rest.httpx.AsyncClient", _mock_async_client_factory(handler)
+    )
+
+    state = await build_state(_JENKINS, "CI_Pipelines/Kservectl/Do-Nothing", 9)
+
+    assert state == {"building": False, "result": "ABORTED"}
+    assert seen[0].method == "GET"
+    assert seen[0].url.path == "/job/CI_Pipelines/job/Kservectl/job/Do-Nothing/9/api/json"
 
 
 def test_job_url_uses_jenkins_nested_job_convention():
