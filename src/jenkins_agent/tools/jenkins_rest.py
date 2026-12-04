@@ -19,6 +19,7 @@ Not yet verified against a real Jenkins instance — in particular:
 
 import asyncio
 import base64
+import json
 import re
 import ssl
 
@@ -125,6 +126,82 @@ def jobs_named_in(index: list[dict], text: str, min_length: int = 4) -> list[dic
         if pattern and len(re.sub(r"[^a-z0-9]", "", job["name"].lower())) >= min_length and pattern.search(haystack):
             hits.append(job)
     return sorted(hits, key=lambda j: (-len(j["name"]), j["full_name"]))
+
+
+def _mcp_message(resp: httpx.Response) -> dict:
+    """The plugin answers tools/list as one SSE `data:` event, not plain JSON."""
+    if "text/event-stream" in resp.headers.get("content-type", ""):
+        for line in resp.text.splitlines():
+            if line.startswith("data:"):
+                return json.loads(line[len("data:") :].strip())
+        raise RuntimeError("Jenkins MCP server sent an event stream with no data event")
+    return resp.json()
+
+
+async def list_mcp_tools(jenkins: dict) -> list[dict]:
+    """The tools the target Jenkins's MCP plugin offers right now, each with
+    its `annotations` (readOnlyHint/destructiveHint)."""
+    url = f"{jenkins['base_url'].rstrip('/')}/mcp-server/mcp"
+    headers = {
+        "Authorization": _auth_header(jenkins["auth"]),
+        "Accept": "application/json, text/event-stream",
+    }
+    tools: list[dict] = []
+    async with httpx.AsyncClient(verify=_verify(jenkins), timeout=15) as client:
+        init = await client.post(
+            url,
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "ari-jenkins-agent", "version": "1"},
+                },
+            },
+        )
+        init.raise_for_status()
+        if init.headers.get("mcp-session-id"):
+            headers["Mcp-Session-Id"] = init.headers["mcp-session-id"]
+        notified = await client.post(
+            url, headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"}
+        )
+        notified.raise_for_status()
+
+        cursor = None
+        for page in range(50):
+            params = {"cursor": cursor} if cursor else {}
+            resp = await client.post(
+                url, headers=headers, json={"jsonrpc": "2.0", "id": 2 + page, "method": "tools/list", "params": params}
+            )
+            resp.raise_for_status()
+            result = _mcp_message(resp).get("result") or {}
+            if not isinstance(result.get("tools"), list):
+                raise RuntimeError(f"Jenkins MCP tools/list returned no tool list: {result!r:.500}")
+            tools.extend(result["tools"])
+            cursor = result.get("nextCursor")
+            if not cursor:
+                break
+    return tools
+
+
+async def build_state(jenkins: dict, job_full_name: str, build_number: int) -> dict:
+    """{"building": bool, "result": "SUCCESS" | "ABORTED" | ... | None}."""
+    headers = {"Authorization": _auth_header(jenkins["auth"])}
+    async with httpx.AsyncClient(verify=_verify(jenkins), timeout=30) as client:
+        resp = await request_with_retry(
+            client,
+            "GET",
+            f"{job_url(jenkins['base_url'], job_full_name)}/{build_number}/api/json",
+            what=f"Jenkins API state of build {job_full_name}#{build_number}",
+            headers=headers,
+            params={"tree": "building,result"},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    return {"building": bool(data.get("building")), "result": data.get("result")}
 
 
 async def stop_build(jenkins: dict, job_full_name: str, build_number: int) -> None:

@@ -85,9 +85,29 @@ async def run(ctx: StepContext) -> dict:
     if confirmed["action"] == "stop_build":
         if confirmed["build_number"] is None:
             raise RuntimeError("execute_action: a confirmed stop_build requires a build_number")
-        stop_build = ctx.tool("jenkins_stop_build")
-        await stop_build(jenkins, confirmed["job"], confirmed["build_number"])
-        return {"result": {"action": "stop_build", "job": confirmed["job"], "build_number": confirmed["build_number"]}}
+        job, number = confirmed["job"], confirmed["build_number"]
+        state = await ctx.tool("jenkins_build_state")(jenkins, job, number)
+        if not state["building"]:
+            return {
+                "result": {
+                    "action": "stop_build",
+                    "job": job,
+                    "build_number": number,
+                    "stopped": False,
+                    "outcome": f"Build #{number} was no longer running when the stop was confirmed "
+                    f"(result: {state['result']}), so nothing was stopped.",
+                }
+            }
+        await ctx.tool("jenkins_stop_build")(jenkins, job, number)
+        return {
+            "result": {
+                "action": "stop_build",
+                "job": job,
+                "build_number": number,
+                "stopped": True,
+                "outcome": f"Stop sent to build #{number}, which was running.",
+            }
+        }
 
     if confirmed["action"] == "trigger_build":
         write_config = ctx.tool("opencode_config")
