@@ -252,6 +252,29 @@ async def test_execute_action_triggers_via_opencode_with_exact_confirmed_paramet
 
 
 @pytest.mark.asyncio
+async def test_a_trigger_reports_whether_trigger_build_was_actually_called():
+    """2026-12-04: re-validation found an identical build already running and
+    did not call triggerBuild, yet the reply said the build "has been
+    triggered successfully"."""
+    params = {"action": "trigger_build", "job": "deploy/checkout-service", "parameters": {"ENV": "staging"}}
+    called = {**_STUB_TRACE, "tool_call_counts": {"jenkins_getJob": 1, "jenkins_triggerBuild": 1}}
+    skipped = {**_STUB_TRACE, "tool_call_counts": {"jenkins_getJob": 1, "jenkins_getBuild": 1}}
+
+    ctx = _ctx("execute_action", results={}, confirmed=True, params=params, tools={
+        "opencode_config": Mock(), "opencode": AsyncMock(return_value={"text": "done", "trace": called})})
+    assert (await execute_action.run(ctx))["result"]["triggered"] is True
+
+    ctx = _ctx("execute_action", results={}, confirmed=True, params=params, tools={
+        "opencode_config": Mock(),
+        "opencode": AsyncMock(return_value={"text": "Build #10 with the same parameters is already running.", "trace": skipped}),
+    })
+    result = (await execute_action.run(ctx))["result"]
+    assert result["triggered"] is False
+    assert "NOT called" in result["outcome"]
+    assert "already running" in result["outcome"]
+
+
+@pytest.mark.asyncio
 async def test_execute_action_refuses_trigger_build_without_the_structural_confirmed_flag():
     # The hard gate: even fully well-formed params (as if the planner had
     # somehow reconstructed them from a conversational "yes") must not be
@@ -717,6 +740,43 @@ async def test_inspect_builds_the_job_index_when_resolve_target_was_skipped(tmp_
     list_jobs.assert_awaited_once()
     assert (tmp_path / resolve_target.JOB_INDEX_FILE).exists()
     assert "- CI_Pipelines/Kservectl/For-ARI-Jenkins-Agent-Testing-Do-Nothing (WorkflowJob)" in opencode.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_the_index_hint_counts_jobs_apart_from_folders(tmp_path):
+    """2026-12-03: an answer said "148 jobs" while its own per-folder
+    breakdown added up to 128; the 148 included the folders."""
+    opencode = AsyncMock(return_value={"text": "3 entries", "trace": _STUB_TRACE})
+    ctx = _ctx(
+        "inspect",
+        results={},
+        tools={
+            "opencode_config": Mock(),
+            "opencode": opencode,
+            "jenkins_list_jobs": AsyncMock(return_value=_INDEX),
+            "jenkins_jobs_named_in": jenkins_rest.jobs_named_in,
+        },
+    )
+    ctx.workspace = str(tmp_path)
+    ctx.prompt = "How many Jenkins jobs are there?"
+
+    await inspect.run(ctx)
+
+    assert "3 entries (1 jobs and 2 folders or other containers)" in opencode.await_args.args[1]
+
+
+def test_the_planner_is_told_to_look_up_jenkins_and_to_refuse_other_changes():
+    """2026-12-03/04: "Which Jenkins jobs failed recently?" got a respond-only
+    plan that said the agent had no Jenkins access, and "Delete the job ..."
+    got a respond-only plan that offered to delete it after a confirmation."""
+    from jenkins_agent.meta import META
+
+    guidance = META.planner_domain_guidance
+    assert "which jobs failed recently?" in guidance
+    assert "never answer that it has no access to Jenkins" in guidance
+    assert "triggering a build and stopping" in guidance
+    assert "does not offer to do it after a confirmation" in guidance
+    assert "refuse any other change" in META.respond_domain_note
 
 
 @pytest.mark.asyncio

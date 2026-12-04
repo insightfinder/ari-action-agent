@@ -48,9 +48,13 @@ async def job_index_hint(ctx: StepContext) -> str:
         named_matches=len(matches),
     )
 
+    folders = sum(1 for job in index if job.get("container"))
     hint = (
-        f"\n\nA complete list of the {len(index)} jobs and folders this account can see, one full name "
+        f"\n\nA complete list of everything this account can see, {len(index)} entries ("
+        f"{len(index) - folders} jobs and {folders} folders or other containers), one full name "
         f"per line followed by its type, is in the file {JOB_INDEX_FILE} in your working directory. "
+        "Count only the jobs when asked how many jobs there are, and make every total you report "
+        "equal the sum of its parts. "
         "Search it with grep (case-insensitive) to find a job by name before walking folders with "
         "getJobs, and only say a job does not exist after that file has no match."
     )

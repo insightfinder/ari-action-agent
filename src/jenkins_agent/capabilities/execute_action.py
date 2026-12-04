@@ -121,8 +121,21 @@ async def run(ctx: StepContext) -> dict:
             f"given here.\n\nJob: {confirmed['job']}\nParameters: {confirmed['parameters']}"
         )
         result = await opencode(ctx, instruction)
+        triggered = bool(result["trace"].get("tool_call_counts", {}).get("jenkins_triggerBuild"))
+        outcome = (
+            "triggerBuild was called."
+            if triggered
+            else "triggerBuild was NOT called, so no build was started. The re-validation's own words: "
+            + (result.get("text") or "").strip()[:1500]
+        )
         return {
-            "result": {"action": "trigger_build", "job": confirmed["job"], "parameters": confirmed["parameters"]},
+            "result": {
+                "action": "trigger_build",
+                "job": confirmed["job"],
+                "parameters": confirmed["parameters"],
+                "triggered": triggered,
+                "outcome": outcome,
+            },
             "trace": result["trace"],
         }
 
