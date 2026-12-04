@@ -52,7 +52,7 @@ capabilities:
       every parameter, checks them against the job read from Jenkins, and
       stops — it cannot change Jenkins. Emits a pending_action for the
       user to confirm in a new turn before execute_action ever runs.
-    tools: [llm_complete, jenkins_job_detail]
+    tools: [llm_complete, jenkins_job_detail, jenkins_matching_builds]
     retry:
       max_attempts: 2
       backoff_seconds: 5
