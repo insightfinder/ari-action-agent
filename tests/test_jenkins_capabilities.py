@@ -721,13 +721,13 @@ async def test_a_read_step_that_stalls_twice_fails(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_execute_action_gets_no_idle_limit_and_no_rerun(tmp_path, monkeypatch):
+async def test_execute_action_gets_the_idle_limit_but_no_rerun_in_the_wrapper(tmp_path, monkeypatch):
     _write(tmp_path)
     calls = []
 
     async def fake_run(ctx, instruction, agent, **kwargs):
         calls.append(kwargs)
-        raise opencode_cli.OpencodeStalled("should not happen")
+        raise opencode_cli.OpencodeStalled("printed nothing for 90s")
 
     monkeypatch.setattr(opencode_cli.jenkins_rest, "list_mcp_tools", AsyncMock(return_value=_LIVE_TOOLS))
     monkeypatch.setattr(opencode_cli, "_run_opencode", fake_run)
@@ -735,7 +735,65 @@ async def test_execute_action_gets_no_idle_limit_and_no_rerun(tmp_path, monkeypa
     with pytest.raises(opencode_cli.OpencodeStalled):
         await opencode_cli.run_opencode(_opencode_ctx(tmp_path, "execute_action"), "trigger")
     assert len(calls) == 1
-    assert "idle_seconds" not in calls[0]
+    assert calls[0]["idle_seconds"] == opencode_cli.READ_IDLE_SECONDS
+
+
+def _trigger_ctx(opencode, matching):
+    params = {"action": "trigger_build", "job": "deploy/checkout-service", "parameters": {"ENV": "staging"}}
+    return _ctx("execute_action", results={}, confirmed=True, params=params, tools={
+        "opencode_config": Mock(), "opencode": opencode, "jenkins_matching_builds": matching})
+
+
+@pytest.fixture
+def _no_landing_wait(monkeypatch):
+    monkeypatch.setattr(execute_action, "LANDING_WAIT_SECONDS", 0)
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_trigger_that_reached_jenkins_is_not_sent_again(_no_landing_wait):
+    """2026-12-04: execute_action sat 226 s before calling triggerBuild."""
+    opencode = AsyncMock(side_effect=opencode_cli.OpencodeStalled("printed nothing for 90s"))
+    matching = AsyncMock(side_effect=[[], [{"where": "queued", "queue_id": 77, "parameters": {"ENV": "staging"}}]])
+
+    result = (await execute_action.run(_trigger_ctx(opencode, matching)))["result"]
+
+    assert opencode.await_count == 1
+    assert result["triggered"] is True
+    assert "queue item 77 (queued)" in result["outcome"] and "not sent again" in result["outcome"]
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_trigger_that_never_reached_jenkins_is_run_once_more(_no_landing_wait):
+    done = {"text": "triggered", "trace": {**_STUB_TRACE, "tool_call_counts": {"jenkins_triggerBuild": 1}}}
+    opencode = AsyncMock(side_effect=[opencode_cli.OpencodeStalled("printed nothing for 90s"), done])
+    matching = AsyncMock(return_value=[])
+
+    result = (await execute_action.run(_trigger_ctx(opencode, matching)))["result"]
+
+    assert opencode.await_count == 2
+    assert result["triggered"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_trigger_that_stalls_twice_without_landing_reports_nothing_started(_no_landing_wait):
+    opencode = AsyncMock(side_effect=opencode_cli.OpencodeStalled("printed nothing for 90s"))
+    matching = AsyncMock(return_value=[])
+
+    result = (await execute_action.run(_trigger_ctx(opencode, matching)))["result"]
+
+    assert opencode.await_count == 2
+    assert result["triggered"] is False
+    assert "stalled twice" in result["outcome"]
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_trigger_whose_outcome_cannot_be_checked_is_not_retried(_no_landing_wait):
+    opencode = AsyncMock(side_effect=opencode_cli.OpencodeStalled("printed nothing for 90s"))
+    matching = AsyncMock(side_effect=[[], httpx.ConnectError("down")])
+
+    with pytest.raises(RuntimeError, match="unknown"):
+        await execute_action.run(_trigger_ctx(opencode, matching))
+    assert opencode.await_count == 1
 
 
 @pytest.mark.asyncio
