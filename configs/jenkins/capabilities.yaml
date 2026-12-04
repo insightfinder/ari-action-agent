@@ -32,7 +32,7 @@ capabilities:
       the Jenkins MCP tools — status, parameters, build history, queue
       position, which node it ran on. LLM-driven tool use, not a fixed
       fetch list.
-    tools: [opencode_config, opencode, jenkins_list_jobs, jenkins_jobs_named_in]
+    tools: [opencode_config, opencode, jenkins_list_jobs, jenkins_jobs_named_in, jenkins_current_activity]
     retry:
       max_attempts: 2
       backoff_seconds: 5
@@ -72,7 +72,7 @@ capabilities:
       Re-validates before acting (job still exists, parameters still
       valid, no identical build already queued) and never auto-retries a
       mutation (a timed-out trigger may have already succeeded).
-    tools: [opencode_config, opencode, jenkins_stop_build, jenkins_build_state]
+    tools: [opencode_config, opencode, jenkins_stop_build, jenkins_build_state, jenkins_matching_builds]
     retry:
       max_attempts: 1
       backoff_seconds: 0

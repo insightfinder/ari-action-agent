@@ -148,8 +148,11 @@ async def list_mcp_tools(jenkins: dict) -> list[dict]:
     }
     tools: list[dict] = []
     async with httpx.AsyncClient(verify=_verify(jenkins), timeout=15) as client:
-        init = await client.post(
+        init = await request_with_retry(
+            client,
+            "POST",
             url,
+            what="Jenkins MCP initialize",
             headers=headers,
             json={
                 "jsonrpc": "2.0",
@@ -165,16 +168,26 @@ async def list_mcp_tools(jenkins: dict) -> list[dict]:
         init.raise_for_status()
         if init.headers.get("mcp-session-id"):
             headers["Mcp-Session-Id"] = init.headers["mcp-session-id"]
-        notified = await client.post(
-            url, headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"}
+        notified = await request_with_retry(
+            client,
+            "POST",
+            url,
+            what="Jenkins MCP initialized notification",
+            headers=headers,
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
         )
         notified.raise_for_status()
 
         cursor = None
         for page in range(50):
             params = {"cursor": cursor} if cursor else {}
-            resp = await client.post(
-                url, headers=headers, json={"jsonrpc": "2.0", "id": 2 + page, "method": "tools/list", "params": params}
+            resp = await request_with_retry(
+                client,
+                "POST",
+                url,
+                what="Jenkins MCP tools/list",
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": 2 + page, "method": "tools/list", "params": params},
             )
             resp.raise_for_status()
             result = _mcp_message(resp).get("result") or {}
@@ -202,6 +215,117 @@ async def build_state(jenkins: dict, job_full_name: str, build_number: int) -> d
         resp.raise_for_status()
         data = resp.json()
     return {"building": bool(data.get("building")), "result": data.get("result")}
+
+
+_EXECUTOR_TREE = (
+    "computer[displayName,"
+    "executors[currentExecutable[url,number,timestamp]],"
+    "oneOffExecutors[currentExecutable[url,number,timestamp]]]"
+)
+_QUEUE_TREE = "items[id,blocked,buildable,stuck,why,inQueueSince,task[name,url],actions[parameters[name,value]]]"
+
+
+def job_name_from_url(base_url: str, url: str) -> str:
+    """".../job/a/job/b/42/" -> "a/b" (URL-decoded)."""
+    from urllib.parse import unquote, urlparse
+
+    path = urlparse(url).path
+    base_path = urlparse(base_url).path.rstrip("/")
+    if base_path and path.startswith(base_path):
+        path = path[len(base_path) :]
+    parts = [unquote(p) for p in path.strip("/").split("/")]
+    names = [parts[i + 1] for i in range(len(parts) - 1) if parts[i] == "job"]
+    return "/".join(names)
+
+
+async def _get_json(client: httpx.AsyncClient, url: str, what: str, headers: dict, tree: str) -> dict:
+    resp = await request_with_retry(client, "GET", url, what=what, headers=headers, params={"tree": tree})
+    resp.raise_for_status()
+    return resp.json()
+
+
+async def current_activity(jenkins: dict) -> dict:
+    """What is running on any executor (including the flyweight ones a
+    Pipeline's outer part runs on) and what is in the queue, straight from
+    the REST API: {"running": [{"job", "number", "node", "started"}],
+    "queue": [{"job", "why", "blocked", "buildable", "stuck", "since"}]}."""
+    base_url = jenkins["base_url"].rstrip("/")
+    headers = {"Authorization": _auth_header(jenkins["auth"])}
+    async with httpx.AsyncClient(verify=_verify(jenkins), timeout=30) as client:
+        computers = await _get_json(client, f"{base_url}/computer/api/json", "Jenkins API executors", headers, _EXECUTOR_TREE)
+        queue = await _get_json(client, f"{base_url}/queue/api/json", "Jenkins API queue", headers, _QUEUE_TREE)
+
+    running: dict[str, dict] = {}
+    for computer in computers.get("computer") or []:
+        for executor in (computer.get("oneOffExecutors") or []) + (computer.get("executors") or []):
+            build = (executor or {}).get("currentExecutable") or {}
+            if not build.get("url") or build["url"] in running:
+                continue
+            running[build["url"]] = {
+                "job": job_name_from_url(base_url, build["url"]),
+                "number": build.get("number"),
+                "node": computer.get("displayName"),
+                "started": build.get("timestamp"),
+            }
+    items = [
+        {
+            "job": job_name_from_url(base_url, (item.get("task") or {}).get("url", "")) or (item.get("task") or {}).get("name"),
+            "why": item.get("why"),
+            "blocked": item.get("blocked"),
+            "buildable": item.get("buildable"),
+            "stuck": item.get("stuck"),
+            "since": item.get("inQueueSince"),
+        }
+        for item in queue.get("items") or []
+    ]
+    return {"running": list(running.values()), "queue": items}
+
+
+def _parameters(actions: list | None) -> dict:
+    found: dict = {}
+    for action in actions or []:
+        for parameter in (action or {}).get("parameters") or []:
+            if "name" in parameter:
+                found[parameter["name"]] = parameter.get("value")
+    return found
+
+
+def _same_value(a, b) -> bool:
+    return str(a).strip().lower() == str(b).strip().lower()
+
+
+async def matching_builds(jenkins: dict, job_full_name: str, parameters: dict) -> list[dict]:
+    """Running builds and queue items of `job_full_name` whose parameters
+    equal every one in `parameters`: [{"where": "running" | "queued",
+    "number" | "queue_id", "parameters"}]."""
+    base_url = jenkins["base_url"].rstrip("/")
+    headers = {"Authorization": _auth_header(jenkins["auth"])}
+    target = job_url(base_url, job_full_name)
+    async with httpx.AsyncClient(verify=_verify(jenkins), timeout=30) as client:
+        job = await _get_json(
+            client,
+            f"{target}/api/json",
+            f"Jenkins API builds of {job_full_name}",
+            headers,
+            "builds[number,building,actions[parameters[name,value]]]{0,30}",
+        )
+        queue = await _get_json(client, f"{base_url}/queue/api/json", "Jenkins API queue", headers, _QUEUE_TREE)
+
+    def matches(found: dict) -> bool:
+        return all(name in found and _same_value(found[name], value) for name, value in parameters.items())
+
+    hits = []
+    for build in job.get("builds") or []:
+        found = _parameters(build.get("actions"))
+        if build.get("building") and matches(found):
+            hits.append({"where": "running", "number": build.get("number"), "parameters": found})
+    for item in queue.get("items") or []:
+        if job_name_from_url(base_url, (item.get("task") or {}).get("url", "")) != job_full_name.strip("/"):
+            continue
+        found = _parameters(item.get("actions"))
+        if matches(found):
+            hits.append({"where": "queued", "queue_id": item.get("id"), "parameters": found})
+    return hits
 
 
 async def stop_build(jenkins: dict, job_full_name: str, build_number: int) -> None:

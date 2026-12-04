@@ -26,6 +26,14 @@ tools:
     module: jenkins_agent.tools.jenkins_rest
     function: build_state
 
+  jenkins_current_activity:
+    module: jenkins_agent.tools.jenkins_rest
+    function: current_activity
+
+  jenkins_matching_builds:
+    module: jenkins_agent.tools.jenkins_rest
+    function: matching_builds
+
   jenkins_list_jobs:
     module: jenkins_agent.tools.jenkins_rest
     function: list_all_jobs
