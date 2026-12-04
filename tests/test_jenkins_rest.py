@@ -17,6 +17,7 @@ from jenkins_agent.tools.jenkins_rest import (  # noqa: E402
     list_all_jobs,
     list_mcp_tools,
     stop_build,
+    trigger_build,
 )
 
 _RealAsyncClient = httpx.AsyncClient
@@ -105,6 +106,94 @@ async def test_build_state_reads_building_and_result(monkeypatch):
     assert state == {"building": False, "result": "ABORTED"}
     assert seen[0].method == "GET"
     assert seen[0].url.path == "/job/CI_Pipelines/job/Kservectl/job/Do-Nothing/9/api/json"
+
+
+def _trigger_handler(seen, *, defined=("SLEEP_SECONDS", "MESSAGE", "SHOULD_FAIL"), job_status=200, buildable=True):
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.path
+        if path.endswith("/crumbIssuer/api/json"):
+            return httpx.Response(200, json={"crumbRequestField": "Jenkins-Crumb", "crumb": "c1"})
+        if path.endswith("/queue/item/501/api/json"):
+            return httpx.Response(200, json={"executable": {"number": 28}})
+        if request.method == "POST":
+            return httpx.Response(201, headers={"Location": "http://j/queue/item/501/"})
+        if job_status != 200:
+            return httpx.Response(job_status)
+        return httpx.Response(200, json={
+            "buildable": buildable,
+            "property": [{"parameterDefinitions": [{"name": n} for n in defined]}] if defined else [],
+        })
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_trigger_build_posts_the_parameters_once_and_reads_the_build_number(monkeypatch):
+    seen = []
+    monkeypatch.setattr("jenkins_agent.tools.jenkins_rest.httpx.AsyncClient", _mock_async_client_factory(_trigger_handler(seen)))
+
+    started = await trigger_build(_JENKINS, "CI/Kservectl/Do-Nothing", {"SLEEP_SECONDS": "600", "SHOULD_FAIL": False})
+
+    assert started == {"queue_id": 501, "build_number": 28, "queue_url": "http://j/queue/item/501/"}
+    posts = [r for r in seen if r.method == "POST"]
+    assert len(posts) == 1
+    assert posts[0].url.path == "/job/CI/job/Kservectl/job/Do-Nothing/buildWithParameters"
+    assert posts[0].headers["jenkins-crumb"] == "c1"
+    assert dict(httpx.QueryParams(posts[0].content.decode())) == {"SLEEP_SECONDS": "600", "SHOULD_FAIL": "false"}
+
+
+@pytest.mark.asyncio
+async def test_trigger_build_refuses_an_unknown_parameter_before_sending_anything(monkeypatch):
+    seen = []
+    monkeypatch.setattr("jenkins_agent.tools.jenkins_rest.httpx.AsyncClient", _mock_async_client_factory(_trigger_handler(seen)))
+
+    with pytest.raises(ValueError, match="no parameter.*ENV"):
+        await trigger_build(_JENKINS, "CI/Kservectl/Do-Nothing", {"ENV": "staging"})
+    assert not [r for r in seen if r.method == "POST"]
+
+
+@pytest.mark.asyncio
+async def test_trigger_build_refuses_a_missing_or_disabled_job(monkeypatch):
+    for kwargs, message in (({"job_status": 404}, "does not exist"), ({"buildable": False}, "not buildable")):
+        seen = []
+        monkeypatch.setattr(
+            "jenkins_agent.tools.jenkins_rest.httpx.AsyncClient", _mock_async_client_factory(_trigger_handler(seen, **kwargs))
+        )
+        with pytest.raises(ValueError, match=message):
+            await trigger_build(_JENKINS, "CI/gone", {})
+        assert not [r for r in seen if r.method == "POST"]
+
+
+@pytest.mark.asyncio
+async def test_trigger_build_uses_build_for_a_job_without_parameters(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        "jenkins_agent.tools.jenkins_rest.httpx.AsyncClient", _mock_async_client_factory(_trigger_handler(seen, defined=()))
+    )
+
+    await trigger_build(_JENKINS, "CI/plain", {})
+
+    assert [r.url.path for r in seen if r.method == "POST"] == ["/job/CI/job/plain/build"]
+
+
+@pytest.mark.asyncio
+async def test_a_trigger_post_is_never_retried(monkeypatch):
+    posts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posts.append(request)
+            return httpx.Response(503)
+        if request.url.path.endswith("/crumbIssuer/api/json"):
+            return httpx.Response(404)
+        return httpx.Response(200, json={"buildable": True, "property": []})
+
+    monkeypatch.setattr("jenkins_agent.tools.jenkins_rest.httpx.AsyncClient", _mock_async_client_factory(handler))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await trigger_build(_JENKINS, "CI/plain", {})
+    assert len(posts) == 1
 
 
 def test_job_name_from_url_decodes_nested_folders():
