@@ -13,6 +13,7 @@ no resolve_target result exists, so a plan that skips resolve_target does
 not fall back to walking folders one getJobs call at a time."""
 
 from common.capabilities_base import StepContext
+from jenkins_agent.activity import activity_facts
 from jenkins_agent.job_index import job_index_hint
 from jenkins_agent.timefmt import humanize, with_time_rule
 
@@ -34,5 +35,6 @@ async def run(ctx: StepContext) -> dict:
     )
     if not target:
         instruction += await job_index_hint(ctx)
+    instruction += await activity_facts(ctx)
     result = await opencode(ctx, with_time_rule(instruction))
     return {"findings": humanize(result["text"]), "trace": result["trace"]}

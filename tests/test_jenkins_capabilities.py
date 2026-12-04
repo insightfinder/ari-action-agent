@@ -252,6 +252,90 @@ async def test_execute_action_triggers_via_opencode_with_exact_confirmed_paramet
 
 
 @pytest.mark.asyncio
+async def test_a_trigger_is_not_sent_while_an_identical_build_runs():
+    """2026-12-04: whether execute_action noticed a running build with the
+    same parameters depended on the model; once it did and reported a
+    trigger anyway, once it started duplicate build #14."""
+    opencode = AsyncMock()
+    matching = AsyncMock(return_value=[{"where": "running", "number": 13, "parameters": {"ENV": "staging"}}])
+    params = {"action": "trigger_build", "job": "deploy/checkout-service", "parameters": {"ENV": "staging"}}
+    ctx = _ctx("execute_action", results={}, confirmed=True, params=params, tools={
+        "opencode_config": Mock(), "opencode": opencode, "jenkins_matching_builds": matching})
+
+    result = (await execute_action.run(ctx))["result"]
+
+    matching.assert_awaited_once_with(_JENKINS_CONFIG, "deploy/checkout-service", {"ENV": "staging"})
+    opencode.assert_not_awaited()
+    assert result["triggered"] is False
+    assert "build #13 (running)" in result["outcome"]
+
+
+@pytest.mark.asyncio
+async def test_a_trigger_still_goes_ahead_when_the_duplicate_check_fails():
+    opencode = AsyncMock(return_value={"text": "done", "trace": {**_STUB_TRACE, "tool_call_counts": {"jenkins_triggerBuild": 1}}})
+    params = {"action": "trigger_build", "job": "deploy/checkout-service", "parameters": {}}
+    ctx = _ctx("execute_action", results={}, confirmed=True, params=params, tools={
+        "opencode_config": Mock(), "opencode": opencode,
+        "jenkins_matching_builds": AsyncMock(side_effect=httpx.ConnectError("down"))})
+
+    result = (await execute_action.run(ctx))["result"]
+
+    assert result["triggered"] is True
+
+
+@pytest.mark.asyncio
+async def test_inspect_hands_the_live_activity_to_the_model(tmp_path):
+    activity = AsyncMock(return_value={
+        "running": [{"job": "NBC BIC Automation/NBC Stage", "number": 18397, "node": "Built-In Node", "started": 1764529380000}],
+        "queue": [{"job": "NBC BIC Automation/NBC Stage", "why": "Build #18,397 is already in progress",
+                   "blocked": True, "buildable": False, "stuck": False, "since": 1764529560000}],
+    })
+    opencode = AsyncMock(return_value={"text": "1 running", "trace": _STUB_TRACE})
+    ctx = _ctx(
+        "inspect",
+        results={"resolve_target": {"resolution": "n/a"}},
+        tools={"opencode_config": Mock(), "opencode": opencode, "jenkins_current_activity": activity},
+    )
+    ctx.workspace = str(tmp_path)
+
+    await inspect.run(ctx)
+
+    instruction = opencode.await_args.args[1]
+    assert "Running builds: 1" in instruction
+    assert "- NBC BIC Automation/NBC Stage #18397 on Built-In Node, started 2025-11-30" in instruction
+    assert "Queue items: 1" in instruction
+    assert "reason: Build #18,397 is already in progress" in instruction
+
+
+@pytest.mark.asyncio
+async def test_inspect_runs_without_the_activity_when_it_cannot_be_read(tmp_path):
+    opencode = AsyncMock(return_value={"text": "ok", "trace": _STUB_TRACE})
+    ctx = _ctx(
+        "inspect",
+        results={"resolve_target": {"resolution": "n/a"}},
+        tools={"opencode_config": Mock(), "opencode": opencode,
+               "jenkins_current_activity": AsyncMock(side_effect=httpx.ConnectError("down"))},
+    )
+    ctx.workspace = str(tmp_path)
+
+    await inspect.run(ctx)
+
+    assert "Live Jenkins activity" not in opencode.await_args.args[1]
+
+
+def test_the_new_rest_tools_are_declared():
+    import yaml
+
+    root = Path(__file__).resolve().parents[1] / "configs" / "jenkins"
+    caps = yaml.safe_load((root / "capabilities.yaml").read_text())["capabilities"]
+    tools = yaml.safe_load((root / "tools.yaml").read_text())["tools"]
+    assert "jenkins_current_activity" in caps["inspect"]["tools"]
+    assert "jenkins_matching_builds" in caps["execute_action"]["tools"]
+    assert tools["jenkins_current_activity"]["function"] == "current_activity"
+    assert tools["jenkins_matching_builds"]["function"] == "matching_builds"
+
+
+@pytest.mark.asyncio
 async def test_a_trigger_reports_whether_trigger_build_was_actually_called():
     """2026-12-04: re-validation found an identical build already running and
     did not call triggerBuild, yet the reply said the build "has been

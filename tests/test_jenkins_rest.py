@@ -9,7 +9,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from jenkins_agent.tools.jenkins_rest import (  # noqa: E402
     build_state,
+    current_activity,
+    job_name_from_url,
     job_url,
+    matching_builds,
     jobs_named_in,
     list_all_jobs,
     list_mcp_tools,
@@ -102,6 +105,76 @@ async def test_build_state_reads_building_and_result(monkeypatch):
     assert state == {"building": False, "result": "ABORTED"}
     assert seen[0].method == "GET"
     assert seen[0].url.path == "/job/CI_Pipelines/job/Kservectl/job/Do-Nothing/9/api/json"
+
+
+def test_job_name_from_url_decodes_nested_folders():
+    url = "http://jenkins.example.com:8080/job/NBC%20BIC%20Automation/job/NBC%20Stage%20(Test%20Infra)/18397/"
+    assert job_name_from_url("http://172.31.59.47:8080", url) == "NBC BIC Automation/NBC Stage (Test Infra)"
+
+
+@pytest.mark.asyncio
+async def test_current_activity_counts_flyweight_executors_once(monkeypatch):
+    """2026-12-04: two NBC builds on one-off executors were reported as
+    running by one answer and as idle executors by the next."""
+    stage = "http://j.public:8080/job/NBC%20BIC%20Automation/job/NBC%20Stage/18397/"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/computer/api/json":
+            return httpx.Response(200, json={"computer": [
+                {"displayName": "Built-In Node", "executors": [{"currentExecutable": None}],
+                 "oneOffExecutors": [{"currentExecutable": {"url": stage, "number": 18397, "timestamp": 1764529380000}}]},
+                {"displayName": "agent1", "executors": [{"currentExecutable": {"url": stage, "number": 18397}}],
+                 "oneOffExecutors": []},
+            ]})
+        return httpx.Response(200, json={"items": [{
+            "id": 7, "blocked": True, "buildable": False, "stuck": False,
+            "why": "Build #18,397 is already in progress", "inQueueSince": 1764529560000,
+            "task": {"name": "NBC Stage", "url": "http://j.public:8080/job/NBC%20BIC%20Automation/job/NBC%20Stage/"},
+        }]})
+
+    monkeypatch.setattr(
+        "jenkins_agent.tools.jenkins_rest.httpx.AsyncClient", _mock_async_client_factory(handler)
+    )
+
+    activity = await current_activity(_JENKINS)
+
+    assert activity["running"] == [
+        {"job": "NBC BIC Automation/NBC Stage", "number": 18397, "node": "Built-In Node", "started": 1764529380000}
+    ]
+    assert activity["queue"][0]["job"] == "NBC BIC Automation/NBC Stage"
+    assert activity["queue"][0]["blocked"] is True
+
+
+@pytest.mark.asyncio
+async def test_matching_builds_finds_running_and_queued_duplicates_only(monkeypatch):
+    job = "CI_Pipelines/Kservectl/Do-Nothing"
+    params = {"SLEEP_SECONDS": "600", "SHOULD_FAIL": False, "MESSAGE": "hello"}
+
+    def with_params(values):
+        return [{"_class": "hudson.model.ParametersAction",
+                 "parameters": [{"name": k, "value": v} for k, v in values.items()]}]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/queue/api/json"):
+            return httpx.Response(200, json={"items": [
+                {"id": 5, "task": {"url": "http://j/job/CI_Pipelines/job/Kservectl/job/Do-Nothing/"},
+                 "actions": with_params({"SLEEP_SECONDS": "600", "SHOULD_FAIL": "false", "MESSAGE": "hello"})},
+                {"id": 6, "task": {"url": "http://j/job/CI_Pipelines/job/Other/"},
+                 "actions": with_params(params)},
+            ]})
+        return httpx.Response(200, json={"builds": [
+            {"number": 14, "building": True, "actions": with_params(params)},
+            {"number": 13, "building": True, "actions": with_params({**params, "SLEEP_SECONDS": "30"})},
+            {"number": 12, "building": False, "actions": with_params(params)},
+        ]})
+
+    monkeypatch.setattr(
+        "jenkins_agent.tools.jenkins_rest.httpx.AsyncClient", _mock_async_client_factory(handler)
+    )
+
+    hits = await matching_builds(_JENKINS, job, params)
+
+    assert [(h["where"], h.get("number"), h.get("queue_id")) for h in hits] == [("running", 14, None), ("queued", None, 5)]
 
 
 def test_job_url_uses_jenkins_nested_job_convention():

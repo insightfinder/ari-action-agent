@@ -48,6 +48,7 @@ CLI/config behavior, not just docs):
 import asyncio
 import json
 import os
+import re
 import time
 
 import structlog
@@ -449,6 +450,32 @@ def _record_tool(parent, part: dict, state: dict, fallback_ns) -> None:
     span.end(end_time=_ns(times.get("end")) or fallback_ns)
 
 
+SLOW_CALL_SECONDS = 90.0
+_SLOW_LOG_PATTERN = re.compile(r"retry|retrying|error|overload|rate.?limit|\b(?:429|529)\b|status[=:]\s*5\d\d|timeout|timed out", re.I)
+_SECRET_PATTERN = re.compile(r"(sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|Basic\s+\S+|api[_-]?key\S*\s*[:=]\s*\S+)", re.I)
+
+
+def slow_call_log_excerpt(state_dir: str, max_lines: int = 15) -> list[str]:
+    """opencode's own log lines about retries and errors for a call that
+    took unusually long. Its log lives under the per-request state dir and is
+    deleted with the workspace, and the JSON event stream says nothing about
+    provider retries: on 2026-12-04 a resolve_target call read one file at
+    0.4 s and then produced nothing for 210 s, with no way to tell why."""
+    hits: list[str] = []
+    for root, _dirs, files in os.walk(state_dir):
+        for name in sorted(files):
+            if not name.endswith(".log"):
+                continue
+            try:
+                with open(os.path.join(root, name), encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if _SLOW_LOG_PATTERN.search(line):
+                            hits.append(_SECRET_PATTERN.sub("[redacted]", line.strip())[:300])
+            except OSError:
+                continue
+    return hits[-max_lines:]
+
+
 def opencode_config_home(workspace: str) -> str:
     return os.path.join(workspace, ".opencode-state", "config")
 
@@ -561,6 +588,15 @@ async def run_opencode(
     wall_elapsed = time.monotonic() - start
     result = _parse_events(stdout)
     result["trace"] = _build_trace(result["raw_events"], wall_elapsed)
+    if wall_elapsed >= SLOW_CALL_SECONDS:
+        logger.warning(
+            "opencode_slow_call",
+            request_id=ctx.request_id,
+            capability=ctx.capability,
+            agent=agent,
+            elapsed_s=round(wall_elapsed, 2),
+            opencode_log=slow_call_log_excerpt(opencode_state_dir),
+        )
     logger.info(
         "opencode_call",
         request_id=ctx.request_id,

@@ -24,7 +24,11 @@ build is far worse than surfacing the timeout to the user.
 
 from datetime import datetime, timezone
 
+import structlog
+
 from common.capabilities_base import StepContext
+
+logger = structlog.get_logger()
 
 _MAX_PROPOSAL_AGE_SECONDS = 30 * 60  # "yes" long after the discussion moved on re-proposes, doesn't fire
 
@@ -110,6 +114,26 @@ async def run(ctx: StepContext) -> dict:
         }
 
     if confirmed["action"] == "trigger_build":
+        try:
+            duplicates = await ctx.tool("jenkins_matching_builds")(jenkins, confirmed["job"], confirmed["parameters"])
+        except Exception as exc:
+            logger.warning("jenkins_duplicate_check_failed", request_id=ctx.request_id, error=f"{type(exc).__name__}: {exc}")
+            duplicates = []
+        if duplicates:
+            where = ", ".join(
+                f"build #{d['number']} (running)" if d["where"] == "running" else f"queue item {d['queue_id']} (queued)"
+                for d in duplicates
+            )
+            return {
+                "result": {
+                    "action": "trigger_build",
+                    "job": confirmed["job"],
+                    "parameters": confirmed["parameters"],
+                    "triggered": False,
+                    "outcome": f"triggerBuild was NOT called, so no build was started: {where} already has exactly "
+                    "these parameters. Stop it first or change a parameter to run another one.",
+                }
+            }
         write_config = ctx.tool("opencode_config")
         opencode = ctx.tool("opencode")
         write_config(ctx.workspace, ctx.config["llm"], jenkins)
