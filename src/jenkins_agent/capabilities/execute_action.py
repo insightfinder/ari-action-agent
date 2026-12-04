@@ -22,13 +22,19 @@ capability's `retry.max_attempts: 1` in configs/jenkins/capabilities.yaml)
 build is far worse than surfacing the timeout to the user.
 """
 
+import asyncio
 from datetime import datetime, timezone
 
 import structlog
 
 from common.capabilities_base import StepContext
+from common.opencode_runtime import OpencodeStalled
 
 logger = structlog.get_logger()
+
+# How long to let a trigger that may have been sent just before a stalled
+# opencode was killed show up in the Jenkins queue before looking for it.
+LANDING_WAIT_SECONDS = 5.0
 
 _MAX_PROPOSAL_AGE_SECONDS = 30 * 60  # "yes" long after the discussion moved on re-proposes, doesn't fire
 
@@ -144,7 +150,34 @@ async def run(ctx: StepContext) -> dict:
             "then trigger exactly this build — do not change any parameter from what's "
             f"given here.\n\nJob: {confirmed['job']}\nParameters: {confirmed['parameters']}"
         )
-        result = await opencode(ctx, instruction)
+        result = None
+        for attempt in (1, 2):
+            try:
+                result = await opencode(ctx, instruction)
+                break
+            except OpencodeStalled as exc:
+                landed = await _trigger_landed(ctx, jenkins, confirmed)
+                logger.warning(
+                    "jenkins_trigger_stalled",
+                    request_id=ctx.request_id,
+                    attempt=attempt,
+                    landed=bool(landed),
+                    reason=str(exc),
+                )
+                if landed:
+                    return _stalled_but_landed(confirmed, landed)
+        if result is None:
+            return {
+                "result": {
+                    "action": "trigger_build",
+                    "job": confirmed["job"],
+                    "parameters": confirmed["parameters"],
+                    "triggered": False,
+                    "outcome": "triggerBuild was NOT called: the agent stalled twice before reaching it, and Jenkins "
+                    "shows no running or queued build with these parameters, so no build was started. "
+                    "Ask for the build again.",
+                }
+            }
         triggered = bool(result["trace"].get("tool_call_counts", {}).get("jenkins_triggerBuild"))
         outcome = (
             "triggerBuild was called."
@@ -164,3 +197,36 @@ async def run(ctx: StepContext) -> dict:
         }
 
     raise RuntimeError(f"execute_action: unknown confirmed action {confirmed['action']!r}")
+
+
+async def _trigger_landed(ctx: StepContext, jenkins: dict, confirmed: dict) -> list[dict]:
+    """After opencode was killed for stalling: did its trigger reach Jenkins
+    anyway? The duplicate check before opencode found no build with these
+    parameters, so any match now is this request's own trigger. A REST
+    failure here is raised, not guessed: the outcome is then unknown and is
+    reported that way rather than risking a second trigger."""
+    await asyncio.sleep(LANDING_WAIT_SECONDS)
+    try:
+        return await ctx.tool("jenkins_matching_builds")(jenkins, confirmed["job"], confirmed["parameters"])
+    except Exception as exc:
+        raise RuntimeError(
+            "execute_action: the agent stalled during the trigger and Jenkins could not be checked afterwards "
+            f"({type(exc).__name__}: {exc}); whether a build was started is unknown, check Jenkins before retrying"
+        ) from exc
+
+
+def _stalled_but_landed(confirmed: dict, landed: list[dict]) -> dict:
+    where = ", ".join(
+        f"build #{d['number']} (running)" if d["where"] == "running" else f"queue item {d['queue_id']} (queued)"
+        for d in landed
+    )
+    return {
+        "result": {
+            "action": "trigger_build",
+            "job": confirmed["job"],
+            "parameters": confirmed["parameters"],
+            "triggered": True,
+            "outcome": f"The trigger reached Jenkins ({where}); the agent stalled afterwards and was stopped, "
+            "and it was not sent again.",
+        }
+    }

@@ -47,8 +47,9 @@ READ_ONLY_AGENTS = frozenset({"ari-jenkins-read"})
 # A read step that prints no opencode event for this long is killed and run
 # once more in a fresh session (see common.opencode_runtime's
 # _collect_with_idle_limit for why). Healthy steps print an event every few
-# seconds; the stalls seen on 2026-12-04 lasted 210-285 s. Never applied to
-# ari-jenkins-act: a mutation is not repeated.
+# seconds; the stalls seen on 2026-12-04 lasted 210-285 s. ari-jenkins-act
+# gets the same limit but is never rerun here: execute_action first checks
+# Jenkins for the build the stalled run may already have started.
 READ_IDLE_SECONDS = float(os.getenv("JENKINS_OPENCODE_IDLE_SECONDS", "90"))
 
 
@@ -231,7 +232,10 @@ async def run_opencode(ctx, instruction: str, *, continue_session: bool | None =
                 idle_seconds=READ_IDLE_SECONDS,
             )
     else:
-        result = await _run_opencode(ctx, instruction, agent, continue_session=continue_session, extra_env=env or None)
+        result = await _run_opencode(
+            ctx, instruction, agent, continue_session=continue_session, extra_env=env or None,
+            idle_seconds=READ_IDLE_SECONDS,
+        )
     if config_path.exists():
         called = forbidden_calls(config_path, agent, result.get("trace", {}).get("tool_call_counts", {}))
         if called:
