@@ -876,6 +876,68 @@ async def test_the_index_hint_gives_the_per_folder_job_counts(tmp_path):
     assert "(top level): 1, CI_Pipelines: 2." in opencode.await_args.args[1]
 
 
+@pytest.mark.asyncio
+async def test_the_index_hint_lists_jobs_whose_latest_build_did_not_succeed(tmp_path):
+    """2026-12-04: "which jobs failed recently?" took 50+ tool calls and 5
+    minutes, pushed opencode to 2 GB, and named 7 jobs once and 2 the next
+    time. The latest result of every job now comes with the index."""
+    day = 1796300000000
+    index = [
+        {"full_name": "CI", "name": "CI", "kind": "Folder", "container": True},
+        {"full_name": "CI/a", "name": "a", "kind": "WorkflowJob", "container": False,
+         "last_number": 70, "last_result": "FAILURE", "last_time": day},
+        {"full_name": "CI/b", "name": "b", "kind": "WorkflowJob", "container": False,
+         "last_number": 9, "last_result": "SUCCESS", "last_time": day},
+        {"full_name": "CI/c", "name": "c", "kind": "WorkflowJob", "container": False,
+         "last_number": 1690, "last_result": "ABORTED", "last_time": day + 3600000},
+        {"full_name": "CI/d", "name": "d", "kind": "WorkflowJob", "container": False,
+         "last_number": None, "last_result": None, "last_time": None},
+    ]
+    opencode = AsyncMock(return_value={"text": "ok", "trace": _STUB_TRACE})
+    ctx = _ctx(
+        "inspect",
+        results={},
+        tools={
+            "opencode_config": Mock(),
+            "opencode": opencode,
+            "jenkins_list_jobs": AsyncMock(return_value=index),
+            "jenkins_jobs_named_in": jenkins_rest.jobs_named_in,
+        },
+    )
+    ctx.workspace = str(tmp_path)
+    ctx.prompt = "Which Jenkins jobs failed recently?"
+
+    await inspect.run(ctx)
+
+    instruction = opencode.await_args.args[1]
+    assert "1 SUCCESS, 2 not SUCCESS, 1 with no completed build" in instruction
+    assert instruction.index("- CI/c #1690: ABORTED") < instruction.index("- CI/a #70: FAILURE")
+    assert "CI/b #9" not in instruction
+
+
+@pytest.mark.asyncio
+async def test_list_all_jobs_records_the_latest_completed_build(monkeypatch):
+    real = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "lastCompletedBuild[number,result,timestamp]" in request.url.params["tree"]
+        return httpx.Response(200, json={"jobs": [
+            {"name": "a", "fullName": "a", "_class": "x.WorkflowJob",
+             "lastCompletedBuild": {"number": 3, "result": "FAILURE", "timestamp": 5}},
+            {"name": "b", "fullName": "b", "_class": "x.WorkflowJob", "lastCompletedBuild": None},
+        ]})
+
+    monkeypatch.setattr(
+        "jenkins_agent.tools.jenkins_rest.httpx.AsyncClient",
+        lambda **kw: real(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    jobs = await jenkins_rest.list_all_jobs(_JENKINS_CONFIG)
+
+    assert (jobs[0]["last_number"], jobs[0]["last_result"], jobs[0]["last_time"]) == (3, "FAILURE", 5)
+    assert jobs[1]["last_result"] is None
+
+
 def test_the_planner_is_told_to_look_up_jenkins_and_to_refuse_other_changes():
     """2026-12-03/04: "Which Jenkins jobs failed recently?" got a respond-only
     plan that said the agent had no Jenkins access, and "Delete the job ..."
