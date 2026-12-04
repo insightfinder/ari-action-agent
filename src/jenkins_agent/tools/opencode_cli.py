@@ -18,12 +18,13 @@ agent.
 """
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 import structlog
 
-from common.opencode_runtime import merge_traces, run_opencode as _run_opencode  # noqa: F401  (re-exported)
+from common.opencode_runtime import OpencodeStalled, merge_traces, run_opencode as _run_opencode  # noqa: F401  (re-exported)
 from jenkins_agent.tools import jenkins_rest
 
 logger = structlog.get_logger()
@@ -39,6 +40,16 @@ CAPABILITY_AGENTS = {
     "propose_action": "ari-jenkins-read",
     "execute_action": "ari-jenkins-act",
 }
+
+
+READ_ONLY_AGENTS = frozenset({"ari-jenkins-read"})
+
+# A read step that prints no opencode event for this long is killed and run
+# once more in a fresh session (see common.opencode_runtime's
+# _collect_with_idle_limit for why). Healthy steps print an event every few
+# seconds; the stalls seen on 2026-12-04 lasted 210-285 s. Never applied to
+# ari-jenkins-act: a mutation is not repeated.
+READ_IDLE_SECONDS = float(os.getenv("JENKINS_OPENCODE_IDLE_SECONDS", "90"))
 
 
 def _no_delegation_tools() -> dict[str, bool]:
@@ -207,7 +218,20 @@ async def run_opencode(ctx, instruction: str, *, continue_session: bool | None =
     if config_path.exists():
         await _deny_live_unmarked_tools(ctx, config_path)
     env = tls_env(ctx.config["jenkins"], ctx.repo_dir)
-    result = await _run_opencode(ctx, instruction, agent, continue_session=continue_session, extra_env=env or None)
+    if agent in READ_ONLY_AGENTS:
+        try:
+            result = await _run_opencode(
+                ctx, instruction, agent, continue_session=continue_session, extra_env=env or None,
+                idle_seconds=READ_IDLE_SECONDS,
+            )
+        except OpencodeStalled as exc:
+            logger.warning("jenkins_opencode_rerun", request_id=ctx.request_id, capability=ctx.capability, reason=str(exc))
+            result = await _run_opencode(
+                ctx, instruction, agent, continue_session=False, extra_env=env or None,
+                idle_seconds=READ_IDLE_SECONDS,
+            )
+    else:
+        result = await _run_opencode(ctx, instruction, agent, continue_session=continue_session, extra_env=env or None)
     if config_path.exists():
         called = forbidden_calls(config_path, agent, result.get("trace", {}).get("tool_call_counts", {}))
         if called:

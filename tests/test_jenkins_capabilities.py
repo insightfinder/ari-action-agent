@@ -685,6 +685,60 @@ async def test_execute_action_may_still_trigger_a_build(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_stalled_read_step_is_rerun_once_in_a_fresh_session(tmp_path, monkeypatch):
+    """2026-12-04: read steps intermittently went silent for 210-285 s."""
+    _write(tmp_path)
+    calls = []
+
+    async def fake_run(ctx, instruction, agent, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise opencode_cli.OpencodeStalled("printed nothing for 90s")
+        return {"text": "found", "trace": {"tool_call_counts": {"jenkins_getJob": 1}}}
+
+    monkeypatch.setattr(opencode_cli.jenkins_rest, "list_mcp_tools", AsyncMock(return_value=_LIVE_TOOLS))
+    monkeypatch.setattr(opencode_cli, "_run_opencode", fake_run)
+
+    result = await opencode_cli.run_opencode(_opencode_ctx(tmp_path, "propose_action"), "propose", continue_session=True)
+
+    assert result["text"] == "found"
+    assert [c["continue_session"] for c in calls] == [True, False]
+    assert all(c["idle_seconds"] == opencode_cli.READ_IDLE_SECONDS for c in calls)
+
+
+@pytest.mark.asyncio
+async def test_a_read_step_that_stalls_twice_fails(tmp_path, monkeypatch):
+    _write(tmp_path)
+
+    async def fake_run(ctx, instruction, agent, **kwargs):
+        raise opencode_cli.OpencodeStalled("printed nothing for 90s")
+
+    monkeypatch.setattr(opencode_cli.jenkins_rest, "list_mcp_tools", AsyncMock(return_value=_LIVE_TOOLS))
+    monkeypatch.setattr(opencode_cli, "_run_opencode", fake_run)
+
+    with pytest.raises(opencode_cli.OpencodeStalled):
+        await opencode_cli.run_opencode(_opencode_ctx(tmp_path, "resolve_target"), "find it")
+
+
+@pytest.mark.asyncio
+async def test_execute_action_gets_no_idle_limit_and_no_rerun(tmp_path, monkeypatch):
+    _write(tmp_path)
+    calls = []
+
+    async def fake_run(ctx, instruction, agent, **kwargs):
+        calls.append(kwargs)
+        raise opencode_cli.OpencodeStalled("should not happen")
+
+    monkeypatch.setattr(opencode_cli.jenkins_rest, "list_mcp_tools", AsyncMock(return_value=_LIVE_TOOLS))
+    monkeypatch.setattr(opencode_cli, "_run_opencode", fake_run)
+
+    with pytest.raises(opencode_cli.OpencodeStalled):
+        await opencode_cli.run_opencode(_opencode_ctx(tmp_path, "execute_action"), "trigger")
+    assert len(calls) == 1
+    assert "idle_seconds" not in calls[0]
+
+
+@pytest.mark.asyncio
 async def test_when_the_live_tool_list_fails_the_static_denies_still_hold(tmp_path, monkeypatch):
     _write(tmp_path)
 
