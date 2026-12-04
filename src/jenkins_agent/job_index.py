@@ -10,6 +10,7 @@ sent a request straight to inspect without resolve_target, inspect spent
 374 s on 49 getJobs calls."""
 
 import os
+from collections import Counter
 
 import structlog
 
@@ -49,6 +50,11 @@ async def job_index_hint(ctx: StepContext) -> str:
     )
 
     folders = sum(1 for job in index if job.get("container"))
+    per_top = Counter(
+        job["full_name"].split("/", 1)[0] if "/" in job["full_name"] else "(top level)"
+        for job in index
+        if not job.get("container")
+    )
     hint = (
         f"\n\nA complete list of everything this account can see, {len(index)} entries ("
         f"{len(index) - folders} jobs and {folders} folders or other containers), one full name "
@@ -57,6 +63,10 @@ async def job_index_hint(ctx: StepContext) -> str:
         "equal the sum of its parts. "
         "Search it with grep (case-insensitive) to find a job by name before walking folders with "
         "getJobs, and only say a job does not exist after that file has no match."
+        "\nJobs per top-level folder, counted from that list (use these numbers rather than counting "
+        "yourself): "
+        + ", ".join(f"{name}: {count}" for name, count in sorted(per_top.items()))
+        + "."
     )
     if matches:
         hint += "\nJobs whose names appear in the request:\n" + "\n".join(
