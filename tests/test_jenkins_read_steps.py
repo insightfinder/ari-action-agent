@@ -192,6 +192,29 @@ async def test_a_trigger_proposal_gets_every_default_and_the_asked_values():
 
 
 @pytest.mark.asyncio
+async def test_no_trigger_is_proposed_while_an_identical_build_runs():
+    """2026-12-04: a second identical trigger was proposed and approved, and
+    only then reported as not started."""
+    ctx = _propose('{"action": "trigger_build", "parameters": {"SLEEP_SECONDS": "600"}}')
+    matching = AsyncMock(return_value=[{"where": "running", "number": 36, "parameters": {}}])
+    ctx.tools["jenkins_matching_builds"] = matching
+
+    result = await propose_action.run(ctx)
+
+    assert result["pending_action"] is None and result["requires_approval"] is False
+    assert "build #36 is running" in result["outcome"] and "SLEEP_SECONDS=600" in result["outcome"]
+    assert matching.await_args.args[2] == {"SLEEP_SECONDS": "600", "MESSAGE": "hello", "SHOULD_FAIL": False, "MODE": "fast"}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_duplicate_check_still_proposes():
+    ctx = _propose('{"action": "trigger_build", "parameters": {}}')
+    ctx.tools["jenkins_matching_builds"] = AsyncMock(side_effect=httpx.ConnectError("down"))
+
+    assert (await propose_action.run(ctx))["pending_action"]["action"] == "trigger_build"
+
+
+@pytest.mark.asyncio
 async def test_a_trigger_proposal_with_an_unknown_parameter_is_refused():
     ctx = _propose('{"action": "trigger_build", "parameters": {"ENV": "prod"}}')
     with pytest.raises(RuntimeError, match="no parameter.*ENV"):

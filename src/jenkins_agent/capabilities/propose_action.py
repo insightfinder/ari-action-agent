@@ -35,6 +35,17 @@ def _fail(message: str) -> RuntimeError:
     return RuntimeError(f"propose_action: {message}")
 
 
+async def _identical_builds(ctx: StepContext, job: str, parameters: dict) -> list[dict]:
+    """A running or queued build with these exact parameters. On 2026-12-04 a
+    second identical trigger was proposed and approved, and only then
+    reported as not started; checking here spares the approval. Best
+    effort: execute_action checks again before it sends anything."""
+    try:
+        return await ctx.tool("jenkins_matching_builds")(ctx.config["jenkins"], job, parameters)
+    except Exception:
+        return []
+
+
 async def run(ctx: StepContext) -> dict:
     resolved = ctx.results.get("resolve_target") or {}
     job = resolved.get("job")
@@ -72,6 +83,19 @@ async def run(ctx: StepContext) -> dict:
                 parameters[name] = value
         if detail.get("buildable") is False:
             raise _fail(f"{job} is disabled or not buildable")
+        duplicates = await _identical_builds(ctx, job, parameters)
+        if duplicates:
+            where = ", ".join(
+                f"build #{d['number']} is running" if d["where"] == "running" else f"queue item {d['queue_id']} is waiting"
+                for d in duplicates
+            )
+            return {
+                "pending_action": None,
+                "requires_approval": False,
+                "outcome": f"Nothing was proposed: {where} with exactly these parameters "
+                f"({', '.join(f'{k}={v}' for k, v in parameters.items())}). Stop it first or change a parameter "
+                "to run another one.",
+            }
     elif action == "stop_build":
         build_number = proposal.get("build_number") or resolved.get("build_number")
         if build_number is None and len(running) == 1:
