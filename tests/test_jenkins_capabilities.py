@@ -232,23 +232,89 @@ async def test_execute_action_refuses_a_stale_confirmed_action():
         await execute_action.run(ctx)
 
 
+_TRIGGER = {"action": "trigger_build", "job": "deploy/checkout-service", "parameters": {"ENV": "staging"}}
+
+
+def _trigger_ctx(trigger, matching=None, opencode=None):
+    tools = {"jenkins_trigger_build": trigger, "jenkins_matching_builds": matching or AsyncMock(return_value=[])}
+    if opencode is not None:
+        tools["opencode"] = opencode
+    return _ctx("execute_action", results={}, confirmed=True, params=dict(_TRIGGER), tools=tools)
+
+
+@pytest.fixture
+def _no_landing_wait(monkeypatch):
+    monkeypatch.setattr(execute_action, "LANDING_WAIT_SECONDS", 0)
+
+
 @pytest.mark.asyncio
-async def test_execute_action_triggers_via_opencode_with_exact_confirmed_parameters():
-    opencode = AsyncMock(return_value={"text": "triggered", "trace": _STUB_TRACE})
-    ctx = _ctx(
-        "execute_action",
-        results={},
-        tools={"opencode_config": Mock(), "opencode": opencode},
-        params={"action": "trigger_build", "job": "deploy/checkout-service", "parameters": {"ENV": "staging"}},
-        confirmed=True,
-    )
+async def test_execute_action_triggers_over_rest_with_exactly_the_confirmed_parameters():
+    """2026-12-04: the opencode run that used to send the trigger stalled for
+    minutes before calling triggerBuild; once a proposal is approved there is
+    nothing left for a model to decide."""
+    trigger = AsyncMock(return_value={"queue_id": 501, "build_number": 28, "queue_url": "http://j/queue/item/501/"})
+    opencode = AsyncMock()
 
-    result = await execute_action.run(ctx)
+    result = (await execute_action.run(_trigger_ctx(trigger, opencode=opencode)))["result"]
 
-    instruction = opencode.await_args.args[1]
-    assert "deploy/checkout-service" in instruction
-    assert "ENV" in instruction and "staging" in instruction
-    assert result["result"]["action"] == "trigger_build"
+    trigger.assert_awaited_once_with(_JENKINS_CONFIG, "deploy/checkout-service", {"ENV": "staging"})
+    opencode.assert_not_awaited()
+    assert result["triggered"] is True
+    assert result["build_number"] == 28
+    assert "Build #28 was started" in result["outcome"]
+
+
+@pytest.mark.asyncio
+async def test_a_trigger_still_in_the_queue_says_so():
+    trigger = AsyncMock(return_value={"queue_id": 501, "build_number": None, "queue_url": "http://j/queue/item/501/"})
+
+    result = (await execute_action.run(_trigger_ctx(trigger)))["result"]
+
+    assert result["triggered"] is True
+    assert "queue item 501" in result["outcome"] and "had not started yet" in result["outcome"]
+
+
+@pytest.mark.asyncio
+async def test_a_trigger_jenkins_rejects_before_sending_starts_nothing():
+    trigger = AsyncMock(side_effect=ValueError("Jenkins job 'deploy/checkout-service' has no parameter(s) ENV"))
+
+    result = (await execute_action.run(_trigger_ctx(trigger)))["result"]
+
+    assert result["triggered"] is False
+    assert "No build was started" in result["outcome"] and "has no parameter(s) ENV" in result["outcome"]
+
+
+@pytest.mark.asyncio
+async def test_a_trigger_whose_response_was_lost_is_checked_and_not_resent(_no_landing_wait):
+    trigger = AsyncMock(side_effect=RuntimeError("Jenkins API trigger failed after 1 attempt(s): ReadTimeout"))
+    matching = AsyncMock(side_effect=[[], [{"where": "queued", "queue_id": 77, "parameters": {"ENV": "staging"}}]])
+
+    result = (await execute_action.run(_trigger_ctx(trigger, matching)))["result"]
+
+    assert trigger.await_count == 1
+    assert result["triggered"] is True
+    assert "queue item 77 (queued)" in result["outcome"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_trigger_that_did_not_land_reports_nothing_started(_no_landing_wait):
+    trigger = AsyncMock(side_effect=RuntimeError("Jenkins API trigger failed after 1 attempt(s): ConnectError"))
+
+    result = (await execute_action.run(_trigger_ctx(trigger)))["result"]
+
+    assert trigger.await_count == 1
+    assert result["triggered"] is False
+    assert "No build was started" in result["outcome"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_trigger_that_cannot_be_checked_is_reported_as_unknown(_no_landing_wait):
+    trigger = AsyncMock(side_effect=RuntimeError("Jenkins API trigger failed after 1 attempt(s): ReadTimeout"))
+    matching = AsyncMock(side_effect=[[], httpx.ConnectError("down")])
+
+    with pytest.raises(RuntimeError, match="unknown"):
+        await execute_action.run(_trigger_ctx(trigger, matching))
+    assert trigger.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -256,29 +322,22 @@ async def test_a_trigger_is_not_sent_while_an_identical_build_runs():
     """2026-12-04: whether execute_action noticed a running build with the
     same parameters depended on the model; once it did and reported a
     trigger anyway, once it started duplicate build #14."""
-    opencode = AsyncMock()
+    trigger = AsyncMock()
     matching = AsyncMock(return_value=[{"where": "running", "number": 13, "parameters": {"ENV": "staging"}}])
-    params = {"action": "trigger_build", "job": "deploy/checkout-service", "parameters": {"ENV": "staging"}}
-    ctx = _ctx("execute_action", results={}, confirmed=True, params=params, tools={
-        "opencode_config": Mock(), "opencode": opencode, "jenkins_matching_builds": matching})
 
-    result = (await execute_action.run(ctx))["result"]
+    result = (await execute_action.run(_trigger_ctx(trigger, matching)))["result"]
 
     matching.assert_awaited_once_with(_JENKINS_CONFIG, "deploy/checkout-service", {"ENV": "staging"})
-    opencode.assert_not_awaited()
+    trigger.assert_not_awaited()
     assert result["triggered"] is False
     assert "build #13 (running)" in result["outcome"]
 
 
 @pytest.mark.asyncio
 async def test_a_trigger_still_goes_ahead_when_the_duplicate_check_fails():
-    opencode = AsyncMock(return_value={"text": "done", "trace": {**_STUB_TRACE, "tool_call_counts": {"jenkins_triggerBuild": 1}}})
-    params = {"action": "trigger_build", "job": "deploy/checkout-service", "parameters": {}}
-    ctx = _ctx("execute_action", results={}, confirmed=True, params=params, tools={
-        "opencode_config": Mock(), "opencode": opencode,
-        "jenkins_matching_builds": AsyncMock(side_effect=httpx.ConnectError("down"))})
+    trigger = AsyncMock(return_value={"queue_id": 1, "build_number": 2, "queue_url": ""})
 
-    result = (await execute_action.run(ctx))["result"]
+    result = (await execute_action.run(_trigger_ctx(trigger, AsyncMock(side_effect=httpx.ConnectError("down")))))["result"]
 
     assert result["triggered"] is True
 
@@ -336,46 +395,23 @@ def test_the_new_rest_tools_are_declared():
 
 
 @pytest.mark.asyncio
-async def test_a_trigger_reports_whether_trigger_build_was_actually_called():
-    """2026-12-04: re-validation found an identical build already running and
-    did not call triggerBuild, yet the reply said the build "has been
-    triggered successfully"."""
-    params = {"action": "trigger_build", "job": "deploy/checkout-service", "parameters": {"ENV": "staging"}}
-    called = {**_STUB_TRACE, "tool_call_counts": {"jenkins_getJob": 1, "jenkins_triggerBuild": 1}}
-    skipped = {**_STUB_TRACE, "tool_call_counts": {"jenkins_getJob": 1, "jenkins_getBuild": 1}}
-
-    ctx = _ctx("execute_action", results={}, confirmed=True, params=params, tools={
-        "opencode_config": Mock(), "opencode": AsyncMock(return_value={"text": "done", "trace": called})})
-    assert (await execute_action.run(ctx))["result"]["triggered"] is True
-
-    ctx = _ctx("execute_action", results={}, confirmed=True, params=params, tools={
-        "opencode_config": Mock(),
-        "opencode": AsyncMock(return_value={"text": "Build #10 with the same parameters is already running.", "trace": skipped}),
-    })
-    result = (await execute_action.run(ctx))["result"]
-    assert result["triggered"] is False
-    assert "NOT called" in result["outcome"]
-    assert "already running" in result["outcome"]
-
-
-@pytest.mark.asyncio
 async def test_execute_action_refuses_trigger_build_without_the_structural_confirmed_flag():
     # The hard gate: even fully well-formed params (as if the planner had
     # somehow reconstructed them from a conversational "yes") must not be
     # enough on their own -- ctx.confirmed is what execute_action actually
     # checks, and the planner's own JSON output has no way to set it.
-    opencode = AsyncMock(return_value={"text": "triggered", "trace": _STUB_TRACE})
+    trigger = AsyncMock()
     ctx = _ctx(
         "execute_action",
         results={},
-        tools={"opencode_config": Mock(), "opencode": opencode},
+        tools={"jenkins_trigger_build": trigger, "jenkins_matching_builds": AsyncMock(return_value=[])},
         params={"action": "trigger_build", "job": "deploy/checkout-service", "parameters": {"ENV": "staging"}},
         confirmed=False,
     )
 
     with pytest.raises(RuntimeError, match="requires the structured confirm_pending_action"):
         await execute_action.run(ctx)
-    opencode.assert_not_awaited()
+    trigger.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -468,7 +504,8 @@ async def test_no_mutating_action_can_run_on_params_alone():
         {"action": "trigger_build", "job": "deploy/checkout-service", "parameters": {"ENV": "staging"}},
         {"action": "stop_build", "job": "deploy/checkout-service", "build_number": 42},
     ):
-        tools = {"opencode_config": Mock(), "opencode": AsyncMock(), "jenkins_stop_build": AsyncMock()}
+        tools = {"jenkins_trigger_build": AsyncMock(), "jenkins_stop_build": AsyncMock(),
+                 "jenkins_matching_builds": AsyncMock(return_value=[]), "jenkins_build_state": AsyncMock()}
         ctx = _ctx("execute_action", results={}, tools=tools, params=params, confirmed=False)
         with pytest.raises(RuntimeError, match="requires the structured confirm_pending_action"):
             await execute_action.run(ctx)
@@ -736,64 +773,6 @@ async def test_execute_action_gets_the_idle_limit_but_no_rerun_in_the_wrapper(tm
         await opencode_cli.run_opencode(_opencode_ctx(tmp_path, "execute_action"), "trigger")
     assert len(calls) == 1
     assert calls[0]["idle_seconds"] == opencode_cli.READ_IDLE_SECONDS
-
-
-def _trigger_ctx(opencode, matching):
-    params = {"action": "trigger_build", "job": "deploy/checkout-service", "parameters": {"ENV": "staging"}}
-    return _ctx("execute_action", results={}, confirmed=True, params=params, tools={
-        "opencode_config": Mock(), "opencode": opencode, "jenkins_matching_builds": matching})
-
-
-@pytest.fixture
-def _no_landing_wait(monkeypatch):
-    monkeypatch.setattr(execute_action, "LANDING_WAIT_SECONDS", 0)
-
-
-@pytest.mark.asyncio
-async def test_a_stalled_trigger_that_reached_jenkins_is_not_sent_again(_no_landing_wait):
-    """2026-12-04: execute_action sat 226 s before calling triggerBuild."""
-    opencode = AsyncMock(side_effect=opencode_cli.OpencodeStalled("printed nothing for 90s"))
-    matching = AsyncMock(side_effect=[[], [{"where": "queued", "queue_id": 77, "parameters": {"ENV": "staging"}}]])
-
-    result = (await execute_action.run(_trigger_ctx(opencode, matching)))["result"]
-
-    assert opencode.await_count == 1
-    assert result["triggered"] is True
-    assert "queue item 77 (queued)" in result["outcome"] and "not sent again" in result["outcome"]
-
-
-@pytest.mark.asyncio
-async def test_a_stalled_trigger_that_never_reached_jenkins_is_run_once_more(_no_landing_wait):
-    done = {"text": "triggered", "trace": {**_STUB_TRACE, "tool_call_counts": {"jenkins_triggerBuild": 1}}}
-    opencode = AsyncMock(side_effect=[opencode_cli.OpencodeStalled("printed nothing for 90s"), done])
-    matching = AsyncMock(return_value=[])
-
-    result = (await execute_action.run(_trigger_ctx(opencode, matching)))["result"]
-
-    assert opencode.await_count == 2
-    assert result["triggered"] is True
-
-
-@pytest.mark.asyncio
-async def test_a_trigger_that_stalls_twice_without_landing_reports_nothing_started(_no_landing_wait):
-    opencode = AsyncMock(side_effect=opencode_cli.OpencodeStalled("printed nothing for 90s"))
-    matching = AsyncMock(return_value=[])
-
-    result = (await execute_action.run(_trigger_ctx(opencode, matching)))["result"]
-
-    assert opencode.await_count == 2
-    assert result["triggered"] is False
-    assert "stalled twice" in result["outcome"]
-
-
-@pytest.mark.asyncio
-async def test_a_stalled_trigger_whose_outcome_cannot_be_checked_is_not_retried(_no_landing_wait):
-    opencode = AsyncMock(side_effect=opencode_cli.OpencodeStalled("printed nothing for 90s"))
-    matching = AsyncMock(side_effect=[[], httpx.ConnectError("down")])
-
-    with pytest.raises(RuntimeError, match="unknown"):
-        await execute_action.run(_trigger_ctx(opencode, matching))
-    assert opencode.await_count == 1
 
 
 @pytest.mark.asyncio

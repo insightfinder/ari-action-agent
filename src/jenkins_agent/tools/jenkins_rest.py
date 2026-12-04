@@ -332,6 +332,93 @@ async def matching_builds(jenkins: dict, job_full_name: str, parameters: dict) -
     return hits
 
 
+def _parameter_text(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+async def trigger_build(jenkins: dict, job_full_name: str, parameters: dict, wait_seconds: float = 30.0) -> dict:
+    """Starts one build of `job_full_name` with exactly `parameters`, over
+    REST: {"queue_id", "build_number" (None if it has not left the queue
+    within `wait_seconds`), "queue_url"}.
+
+    Raises ValueError, before sending anything, when the job does not exist,
+    is not buildable, or a parameter name is not one the job defines. The
+    POST itself is sent once and never retried: a lost response may still
+    have queued a build, and a second one would start a duplicate."""
+    base_url = jenkins["base_url"].rstrip("/")
+    headers = {"Authorization": _auth_header(jenkins["auth"])}
+    target = job_url(base_url, job_full_name)
+    async with httpx.AsyncClient(verify=_verify(jenkins), timeout=30) as client:
+        job = await request_with_retry(
+            client,
+            "GET",
+            f"{target}/api/json",
+            what=f"Jenkins API definition of {job_full_name}",
+            headers=headers,
+            params={"tree": "buildable,property[parameterDefinitions[name]]"},
+        )
+        if job.status_code == 404:
+            raise ValueError(f"Jenkins job {job_full_name!r} does not exist")
+        job.raise_for_status()
+        info = job.json()
+        if info.get("buildable") is False:
+            raise ValueError(f"Jenkins job {job_full_name!r} is disabled or not buildable")
+        defined = {
+            d.get("name")
+            for prop in info.get("property") or []
+            for d in (prop or {}).get("parameterDefinitions") or []
+        }
+        unknown = sorted(set(parameters) - defined)
+        if unknown:
+            raise ValueError(
+                f"Jenkins job {job_full_name!r} has no parameter(s) {', '.join(unknown)}; "
+                f"it defines: {', '.join(sorted(n for n in defined if n)) or 'none'}"
+            )
+
+        crumb = await request_with_retry(
+            client, "GET", f"{base_url}/crumbIssuer/api/json", what=f"Jenkins API crumb issuer at {base_url}", headers=headers
+        )
+        if crumb.status_code == 200:
+            data = crumb.json()
+            headers[data["crumbRequestField"]] = data["crumb"]
+
+        endpoint = "buildWithParameters" if defined else "build"
+        resp = await request_with_retry(
+            client,
+            "POST",
+            f"{target}/{endpoint}",
+            what=f"Jenkins API trigger {job_full_name}",
+            max_attempts=1,
+            headers=headers,
+            data={k: _parameter_text(v) for k, v in parameters.items()},
+        )
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+        queue_url = resp.headers.get("location", "")
+        match = re.search(r"/queue/item/(\d+)", queue_url)
+        queue_id = int(match.group(1)) if match else None
+
+        build_number = None
+        if queue_id is not None:
+            deadline = asyncio.get_running_loop().time() + wait_seconds
+            while asyncio.get_running_loop().time() < deadline:
+                item = await request_with_retry(
+                    client,
+                    "GET",
+                    f"{base_url}/queue/item/{queue_id}/api/json",
+                    what=f"Jenkins API queue item {queue_id}",
+                    headers={"Authorization": headers["Authorization"]},
+                )
+                if item.status_code == 200:
+                    build_number = ((item.json().get("executable") or {}).get("number"))
+                    if build_number is not None or item.json().get("cancelled"):
+                        break
+                await asyncio.sleep(2)
+    return {"queue_id": queue_id, "build_number": build_number, "queue_url": queue_url}
+
+
 async def stop_build(jenkins: dict, job_full_name: str, build_number: int) -> None:
     base_url = jenkins["base_url"]
     headers = {"Authorization": _auth_header(jenkins["auth"])}
