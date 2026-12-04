@@ -332,6 +332,156 @@ async def matching_builds(jenkins: dict, job_full_name: str, parameters: dict) -
     return hits
 
 
+_JOB_DETAIL_TREE = (
+    "fullName,description,buildable,inQueue,color,"
+    "healthReport[description,score],"
+    "property[parameterDefinitions[name,type,description,choices,defaultParameterValue[value]]],"
+    "builds[number,building,result,timestamp,duration,actions[parameters[name,value]]]{0,%d}"
+)
+
+
+async def job_detail(jenkins: dict, job_full_name: str, builds: int = 15) -> dict:
+    """What a read step needs to know about one job, in one REST call:
+    {"job", "description", "buildable", "in_queue", "health", "parameters":
+    [{"name", "type", "default", "choices", "description"}], "builds":
+    [{"number", "building", "result", "timestamp", "duration", "parameters"}]}.
+    Raises ValueError when the job does not exist."""
+    base_url = jenkins["base_url"].rstrip("/")
+    headers = {"Authorization": _auth_header(jenkins["auth"])}
+    async with httpx.AsyncClient(verify=_verify(jenkins), timeout=30) as client:
+        resp = await request_with_retry(
+            client,
+            "GET",
+            f"{job_url(base_url, job_full_name)}/api/json",
+            what=f"Jenkins API detail of {job_full_name}",
+            headers=headers,
+            params={"tree": _JOB_DETAIL_TREE % builds},
+        )
+    if resp.status_code == 404:
+        raise ValueError(f"Jenkins job {job_full_name!r} does not exist")
+    resp.raise_for_status()
+    data = resp.json()
+    definitions = [
+        {
+            "name": d.get("name"),
+            "type": (d.get("type") or "").replace("ParameterDefinition", "") or None,
+            "default": (d.get("defaultParameterValue") or {}).get("value"),
+            "choices": d.get("choices"),
+            "description": d.get("description") or None,
+        }
+        for prop in data.get("property") or []
+        for d in (prop or {}).get("parameterDefinitions") or []
+    ]
+    return {
+        "job": data.get("fullName") or job_full_name,
+        "description": data.get("description") or None,
+        "buildable": data.get("buildable"),
+        "in_queue": data.get("inQueue"),
+        "health": [h.get("description") for h in data.get("healthReport") or []],
+        "parameters": definitions,
+        "builds": [
+            {
+                "number": b.get("number"),
+                "building": b.get("building"),
+                "result": b.get("result"),
+                "timestamp": b.get("timestamp"),
+                "duration": b.get("duration"),
+                "parameters": _parameters(b.get("actions")),
+            }
+            for b in data.get("builds") or []
+        ],
+    }
+
+
+_LOG_TAIL_BYTES = 40000
+_MAX_FAILED_CASES = 20
+
+
+async def build_detail(jenkins: dict, job_full_name: str, build: int | str, log_tail_bytes: int = _LOG_TAIL_BYTES) -> dict:
+    """One build, with the end of its console log and its failed tests:
+    {"number", "building", "result", "timestamp", "duration", "parameters",
+    "causes", "log_size", "log_tail", "tests": {"fail", "pass", "skip",
+    "failed_cases": [...]} | None}. `build` is a number or a Jenkins alias
+    such as "lastBuild" or "lastFailedBuild". Only the last `log_tail_bytes`
+    of the log are read: a full log can be hundreds of megabytes."""
+    base_url = jenkins["base_url"].rstrip("/")
+    headers = {"Authorization": _auth_header(jenkins["auth"])}
+    url = f"{job_url(base_url, job_full_name)}/{build}"
+    async with httpx.AsyncClient(verify=_verify(jenkins), timeout=60) as client:
+        info = await request_with_retry(
+            client,
+            "GET",
+            f"{url}/api/json",
+            what=f"Jenkins API build {job_full_name}#{build}",
+            headers=headers,
+            params={"tree": "number,building,result,timestamp,duration,actions[parameters[name,value],causes[shortDescription]]"},
+        )
+        if info.status_code == 404:
+            raise ValueError(f"Jenkins job {job_full_name!r} has no build {build}")
+        info.raise_for_status()
+        data = info.json()
+        url = f"{job_url(base_url, job_full_name)}/{data.get('number', build)}"
+
+        probe = await request_with_retry(
+            client, "GET", f"{url}/logText/progressiveText", what=f"Jenkins API log size of {job_full_name}#{build}",
+            headers=headers, params={"start": str(10**15)},
+        )
+        size = int(probe.headers.get("x-text-size") or 0) if probe.status_code == 200 else 0
+        tail = ""
+        if size:
+            start = max(0, size - log_tail_bytes)
+            log = await request_with_retry(
+                client, "GET", f"{url}/logText/progressiveText", what=f"Jenkins API log of {job_full_name}#{build}",
+                headers=headers, params={"start": str(start)},
+            )
+            if log.status_code == 200:
+                tail = log.text
+                if start:
+                    tail = tail.split("\n", 1)[-1]
+
+        tests = None
+        report = await request_with_retry(
+            client, "GET", f"{url}/testReport/api/json", what=f"Jenkins API test report of {job_full_name}#{build}",
+            headers=headers,
+            params={"tree": "failCount,passCount,skipCount,suites[cases[className,name,status,errorDetails]]"},
+        )
+        if report.status_code == 200:
+            r = report.json()
+            failed = [
+                {
+                    "case": f"{c.get('className')}.{c.get('name')}",
+                    "error": (c.get("errorDetails") or "")[:500],
+                }
+                for s in r.get("suites") or []
+                for c in s.get("cases") or []
+                if c.get("status") in ("FAILED", "REGRESSION")
+            ]
+            tests = {
+                "fail": r.get("failCount"),
+                "pass": r.get("passCount"),
+                "skip": r.get("skipCount"),
+                "failed_cases": failed[:_MAX_FAILED_CASES],
+            }
+
+    return {
+        "number": data.get("number"),
+        "building": data.get("building"),
+        "result": data.get("result"),
+        "timestamp": data.get("timestamp"),
+        "duration": data.get("duration"),
+        "parameters": _parameters(data.get("actions")),
+        "causes": [
+            c.get("shortDescription")
+            for a in data.get("actions") or []
+            for c in (a or {}).get("causes") or []
+            if c.get("shortDescription")
+        ],
+        "log_size": size,
+        "log_tail": tail,
+        "tests": tests,
+    }
+
+
 def _parameter_text(value) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"

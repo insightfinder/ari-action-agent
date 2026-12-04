@@ -49,7 +49,9 @@ not just restate raw tool output verbatim — write a concise, well-organized \
 summary a human can act on immediately.
 - If the pipeline gave up needing a human (status is "failed"), say so \
 plainly and explain what's blocking it, using the failure information \
-provided.
+provided. Report the failure detail as it is written; never add a cause it \
+does not state (a network, credential, permission or connectivity problem, \
+for example) — a guessed cause sends the reader to fix the wrong thing.
 - If the pipeline is deliberately pausing for your confirmation before \
 proceeding (status is "needs_approval"), this is NOT a failure — say \
 plainly what you're proposing to do (from the steps run so far) and that \
