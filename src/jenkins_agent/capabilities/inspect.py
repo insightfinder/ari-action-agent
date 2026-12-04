@@ -1,40 +1,48 @@
-"""Gathers whatever the question needs about the resolved target — status,
-parameters, history, queue position, node — using the Jenkins MCP tools.
-LLM-driven tool use, not a fixed fetch list, same philosophy as the oncall
-agent's own `generate_change` (investigates as needed, not a fixed
-read list).
-
-`write_config` is called again here (not just once by resolve_target) as
-a belt-and-suspenders guard: this agent has no state between requests, so
-if the planner ever schedules `inspect` without `resolve_target` having
-run first in the same plan, there would otherwise be no opencode.json on
-disk yet at all. For the same reason it builds the job index itself when
-no resolve_target result exists, so a plan that skips resolve_target does
-not fall back to walking folders one getJobs call at a time."""
+"""Answers a question about Jenkins state from facts read over REST: the
+resolved job's details and recent builds (and the named build, when there
+is one), what is running and queued right now, and, when no single job is
+in question, the job overview (counts per folder, failing jobs). One model
+call turns those facts into the answer; it gets no tools, so it can state
+only what was read. See jenkins_agent.facts for why this is not opencode."""
 
 from common.capabilities_base import StepContext
 from jenkins_agent.activity import activity_facts
-from jenkins_agent.job_index import job_index_hint
-from jenkins_agent.timefmt import humanize, with_time_rule
+from jenkins_agent.facts import ask, build_line, build_number_in
+from jenkins_agent.job_index import load_index, overview_text
+
+SYSTEM = (
+    "You answer a question about a Jenkins instance using only the facts given, which were read from "
+    "the Jenkins REST API just now. Answer the question directly and concisely. Use the numbers and "
+    "names exactly as given; never estimate, count differently, or add anything the facts do not "
+    "contain. If the facts do not answer the question, say what is missing."
+)
 
 
 async def run(ctx: StepContext) -> dict:
-    write_config = ctx.tool("opencode_config")
-    opencode = ctx.tool("opencode")
+    resolved = ctx.results.get("resolve_target") or {}
+    job = resolved.get("job")
+    facts = []
 
-    write_config(ctx.workspace, ctx.config["llm"], ctx.config["jenkins"])
-    target = ctx.results.get("resolve_target", {}).get("resolution")
+    if job:
+        facts.append(resolved.get("resolution") or f"Job: {job}")
+        number = resolved.get("build_number") or build_number_in(ctx.prompt)
+        if number is not None:
+            try:
+                build = await ctx.tool("jenkins_build_detail")(ctx.config["jenkins"], job, number, log_tail_bytes=4000)
+                facts.append(f"Build named in the request: {build_line(build)}")
+                if build.get("causes"):
+                    facts.append("Started because: " + "; ".join(build["causes"]))
+            except ValueError as exc:
+                facts.append(str(exc))
+    else:
+        if resolved.get("resolution"):
+            facts.append(resolved["resolution"])
+        index = await load_index(ctx)
+        facts.append(overview_text(index) if index is not None else "The Jenkins job list could not be read.")
 
-    instruction = ctx.params.get("instruction") or (
-        "Gather whatever this question needs about the resolved Jenkins target, using "
-        "the Jenkins MCP tools — status, parameters, build history, queue position, which "
-        "node it ran on, whatever is actually relevant to the question. Report findings "
-        "plainly; don't just restate raw tool output verbatim.\n\n"
-        + (f"Resolved target: {target}\n\n" if target else "")
-        + f"Request: {ctx.prompt}"
-    )
-    if not target:
-        instruction += await job_index_hint(ctx)
-    instruction += await activity_facts(ctx)
-    result = await opencode(ctx, with_time_rule(instruction))
-    return {"findings": humanize(result["text"]), "trace": result["trace"]}
+    activity = await activity_facts(ctx)
+    if activity:
+        facts.append(activity.strip())
+
+    answer = await ask(ctx, SYSTEM, f"Question: {ctx.prompt}\n\nFacts:\n" + "\n\n".join(facts))
+    return {"findings": answer.strip()}

@@ -1,26 +1,22 @@
 # Declarative capability registry for the Jenkins agent kind — see
 # configs/oncall/capabilities.yaml for the sibling registry this mirrors.
 #
-# resolve_target/inspect/diagnose/propose_action are all backed by opencode
-# through the read-only "ari-jenkins-read" opencode agent; execute_action is
-# the only one backed by "ari-jenkins-act" (see tools/opencode_cli.py) —
-# the only agent allowed to call a mutating Jenkins MCP tool. This is the
-# structural half of the confirm-before-execute gate; execute_action's own
-# code (the other half) additionally refuses to run at all without a
+# Every capability reads and acts over the Jenkins REST API in code
+# (tools/jenkins_rest.py); the read steps add one model call with no tools
+# (jenkins_agent/facts.py says why opencode is no longer used). Only
+# execute_action can change Jenkins, and it refuses to run at all without a
 # confirmed pending_action in its params.
 
 capabilities:
   resolve_target:
     module: jenkins_agent.capabilities.resolve_target
     description: >
-      Turns the user's words into a concrete Jenkins job (and, if named or
-      implied, a specific build) using the Jenkins MCP tools — walks
-      folders/multibranch projects, matches fuzzily, prefers a recent or
-      running build when the user said "the last one". Read-only. Almost
-      always the first step whenever a specific job/build is named or
-      implied; skip only for a bare question needing no Jenkins lookup at
-      all.
-    tools: [opencode_config, opencode, jenkins_list_jobs, jenkins_jobs_named_in]
+      Turns the user's words into a concrete Jenkins job (and a build
+      number when one is named) from the full job list, and reads that
+      job's details and recent builds. Read-only. Almost always the first
+      step whenever a specific job/build is named or implied; skip only
+      for a bare question needing no Jenkins lookup at all.
+    tools: [llm_complete, jenkins_list_jobs, jenkins_jobs_named_in, jenkins_job_detail]
     retry:
       max_attempts: 2
       backoff_seconds: 5
@@ -28,11 +24,11 @@ capabilities:
   inspect:
     module: jenkins_agent.capabilities.inspect
     description: >
-      Gathers whatever the question needs about the resolved target using
-      the Jenkins MCP tools — status, parameters, build history, queue
-      position, which node it ran on. LLM-driven tool use, not a fixed
-      fetch list.
-    tools: [opencode_config, opencode, jenkins_list_jobs, jenkins_jobs_named_in, jenkins_current_activity]
+      Answers status questions from facts read over REST: the resolved
+      job's parameters and build history, a named build, what is running
+      and queued now, and — when no job is named — job counts per folder
+      and every job whose latest build failed.
+    tools: [llm_complete, jenkins_list_jobs, jenkins_current_activity, jenkins_build_detail]
     retry:
       max_attempts: 2
       backoff_seconds: 5
@@ -40,11 +36,11 @@ capabilities:
   diagnose:
     module: jenkins_agent.capabilities.diagnose
     description: >
-      Only for a failure. Reads the console log from the tail backwards
-      (ranged — a full log can be hundreds of megabytes) plus the test
-      report when one exists, and produces a cause with evidence: the
-      failing step, the first real error line, the stack or assertion.
-    tools: [opencode_config, opencode]
+      Only for a failure. Reads the build's result, failed tests and the
+      end of its console log (a full log can be hundreds of megabytes) and
+      produces a cause with evidence: the failing step, the first real
+      error line, the stack or assertion.
+    tools: [llm_complete, jenkins_build_detail]
     retry:
       max_attempts: 2
       backoff_seconds: 5
@@ -53,11 +49,10 @@ capabilities:
     module: jenkins_agent.capabilities.propose_action
     description: >
       For any change (trigger or stop a build). Resolves the job and
-      every parameter, and stops — never calls a mutating tool (enforced
-      by the opencode agent's own tool permissions, not just this
-      capability's own logic). Emits a pending_action for the user to
-      confirm in a new turn before execute_action ever runs.
-    tools: [opencode_config, opencode]
+      every parameter, checks them against the job read from Jenkins, and
+      stops — it cannot change Jenkins. Emits a pending_action for the
+      user to confirm in a new turn before execute_action ever runs.
+    tools: [llm_complete, jenkins_job_detail]
     retry:
       max_attempts: 2
       backoff_seconds: 5

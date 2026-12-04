@@ -22,6 +22,14 @@ tools:
     module: jenkins_agent.tools.jenkins_rest
     function: stop_build
 
+  jenkins_job_detail:
+    module: jenkins_agent.tools.jenkins_rest
+    function: job_detail
+
+  jenkins_build_detail:
+    module: jenkins_agent.tools.jenkins_rest
+    function: build_detail
+
   jenkins_trigger_build:
     module: jenkins_agent.tools.jenkins_rest
     function: trigger_build
