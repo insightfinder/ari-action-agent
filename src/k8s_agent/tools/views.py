@@ -12,6 +12,9 @@ Inputs are the camelCase dicts the API returns (the official client's `sanitize_
 which is also what the unit tests use as fixtures.
 """
 
+import hashlib
+import hmac
+import json
 from typing import Any
 
 from .redact import bounded, redact_text
@@ -62,13 +65,56 @@ def _resources(container: dict) -> dict:
     }
 
 
+PROBE_HANDLERS = ("exec", "httpGet", "tcpSocket", "grpc")
+
+
+def probe_check(probe: dict | None) -> dict:
+    """The check a raw probe runs (its handler: `exec`, `httpGet`, `tcpSocket` or `grpc`), without its timing."""
+    return {h: probe[h] for h in PROBE_HANDLERS if (probe or {}).get(h) is not None}
+
+
+def _digest_key() -> bytes | None:
+    """The key probe fingerprints are made with, derived from the worker's payload encryption key (a secret only
+    the agent holds), so a fingerprint shown in a proposal cannot be used to test guesses of the check offline.
+    None when the key is not set (local runs)."""
+    from common.settings import get_settings
+
+    secret = get_settings().temporal_payload_encryption_key
+    if not secret:
+        return None
+    return hmac.new(secret.encode(), b"ari-k8s-agent probe check fingerprint v1", hashlib.sha256).digest()
+
+
+def probe_digest(probe: dict | None) -> str | None:
+    """A keyed fingerprint (HMAC-SHA256) of the check a raw probe runs: tells whether it changed without carrying
+    it (an exec command can hold a password). None without a check, or without the key."""
+    check = probe_check(probe)
+    key = _digest_key() if check else None
+    if not key:
+        return None
+    return hmac.new(key, json.dumps(check, sort_keys=True, separators=(",", ":")).encode(), hashlib.sha256).hexdigest()[:16]
+
+
 def _probe(probe: dict | None) -> dict | None:
+    """A probe's timing (Kubernetes' defaults when unset) and the kind of check it runs; never the check
+    itself (an exec command can carry a password)."""
     if not probe:
         return None
     return {
         "initial_delay_seconds": probe.get("initialDelaySeconds", 0),
         "period_seconds": probe.get("periodSeconds", 10),
         "failure_threshold": probe.get("failureThreshold", 3),
+        "timeout_seconds": probe.get("timeoutSeconds", 1),
+        "handler": next((h for h in PROBE_HANDLERS if probe.get(h) is not None), None),
+        "check_digest": probe_digest(probe),
+    }
+
+
+def _probes(container: dict) -> dict:
+    return {
+        "startup": _probe(container.get("startupProbe")),
+        "liveness": _probe(container.get("livenessProbe")),
+        "readiness": _probe(container.get("readinessProbe")),
     }
 
 
@@ -79,6 +125,7 @@ def _container(container: dict) -> dict:
         "resources": _resources(container),
         "startup_probe": _probe(container.get("startupProbe")),
         "readiness_probe": _probe(container.get("readinessProbe")),
+        "liveness_probe": _probe(container.get("livenessProbe")),
     }
 
 
@@ -123,10 +170,16 @@ def _tolerations(spec: dict) -> list[dict]:
     ]
 
 
+# Set by `kubectl rollout restart` (and this agent's restart_rollout) on the pod template: changing it rolls the pods.
+RESTARTED_AT = "kubectl.kubernetes.io/restartedAt"
+
+
 def pod_template_view(template: dict) -> dict:
     spec = template.get("spec") or {}
+    meta = template.get("metadata") or {}
     return {
-        "labels": dict((template.get("metadata") or {}).get("labels") or {}),
+        "labels": dict(meta.get("labels") or {}),
+        "restarted_at": (meta.get("annotations") or {}).get(RESTARTED_AT),
         "node_selector": dict(spec.get("nodeSelector") or {}),
         "required_node_affinity": _required_node_affinity(spec),
         "tolerations": _tolerations(spec),
@@ -149,9 +202,14 @@ def deployment_view(raw: dict) -> dict:
         "kind": "Deployment",
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
+        "uid": meta.get("uid"),
         "generation": meta.get("generation"),
         "observed_generation": status.get("observedGeneration"),
+        # Bumped by the controller each time a pod template change (or a rollback) starts a rollout.
+        "revision": (meta.get("annotations") or {}).get("deployment.kubernetes.io/revision"),
+        "created_at": meta.get("creationTimestamp"),
         "replicas": spec.get("replicas", 1),
+        "paused": bool(spec.get("paused")),
         "selector": dict((spec.get("selector") or {}).get("matchLabels") or {}),
         "label_selector": label_selector(spec.get("selector") or {}),
         "progress_deadline_seconds": spec.get("progressDeadlineSeconds", 600),
@@ -186,6 +244,7 @@ def _container_state(state: dict | None) -> dict | None:
             "state": "terminated",
             "reason": t.get("reason"),
             "exit_code": t.get("exitCode"),
+            "started_at": t.get("startedAt"),
             "finished_at": t.get("finishedAt"),
             "message": _message(t.get("message")),
         }
@@ -200,9 +259,13 @@ def pod_view(raw: dict) -> dict:
     status = raw.get("status") or {}
     owners = meta.get("ownerReferences") or []
     owner = owners[0] if owners else {}
+    statuses = status.get("containerStatuses") or []
     return {
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
+        # Identity across an in-place resize: the same pod keeps its uid; a replacement has a new one.
+        "uid": meta.get("uid"),
+        "qos_class": status.get("qosClass"),
         "labels": dict(meta.get("labels") or {}),
         "owner_kind": owner.get("kind"),
         "owner_name": owner.get("name"),
@@ -222,10 +285,27 @@ def pod_view(raw: dict) -> dict:
             }
             for cs in status.get("containerStatuses") or []
         ],
+        "images": {c.get("name"): c.get("image") for c in spec.get("containers") or []},
         "requests": [_resources(c)["requests"] for c in spec.get("containers") or []],
         "limits": {c.get("name"): _resources(c)["limits"] for c in spec.get("containers") or []},
         "resources": {c.get("name"): _resources(c) for c in spec.get("containers") or []},
+        # In-place resize (pods/resize): per container, what a cpu/memory resize does to it ("NotRequired" is
+        # Kubernetes' default when the field is unset), and the resources the kubelet actually applied.
+        "resize_policy": {c.get("name"): _resize_policy(c) for c in spec.get("containers") or []},
+        "status_resources": {cs.get("name"): _resources(cs) for cs in statuses if cs.get("resources") is not None},
+        # What a restart's cause is judged against: how long each probe lets a container run before the kubelet
+        # restarts it, and how long a stop may take (SIGTERM, then SIGKILL).
+        "probes": {c.get("name"): _probes(c) for c in spec.get("containers") or []},
+        "termination_grace_seconds": spec.get("terminationGracePeriodSeconds", 30),
     }
+
+
+def _resize_policy(container: dict) -> dict:
+    policy = {"cpu": "NotRequired", "memory": "NotRequired"}
+    for entry in container.get("resizePolicy") or []:
+        if entry.get("resourceName") in policy and entry.get("restartPolicy"):
+            policy[entry["resourceName"]] = entry["restartPolicy"]
+    return policy
 
 
 def node_view(raw: dict) -> dict:
@@ -246,6 +326,8 @@ def node_view(raw: dict) -> dict:
         ],
         "allocatable": {k: str(v) for k, v in (status.get("allocatable") or {}).items() if k in ("cpu", "memory")},
         "capacity": {k: str(v) for k, v in (status.get("capacity") or {}).items() if k in ("cpu", "memory")},
+        # The kubelet performs an in-place resize, so its version (not the control plane's) decides support.
+        "kubelet_version": (status.get("nodeInfo") or {}).get("kubeletVersion"),
     }
 
 
@@ -261,6 +343,8 @@ def event_view(raw: dict) -> dict:
             "kind": involved.get("kind"),
             "name": involved.get("name"),
             "namespace": involved.get("namespace"),
+            # `spec.containers{app}` for an event about one container of a pod.
+            "field_path": involved.get("fieldPath"),
         },
     }
 
@@ -328,6 +412,7 @@ def pdb_view(raw: dict) -> dict:
     status = raw.get("status") or {}
     return {
         "name": meta.get("name"),
+        "namespace": meta.get("namespace"),
         "selector": dict((spec.get("selector") or {}).get("matchLabels") or {}),
         "min_available": spec.get("minAvailable"),
         "max_unavailable": spec.get("maxUnavailable"),
@@ -338,3 +423,514 @@ def pdb_view(raw: dict) -> dict:
 def pvc_view(raw: dict) -> dict:
     meta = _meta(raw)
     return {"name": meta.get("name"), "access_modes": list((raw.get("spec") or {}).get("accessModes") or [])}
+
+
+# ---------------------------------------------------------------- more kinds (II-25740)
+#
+# Same rule as above: only the fields listed are copied. Nothing here copies env, args, command,
+# volume definitions, ConfigMap values or Secret anything.
+
+
+def _created(raw: dict) -> str | None:
+    return _meta(raw).get("creationTimestamp")
+
+
+def _owner(raw: dict) -> dict:
+    owners = _meta(raw).get("ownerReferences") or []
+    owner = owners[0] if owners else {}
+    return {"kind": owner.get("kind"), "name": owner.get("name")}
+
+
+def _workload_common(raw: dict, kind: str) -> dict:
+    meta = _meta(raw)
+    return {
+        "kind": kind,
+        "name": meta.get("name"),
+        "namespace": meta.get("namespace"),
+        "uid": meta.get("uid"),
+        "generation": meta.get("generation"),
+        "created_at": _created(raw),
+        "labels": ownership_labels(raw),
+        "annotations": kept_annotations(raw),
+    }
+
+
+def statefulset_view(raw: dict) -> dict:
+    spec = raw.get("spec") or {}
+    status = raw.get("status") or {}
+    strategy = spec.get("updateStrategy") or {}
+    return {
+        **_workload_common(raw, "StatefulSet"),
+        # An operator that owns the StatefulSet may reconcile its PVCs too (expand_pvc refuses those).
+        "owner": _owner(raw),
+        "observed_generation": status.get("observedGeneration"),
+        "replicas": spec.get("replicas", 1),
+        "selector": dict((spec.get("selector") or {}).get("matchLabels") or {}),
+        "label_selector": label_selector(spec.get("selector") or {}),
+        "service_name": spec.get("serviceName"),
+        "pod_management_policy": spec.get("podManagementPolicy", "OrderedReady"),
+        "strategy": {"type": strategy.get("type", "RollingUpdate"), "partition": (strategy.get("rollingUpdate") or {}).get("partition", 0)},
+        "status": {
+            "replicas": status.get("replicas", 0),
+            "ready": status.get("readyReplicas", 0),
+            "available": status.get("availableReplicas", 0),
+            "updated": status.get("updatedReplicas", 0),
+            "current_revision": status.get("currentRevision"),
+            "update_revision": status.get("updateRevision"),
+        },
+        "volume_claim_templates": [
+            {
+                "name": (t.get("metadata") or {}).get("name"),
+                "storage": str((((t.get("spec") or {}).get("resources") or {}).get("requests") or {}).get("storage") or ""),
+                "storage_class": (t.get("spec") or {}).get("storageClassName"),
+            }
+            for t in spec.get("volumeClaimTemplates") or []
+        ],
+        "conditions": _conditions(status),
+        "template": pod_template_view(spec.get("template") or {}),
+    }
+
+
+def daemonset_view(raw: dict) -> dict:
+    spec = raw.get("spec") or {}
+    status = raw.get("status") or {}
+    strategy = spec.get("updateStrategy") or {}
+    return {
+        **_workload_common(raw, "DaemonSet"),
+        "observed_generation": status.get("observedGeneration"),
+        "selector": dict((spec.get("selector") or {}).get("matchLabels") or {}),
+        "label_selector": label_selector(spec.get("selector") or {}),
+        "strategy": {"type": strategy.get("type", "RollingUpdate"), "max_unavailable": (strategy.get("rollingUpdate") or {}).get("maxUnavailable", 1)},
+        "status": {
+            "desired": status.get("desiredNumberScheduled", 0),
+            "current": status.get("currentNumberScheduled", 0),
+            "ready": status.get("numberReady", 0),
+            "updated": status.get("updatedNumberScheduled", 0),
+            "available": status.get("numberAvailable", 0),
+            "unavailable": status.get("numberUnavailable", 0),
+            "misscheduled": status.get("numberMisscheduled", 0),
+        },
+        "conditions": _conditions(status),
+        "template": pod_template_view(spec.get("template") or {}),
+    }
+
+
+def replicaset_view(raw: dict) -> dict:
+    spec = raw.get("spec") or {}
+    status = raw.get("status") or {}
+    annotations = _meta(raw).get("annotations") or {}
+    return {
+        **_workload_common(raw, "ReplicaSet"),
+        "owner": _owner(raw),
+        "revision": annotations.get("deployment.kubernetes.io/revision"),
+        "replicas": spec.get("replicas", 0),
+        "status": {"replicas": status.get("replicas", 0), "ready": status.get("readyReplicas", 0), "available": status.get("availableReplicas", 0)},
+        "pod_template_hash": ((spec.get("template") or {}).get("metadata") or {}).get("labels", {}).get("pod-template-hash"),
+        "template": pod_template_view(spec.get("template") or {}),
+    }
+
+
+def controllerrevision_view(raw: dict) -> dict:
+    data = raw.get("data") or {}
+    template = ((data.get("spec") or {}).get("template")) or {}
+    return {
+        **_workload_common(raw, "ControllerRevision"),
+        "owner": _owner(raw),
+        "revision": raw.get("revision"),
+        "template": pod_template_view(template) if template else None,
+    }
+
+
+def job_view(raw: dict) -> dict:
+    spec = raw.get("spec") or {}
+    status = raw.get("status") or {}
+    return {
+        **_workload_common(raw, "Job"),
+        "owner": _owner(raw),
+        "completions": spec.get("completions"),
+        "parallelism": spec.get("parallelism"),
+        "backoff_limit": spec.get("backoffLimit", 6),
+        "suspend": bool(spec.get("suspend")),
+        "status": {
+            "active": status.get("active", 0),
+            "succeeded": status.get("succeeded", 0),
+            "failed": status.get("failed", 0),
+            "start_time": status.get("startTime"),
+            "completion_time": status.get("completionTime"),
+        },
+        "conditions": _conditions(status),
+        "template": pod_template_view(spec.get("template") or {}),
+    }
+
+
+def cronjob_view(raw: dict) -> dict:
+    spec = raw.get("spec") or {}
+    status = raw.get("status") or {}
+    job_spec = ((spec.get("jobTemplate") or {}).get("spec")) or {}
+    return {
+        **_workload_common(raw, "CronJob"),
+        "schedule": spec.get("schedule"),
+        "time_zone": spec.get("timeZone"),
+        "suspend": bool(spec.get("suspend")),
+        "concurrency_policy": spec.get("concurrencyPolicy", "Allow"),
+        "starting_deadline_seconds": spec.get("startingDeadlineSeconds"),
+        "successful_jobs_history_limit": spec.get("successfulJobsHistoryLimit", 3),
+        "failed_jobs_history_limit": spec.get("failedJobsHistoryLimit", 1),
+        "status": {
+            "active": len(status.get("active") or []),
+            "active_jobs": [a.get("name") for a in status.get("active") or []],
+            "last_schedule_time": status.get("lastScheduleTime"),
+            "last_successful_time": status.get("lastSuccessfulTime"),
+        },
+        "template": pod_template_view(job_spec.get("template") or {}),
+    }
+
+
+def service_view(raw: dict) -> dict:
+    meta = _meta(raw)
+    spec = raw.get("spec") or {}
+    lb = ((raw.get("status") or {}).get("loadBalancer") or {}).get("ingress") or []
+    return {
+        "kind": "Service",
+        "name": meta.get("name"),
+        "namespace": meta.get("namespace"),
+        "created_at": _created(raw),
+        "labels": ownership_labels(raw),
+        "type": spec.get("type", "ClusterIP"),
+        "cluster_ip": spec.get("clusterIP"),
+        "external": [i.get("hostname") or i.get("ip") for i in lb if i.get("hostname") or i.get("ip")],
+        "external_name": spec.get("externalName"),
+        "selector": dict(spec.get("selector") or {}),
+        "ports": [
+            {"name": p.get("name"), "port": p.get("port"), "target_port": p.get("targetPort"), "protocol": p.get("protocol", "TCP"), "node_port": p.get("nodePort")}
+            for p in spec.get("ports") or []
+        ],
+    }
+
+
+def endpointslice_view(raw: dict) -> dict:
+    meta = _meta(raw)
+    endpoints = raw.get("endpoints") or []
+    ready = [e for e in endpoints if (e.get("conditions") or {}).get("ready") is not False]
+    return {
+        "kind": "EndpointSlice",
+        "name": meta.get("name"),
+        "namespace": meta.get("namespace"),
+        "service": (meta.get("labels") or {}).get("kubernetes.io/service-name"),
+        "ready": len(ready),
+        "not_ready": len(endpoints) - len(ready),
+        "targets": [
+            {
+                "kind": (e.get("targetRef") or {}).get("kind"),
+                "name": (e.get("targetRef") or {}).get("name"),
+                "ready": (e.get("conditions") or {}).get("ready") is not False,
+                "node": e.get("nodeName"),
+            }
+            for e in endpoints
+        ],
+        "ports": [{"name": p.get("name"), "port": p.get("port"), "protocol": p.get("protocol", "TCP")} for p in raw.get("ports") or []],
+    }
+
+
+def ingress_view(raw: dict) -> dict:
+    meta = _meta(raw)
+    spec = raw.get("spec") or {}
+
+    def backend(b: dict) -> dict:
+        svc = (b or {}).get("service") or {}
+        port = svc.get("port") or {}
+        return {"service": svc.get("name"), "port": port.get("number") or port.get("name")}
+
+    rules = []
+    for rule in spec.get("rules") or []:
+        for path in ((rule.get("http") or {}).get("paths")) or []:
+            rules.append({"host": rule.get("host"), "path": path.get("path", "/"), "path_type": path.get("pathType"), **backend(path.get("backend"))})
+    lb = ((raw.get("status") or {}).get("loadBalancer") or {}).get("ingress") or []
+    return {
+        "kind": "Ingress",
+        "name": meta.get("name"),
+        "namespace": meta.get("namespace"),
+        "created_at": _created(raw),
+        "labels": ownership_labels(raw),
+        "class": spec.get("ingressClassName") or (meta.get("annotations") or {}).get("kubernetes.io/ingress.class"),
+        "rules": rules,
+        "default_backend": backend(spec.get("defaultBackend")) if spec.get("defaultBackend") else None,
+        "tls_hosts": sorted({h for t in spec.get("tls") or [] for h in t.get("hosts") or []}),
+        "address": [i.get("hostname") or i.get("ip") for i in lb if i.get("hostname") or i.get("ip")],
+    }
+
+
+def _peer(p: dict) -> dict:
+    out = {}
+    if p.get("podSelector") is not None:
+        out["pods"] = label_selector(p["podSelector"]) or "all"
+    if p.get("namespaceSelector") is not None:
+        out["namespaces"] = label_selector(p["namespaceSelector"]) or "all"
+    if p.get("ipBlock"):
+        out["cidr"] = p["ipBlock"].get("cidr")
+        out["except"] = list(p["ipBlock"].get("except") or [])
+    return out
+
+
+def networkpolicy_view(raw: dict) -> dict:
+    meta = _meta(raw)
+    spec = raw.get("spec") or {}
+
+    def rules(items, side):
+        return [
+            {"peers": [_peer(p) for p in r.get(side) or []] or ["any"], "ports": [{"port": p.get("port"), "protocol": p.get("protocol", "TCP")} for p in r.get("ports") or []]}
+            for r in items or []
+        ]
+
+    return {
+        "kind": "NetworkPolicy",
+        "name": meta.get("name"),
+        "namespace": meta.get("namespace"),
+        "pod_selector": label_selector(spec.get("podSelector") or {}) or "all pods",
+        "policy_types": list(spec.get("policyTypes") or []),
+        "ingress": rules(spec.get("ingress"), "from"),
+        "egress": rules(spec.get("egress"), "to"),
+    }
+
+
+def configmap_view(raw: dict) -> dict:
+    """Keys only, never values: a ConfigMap is where people put credentials they should have put in a Secret
+    (test's Helm values ConfigMap holds plaintext passwords, docs/MEMORY.md 2026-10-13)."""
+    meta = _meta(raw)
+    return {
+        "kind": "ConfigMap",
+        "name": meta.get("name"),
+        "namespace": meta.get("namespace"),
+        "created_at": _created(raw),
+        "labels": ownership_labels(raw),
+        "keys": sorted([*(raw.get("data") or {}).keys(), *(raw.get("binaryData") or {}).keys()]),
+        "immutable": bool(raw.get("immutable")),
+    }
+
+
+def pvc_full_view(raw: dict) -> dict:
+    meta = _meta(raw)
+    spec = raw.get("spec") or {}
+    status = raw.get("status") or {}
+    return {
+        "kind": "PersistentVolumeClaim",
+        "name": meta.get("name"),
+        "namespace": meta.get("namespace"),
+        "created_at": _created(raw),
+        "labels": ownership_labels(raw),
+        "phase": status.get("phase"),
+        "storage_class": spec.get("storageClassName"),
+        "requested": str(((spec.get("resources") or {}).get("requests") or {}).get("storage") or ""),
+        "capacity": str((status.get("capacity") or {}).get("storage") or ""),
+        "access_modes": list(spec.get("accessModes") or []),
+        "volume": spec.get("volumeName"),
+        "conditions": _conditions(status),
+    }
+
+
+# Labels and annotations by which Helm, Flux or Argo CD mark an object they render and re-apply.
+_APPLIER_LABELS = (
+    "helm.toolkit.fluxcd.io/name",
+    "kustomize.toolkit.fluxcd.io/name",
+    "app.kubernetes.io/managed-by",
+    "argocd.argoproj.io/instance",
+)
+_APPLIER_ANNOTATION_PREFIXES = (
+    "meta.helm.sh/",
+    "argocd.argoproj.io/",
+    "kustomize.toolkit.fluxcd.io/",
+    "helm.toolkit.fluxcd.io/",
+    "kubectl.kubernetes.io/last-applied-configuration",
+)
+# Field managers of the same tools (server-side apply and Helm's own client).
+_APPLIER_MANAGERS = ("helm", "kustomize", "argocd", "flux")
+
+
+def pvc_change_view(raw: dict) -> dict:
+    """A PVC as `expand_pvc` judges it: its size (asked, allocated, actual), resize state, and every sign of a
+    tool that renders and re-applies it."""
+    meta = _meta(raw)
+    spec = raw.get("spec") or {}
+    status = raw.get("status") or {}
+    labels = meta.get("labels") or {}
+    annotations = meta.get("annotations") or {}
+    managers = sorted({str(f.get("manager") or "") for f in meta.get("managedFields") or []} - {""})
+    return {
+        "kind": "PersistentVolumeClaim",
+        "name": meta.get("name"),
+        "namespace": meta.get("namespace"),
+        "uid": meta.get("uid"),
+        "deleting": bool(meta.get("deletionTimestamp")),
+        "phase": status.get("phase"),
+        "storage_class": spec.get("storageClassName"),
+        "volume_mode": spec.get("volumeMode", "Filesystem"),
+        "requested": str(((spec.get("resources") or {}).get("requests") or {}).get("storage") or ""),
+        "capacity": str((status.get("capacity") or {}).get("storage") or ""),
+        "allocated": str((status.get("allocatedResources") or {}).get("storage") or ""),
+        "resize_status": (status.get("allocatedResourceStatuses") or {}).get("storage"),
+        "conditions": [c.get("type") for c in status.get("conditions") or [] if c.get("status") == "True"],
+        "owners": [{"kind": o.get("kind"), "name": o.get("name")} for o in meta.get("ownerReferences") or []],
+        "applier_labels": {k: v for k, v in labels.items() if k in _APPLIER_LABELS},
+        # Values kept only as markers: last-applied-configuration holds the whole manifest.
+        "applier_annotations": {k: str(v)[:120] for k, v in annotations.items() if k.startswith(_APPLIER_ANNOTATION_PREFIXES)},
+        "applier_managers": [m for m in managers if any(t in m.lower() for t in _APPLIER_MANAGERS)],
+        "labels": ownership_labels(raw),
+    }
+
+
+def pv_view(raw: dict) -> dict:
+    meta = _meta(raw)
+    spec = raw.get("spec") or {}
+    claim = spec.get("claimRef") or {}
+    return {
+        "kind": "PersistentVolume",
+        "name": meta.get("name"),
+        "created_at": _created(raw),
+        "capacity": str((spec.get("capacity") or {}).get("storage") or ""),
+        "access_modes": list(spec.get("accessModes") or []),
+        "reclaim_policy": spec.get("persistentVolumeReclaimPolicy"),
+        "storage_class": spec.get("storageClassName"),
+        "phase": (raw.get("status") or {}).get("phase"),
+        "claim": f"{claim.get('namespace')}/{claim.get('name')}" if claim.get("name") else None,
+    }
+
+
+def storageclass_view(raw: dict) -> dict:
+    meta = _meta(raw)
+    annotations = meta.get("annotations") or {}
+    return {
+        "kind": "StorageClass",
+        "name": meta.get("name"),
+        "provisioner": raw.get("provisioner"),
+        "reclaim_policy": raw.get("reclaimPolicy", "Delete"),
+        "volume_binding_mode": raw.get("volumeBindingMode", "Immediate"),
+        "allow_volume_expansion": bool(raw.get("allowVolumeExpansion")),
+        "default": annotations.get("storageclass.kubernetes.io/is-default-class") == "true",
+    }
+
+
+def namespace_view(raw: dict) -> dict:
+    meta = _meta(raw)
+    return {
+        "kind": "Namespace",
+        "name": meta.get("name"),
+        "created_at": _created(raw),
+        "phase": (raw.get("status") or {}).get("phase"),
+        "labels": dict(meta.get("labels") or {}),
+    }
+
+
+def resourcequota_view(raw: dict) -> dict:
+    meta = _meta(raw)
+    status = raw.get("status") or {}
+    return {
+        "kind": "ResourceQuota",
+        "name": meta.get("name"),
+        "namespace": meta.get("namespace"),
+        "hard": {k: str(v) for k, v in (status.get("hard") or (raw.get("spec") or {}).get("hard") or {}).items()},
+        "used": {k: str(v) for k, v in (status.get("used") or {}).items()},
+    }
+
+
+def limitrange_view(raw: dict) -> dict:
+    meta = _meta(raw)
+    return {
+        "kind": "LimitRange",
+        "name": meta.get("name"),
+        "namespace": meta.get("namespace"),
+        "limits": [
+            {
+                "type": item.get("type"),
+                **{
+                    field: {k: str(v) for k, v in (item.get(key) or {}).items()}
+                    for field, key in (("default_limit", "default"), ("default_request", "defaultRequest"), ("max", "max"), ("min", "min"))
+                    if item.get(key)
+                },
+            }
+            for item in (raw.get("spec") or {}).get("limits") or []
+        ],
+    }
+
+
+def node_full_view(raw: dict) -> dict:
+    """`node_view` plus the conditions and versions a "describe node" needs. No addresses."""
+    status = raw.get("status") or {}
+    info = status.get("nodeInfo") or {}
+    return {
+        **node_view(raw),
+        "kind": "Node",
+        "created_at": _created(raw),
+        "conditions": _conditions(status),
+        "kubelet_version": info.get("kubeletVersion"),
+        "os_image": info.get("osImage"),
+        "container_runtime": info.get("containerRuntimeVersion"),
+        "architecture": info.get("architecture"),
+        "zone": (_meta(raw).get("labels") or {}).get("topology.kubernetes.io/zone"),
+        "capacity_pods": str((status.get("capacity") or {}).get("pods") or ""),
+        "allocatable_pods": str((status.get("allocatable") or {}).get("pods") or ""),
+    }
+
+
+def crd_view(raw: dict) -> dict:
+    spec = raw.get("spec") or {}
+    names = spec.get("names") or {}
+    versions = spec.get("versions") or []
+    served = [v.get("name") for v in versions if v.get("served")]
+    storage = next((v.get("name") for v in versions if v.get("storage")), served[0] if served else None)
+    return {
+        "kind": "CustomResourceDefinition",
+        "name": _meta(raw).get("name"),
+        "group": spec.get("group"),
+        "resource_kind": names.get("kind"),
+        "plural": names.get("plural"),
+        "short_names": list(names.get("shortNames") or []),
+        "scope": spec.get("scope"),
+        "version": storage,
+        "served_versions": served,
+    }
+
+
+def _scalars(obj: dict, limit: int = 20) -> dict:
+    out = {}
+    for key, value in (obj or {}).items():
+        if isinstance(value, (str, int, float, bool)) and len(out) < limit:
+            out[key] = _message(value) if isinstance(value, str) else value
+    return out
+
+
+def custom_view(raw: dict) -> dict:
+    """Any other custom resource, read-only: identity, ownership, conditions and the top-level scalar fields
+    of spec and status (redacted, bounded). Nested spec content is never copied: a custom resource can embed
+    anything, including credentials (ExternalSecret, database operators)."""
+    meta = _meta(raw)
+    status = raw.get("status") or {}
+    return {
+        "kind": raw.get("kind"),
+        "api_version": raw.get("apiVersion"),
+        "name": meta.get("name"),
+        "namespace": meta.get("namespace"),
+        "created_at": _created(raw),
+        "labels": ownership_labels(raw),
+        "spec": _scalars(raw.get("spec") or {}),
+        "status": _scalars(status),
+        "conditions": _conditions(status) if isinstance(status, dict) else [],
+    }
+
+
+def pod_metrics_view(raw: dict) -> dict:
+    meta = _meta(raw)
+    return {
+        "namespace": meta.get("namespace"),
+        "name": meta.get("name"),
+        "containers": {
+            c.get("name"): {k: str(v) for k, v in (c.get("usage") or {}).items() if k in ("cpu", "memory")}
+            for c in raw.get("containers") or []
+        },
+    }
+
+
+def node_metrics_view(raw: dict) -> dict:
+    return {
+        "name": _meta(raw).get("name"),
+        "usage": {k: str(v) for k, v in (raw.get("usage") or {}).items() if k in ("cpu", "memory")},
+    }
