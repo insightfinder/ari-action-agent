@@ -31,7 +31,7 @@ from common.http_retry import request_with_retry
 # it is a container (folder, multibranch project, organization folder): the
 # MCP plugin's getJobs also lists one level at a time, and walking that from
 # the model is what missed CI_Pipelines/Kservectl on 2026-12-03.
-_LEVEL_TREE = "jobs[name,fullName,_class,jobs[name]]"
+_LEVEL_TREE = "jobs[name,fullName,_class,jobs[name],lastCompletedBuild[number,result,timestamp]]"
 MAX_INDEXED_JOBS = 20000
 _INDEX_CONCURRENCY = 8
 
@@ -94,12 +94,16 @@ async def list_all_jobs(jenkins: dict, max_jobs: int = MAX_INDEXED_JOBS) -> list
                         break
                     full_name = item.get("fullName") or item.get("name", "")
                     container = isinstance(item.get("jobs"), list)
+                    last = item.get("lastCompletedBuild") or {}
                     found.append(
                         {
                             "full_name": full_name,
                             "name": item.get("name", full_name.rsplit("/", 1)[-1]),
                             "kind": (item.get("_class") or "").rsplit(".", 1)[-1],
                             "container": container,
+                            "last_number": last.get("number"),
+                            "last_result": last.get("result"),
+                            "last_time": last.get("timestamp"),
                         }
                     )
                     if container:

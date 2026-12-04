@@ -11,6 +11,7 @@ sent a request straight to inspect without resolve_target, inspect spent
 
 import os
 from collections import Counter
+from datetime import datetime, timezone
 
 import structlog
 
@@ -20,6 +21,7 @@ logger = structlog.get_logger()
 
 JOB_INDEX_FILE = "jenkins-jobs.txt"
 _MAX_NAMED_MATCHES = 10
+_MAX_NOT_SUCCESSFUL = 40
 
 
 async def job_index_hint(ctx: StepContext) -> str:
@@ -72,4 +74,37 @@ async def job_index_hint(ctx: StepContext) -> str:
         hint += "\nJobs whose names appear in the request:\n" + "\n".join(
             f"- {job['full_name']} ({job['kind']})" for job in matches
         )
+    hint += _not_successful(index)
     return hint
+
+
+def _when(millis) -> str:
+    return datetime.fromtimestamp(millis / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _not_successful(index: list[dict]) -> str:
+    """Every job whose latest completed build did not succeed, read in the
+    same REST pass as the index. On 2026-12-04 "which jobs failed recently?"
+    sent the model through 50+ tool calls for 5 minutes, drove opencode to
+    2 GB of memory, and named 7 jobs on one run and 2 on the next."""
+    jobs = [j for j in index if not j.get("container")]
+    bad = sorted(
+        (j for j in jobs if j.get("last_result") and j["last_result"] != "SUCCESS" and j.get("last_time")),
+        key=lambda j: -j["last_time"],
+    )
+    never = sum(1 for j in jobs if not j.get("last_result"))
+    text = (
+        f"\nLatest completed build of every job, read from the REST API with the list above (authoritative "
+        f"for questions about which jobs are failing or failed recently; use it instead of opening jobs one "
+        f"by one): {len(jobs) - len(bad) - never} SUCCESS, {len(bad)} not SUCCESS, {never} with no "
+        "completed build. The ones not SUCCESS, newest first:"
+    )
+    if not bad:
+        return text + " none."
+    listed = bad[:_MAX_NOT_SUCCESSFUL]
+    text += "\n" + "\n".join(
+        f"- {j['full_name']} #{j['last_number']}: {j['last_result']} at {_when(j['last_time'])}" for j in listed
+    )
+    if len(bad) > len(listed):
+        text += f"\n- ... and {len(bad) - len(listed)} older ones"
+    return text
