@@ -765,6 +765,33 @@ async def test_the_index_hint_counts_jobs_apart_from_folders(tmp_path):
     assert "3 entries (1 jobs and 2 folders or other containers)" in opencode.await_args.args[1]
 
 
+@pytest.mark.asyncio
+async def test_the_index_hint_gives_the_per_folder_job_counts(tmp_path):
+    """2026-12-04: total 106 was right but the per-folder rows added up to
+    96; the model had counted CI_Pipelines itself and got 76 instead of 86."""
+    index = _INDEX + [
+        {"full_name": "Jenkins-Backup", "name": "Jenkins-Backup", "kind": "FreeStyleProject", "container": False},
+        {"full_name": "CI_Pipelines/other", "name": "other", "kind": "WorkflowJob", "container": False},
+    ]
+    opencode = AsyncMock(return_value={"text": "ok", "trace": _STUB_TRACE})
+    ctx = _ctx(
+        "inspect",
+        results={},
+        tools={
+            "opencode_config": Mock(),
+            "opencode": opencode,
+            "jenkins_list_jobs": AsyncMock(return_value=index),
+            "jenkins_jobs_named_in": jenkins_rest.jobs_named_in,
+        },
+    )
+    ctx.workspace = str(tmp_path)
+    ctx.prompt = "How many Jenkins jobs are there, by folder?"
+
+    await inspect.run(ctx)
+
+    assert "(top level): 1, CI_Pipelines: 2." in opencode.await_args.args[1]
+
+
 def test_the_planner_is_told_to_look_up_jenkins_and_to_refuse_other_changes():
     """2026-12-03/04: "Which Jenkins jobs failed recently?" got a respond-only
     plan that said the agent had no Jenkins access, and "Delete the job ..."
