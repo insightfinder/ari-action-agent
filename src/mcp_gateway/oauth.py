@@ -263,7 +263,8 @@ class AriOAuthProvider:
         client = await self.get_client(pending.client_id)
         if client is None:
             return _page("Unknown app", "<h1>Unknown app</h1><p>Start the connection again from your app.</p>", 400)
-        pending.binding = secrets.token_urlsafe(32)
+        if not pending.binding:
+            pending.binding = secrets.token_urlsafe(32)
         redirect = str(pending.params.redirect_uri)
         app_name = client.client_name or "An app"
         body = (

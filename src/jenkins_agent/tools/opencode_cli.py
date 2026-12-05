@@ -11,15 +11,23 @@ server. Locked down further than the oncall agents' opencode wiring
 accordingly: edit and bash both denied outright, not just scoped.
 
 Tool permissions are written out as explicit, exact tool names rather
-than a `jenkins_*` wildcard. The plugin has no stop/cancel tool, which is
-why tools/jenkins_rest.py keeps a direct-REST `stop_build` fallback.
+than a `jenkins_*` wildcard. Newer plugin versions have a cancelBuild
+tool, but stopping still goes through tools/jenkins_rest.py's direct-REST
+`stop_build` from execute_action, so cancelBuild stays denied to every
+agent.
 """
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
-from common.opencode_runtime import merge_traces, run_opencode as _run_opencode  # noqa: F401  (re-exported)
+import structlog
+
+from common.opencode_runtime import OpencodeStalled, merge_traces, run_opencode as _run_opencode  # noqa: F401  (re-exported)
+from jenkins_agent.tools import jenkins_rest
+
+logger = structlog.get_logger()
 
 # Mirrors configs/jenkins/capabilities.yaml's capability→agent mapping.
 # resolve_target/inspect/diagnose/propose_action all only ever need read
@@ -34,6 +42,17 @@ CAPABILITY_AGENTS = {
 }
 
 
+READ_ONLY_AGENTS = frozenset({"ari-jenkins-read"})
+
+# A read step that prints no opencode event for this long is killed and run
+# once more in a fresh session (see common.opencode_runtime's
+# _collect_with_idle_limit for why). Healthy steps print an event every few
+# seconds; the stalls seen on 2026-12-04 lasted 210-285 s. ari-jenkins-act
+# gets the same limit but is never rerun here: execute_action first checks
+# Jenkins for the build the stalled run may already have started.
+READ_IDLE_SECONDS = float(os.getenv("JENKINS_OPENCODE_IDLE_SECONDS", "90"))
+
+
 def _no_delegation_tools() -> dict[str, bool]:
     """Same reasoning as the oncall agent's identical helper (see
     ari_oncall_agent/tools/opencode_cli.py) — opencode's built-in `task`
@@ -45,7 +64,7 @@ def _no_delegation_tools() -> dict[str, bool]:
 
 _MCP_SERVER_NAME = "jenkins"
 
-_MUTATING_TOOLS = ("triggerBuild", "updateBuild", "rebuildBuild", "replayBuild")
+_MUTATING_TOOLS = ("triggerBuild", "updateBuild", "rebuildBuild", "replayBuild", "cancelBuild", "createPipeline")
 
 
 def _jenkins_tools(**overrides: bool) -> dict[str, bool]:
@@ -130,6 +149,60 @@ def write_config(workdir: str, llm: dict, jenkins: dict) -> str:
     return str(path)
 
 
+def deny_tools_not_marked_read_only(config_path: Path, mcp_tools: list[dict]) -> list[str]:
+    """Adds an exact-name `False` for every tool the plugin does not mark
+    readOnlyHint, in the global block and every agent block, without
+    overriding an entry already there (ari-jenkins-act keeps triggerBuild).
+
+    _MUTATING_TOOLS alone is a list of the tools known when it was written:
+    a plugin upgrade added cancelBuild and createPipeline, and on 2026-12-03
+    resolve_target called cancelBuild on three running builds before any
+    proposal was shown. A `jenkins_*` wildcard is not an option (see
+    test_no_tools_permission_anywhere_uses_a_wildcard), so the live tool
+    list supplies the exact names instead."""
+    denied = sorted(
+        f"{_MCP_SERVER_NAME}_{tool['name']}"
+        for tool in mcp_tools
+        if tool.get("name") and (tool.get("annotations") or {}).get("readOnlyHint") is not True
+    )
+    cfg = json.loads(config_path.read_text())
+    for block in [cfg["tools"]] + [definition["tools"] for definition in cfg["agent"].values()]:
+        for name in denied:
+            block.setdefault(name, False)
+    config_path.write_text(json.dumps(cfg, indent=2))
+    return denied
+
+
+def forbidden_calls(config_path: Path, agent: str, tool_call_counts: dict) -> list[str]:
+    """Tools this run called although its config denied them."""
+    cfg = json.loads(config_path.read_text())
+    effective = {**cfg.get("tools", {}), **cfg.get("agent", {}).get(agent, {}).get("tools", {})}
+    return sorted(name for name in tool_call_counts if effective.get(name) is False)
+
+
+async def _deny_live_unmarked_tools(ctx, config_path: Path) -> None:
+    try:
+        mcp_tools = await jenkins_rest.list_mcp_tools(ctx.config["jenkins"])
+    except Exception as exc:
+        logger.warning(
+            "jenkins_mcp_tool_list_failed",
+            request_id=ctx.request_id,
+            capability=ctx.capability,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        return
+    denied = deny_tools_not_marked_read_only(config_path, mcp_tools)
+    unknown = sorted(set(denied) - {f"{_MCP_SERVER_NAME}_{name}" for name in _MUTATING_TOOLS})
+    logger.info(
+        "jenkins_mcp_tools_denied",
+        request_id=ctx.request_id,
+        capability=ctx.capability,
+        tools=len(mcp_tools),
+        denied=denied,
+        not_in_static_list=unknown,
+    )
+
+
 async def run_opencode(ctx, instruction: str, *, continue_session: bool | None = None) -> dict:
     """Thin wrapper over common.opencode_runtime.run_opencode: resolves
     this agent kind's opencode agent name for the calling capability, plus
@@ -137,7 +210,44 @@ async def run_opencode(ctx, instruction: str, *, continue_session: bool | None =
     way:
 
         result = await ctx.tool("opencode")(ctx, "<instruction>")
-    """
+
+    Before the run, every tool the live plugin does not mark read-only is
+    denied by exact name; after it, a call to any denied tool fails the step
+    so nothing is built on top of a change nobody approved."""
     agent = CAPABILITY_AGENTS[ctx.capability]
+    config_path = Path(ctx.workspace) / "opencode.json"
+    if config_path.exists():
+        await _deny_live_unmarked_tools(ctx, config_path)
     env = tls_env(ctx.config["jenkins"], ctx.repo_dir)
-    return await _run_opencode(ctx, instruction, agent, continue_session=continue_session, extra_env=env or None)
+    if agent in READ_ONLY_AGENTS:
+        try:
+            result = await _run_opencode(
+                ctx, instruction, agent, continue_session=continue_session, extra_env=env or None,
+                idle_seconds=READ_IDLE_SECONDS,
+            )
+        except OpencodeStalled as exc:
+            logger.warning("jenkins_opencode_rerun", request_id=ctx.request_id, capability=ctx.capability, reason=str(exc))
+            result = await _run_opencode(
+                ctx, instruction, agent, continue_session=False, extra_env=env or None,
+                idle_seconds=READ_IDLE_SECONDS,
+            )
+    else:
+        result = await _run_opencode(
+            ctx, instruction, agent, continue_session=continue_session, extra_env=env or None,
+            idle_seconds=READ_IDLE_SECONDS,
+        )
+    if config_path.exists():
+        called = forbidden_calls(config_path, agent, result.get("trace", {}).get("tool_call_counts", {}))
+        if called:
+            logger.error(
+                "jenkins_denied_tool_called",
+                request_id=ctx.request_id,
+                capability=ctx.capability,
+                agent=agent,
+                tools=called,
+            )
+            raise RuntimeError(
+                f"opencode ({agent}) called {', '.join(called)} although this step may not change Jenkins; "
+                "the change may already have happened on the Jenkins side and must be checked there"
+            )
+    return result

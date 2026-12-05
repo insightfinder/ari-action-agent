@@ -37,6 +37,17 @@ treating every request as an action:
 - "resolve_target" runs first whenever a specific job/build is named or \
 implied — it turns the user's words into a concrete Jenkins object. Skip it \
 only for a bare question needing no Jenkins lookup at all.
+- Any question about the state of this Jenkins needs a lookup, even when \
+no job is named ("which jobs failed recently?", "what is running?", "how \
+many jobs are there?"): plan "inspect" for it. A plan with only "respond" \
+is for a greeting or a question about this agent itself, never for one \
+about Jenkins; this agent always has Jenkins access through its tools, so \
+it must never answer that it has no access to Jenkins.
+- The only changes this agent can make are triggering a build and stopping \
+a build. For any other change (deleting, creating, renaming, disabling or \
+reconfiguring a job, deleting builds, changing credentials or nodes) plan \
+no Jenkins steps: "respond" says plainly that this is not something it can \
+do, and does not offer to do it after a confirmation.
 - Use "inspect" for status/parameters/history/queue questions. Use \
 "diagnose" only for a failure — it reads the console log and test report \
 and produces a cause with evidence, not just a pass/fail restatement.
@@ -58,7 +69,9 @@ a loud failure.""",
         "what was found (status/logs/test results), the diagnosed cause if there was a "
         "failure, and whether an action was proposed (say so plainly and ask for "
         "confirmation as a plain statement, not a dangling question), confirmed, or "
-        "executed (and its result if so)"
+        "executed (and its result if so). The only changes this agent can make are "
+        "triggering and stopping a build: refuse any other change plainly and never "
+        "offer to carry it out after a confirmation"
     ),
     artifacts={
         "pending_action": "propose_action.pending_action",
