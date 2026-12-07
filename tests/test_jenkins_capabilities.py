@@ -417,6 +417,14 @@ def test_read_agent_leaves_every_read_only_jenkins_tool_reachable(tmp_path):
             assert block.get(tool, True) is not False, f"{tool} must stay reachable"
 
 
+def test_write_config_points_opencode_at_a_base_url(tmp_path):
+    llm = {"provider": "moonshotai", "api_key": "k", "model": "kimi-linear-48b", "base_url": "https://pod/v1"}
+    path = opencode_cli.write_config(str(tmp_path), llm, _JENKINS_CONFIG)
+    provider = json.loads(Path(path).read_text())["provider"]["moonshotai"]
+    assert provider["options"] == {"apiKey": "k", "baseURL": "https://pod/v1"}
+    assert provider["models"] == {"kimi-linear-48b": {"name": "kimi-linear-48b", "tool_call": True}}
+
+
 def test_no_tools_permission_anywhere_uses_a_wildcard(tmp_path):
     """opencode runs with --auto, so a permission entry is only as good as
     its match. A wildcard fails open in one direction (stops matching, denies

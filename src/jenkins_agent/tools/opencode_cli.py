@@ -19,7 +19,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from common.opencode_runtime import merge_traces, run_opencode as _run_opencode  # noqa: F401  (re-exported)
+from common.opencode_runtime import merge_traces, provider_config, run_opencode as _run_opencode  # noqa: F401  (re-exported)
 
 # Mirrors configs/jenkins/capabilities.yaml's capability→agent mapping.
 # resolve_target/inspect/diagnose/propose_action all only ever need read
@@ -111,7 +111,7 @@ def write_config(workdir: str, llm: dict, jenkins: dict) -> str:
     """
     config: dict[str, Any] = {
         "$schema": "https://opencode.ai/config.json",
-        "provider": {llm["provider"]: {"options": {"apiKey": llm["api_key"]}}},
+        "provider": provider_config(llm),
         "tools": {"task": False, **_jenkins_tools()},
         "agent": _AGENT_DEFS,
         "mcp": {
