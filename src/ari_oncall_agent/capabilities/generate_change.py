@@ -1,5 +1,13 @@
+import os
+import re
+
 from common.opencode_runtime import merge_traces
 from common.capabilities_base import StepContext
+
+# Notes a model writes about its own work (FIX_SUMMARY.md, PR_SUMMARY.md,
+# verify_fix.txt on test, 2026-12-07) and then leaves in the change. The
+# TITLE/SUMMARY sections are where that text belongs.
+_SCRATCH_NOTE = re.compile(r"(summary|notes?|report|scratch|verif|fix).*\.(md|txt)$", re.IGNORECASE)
 
 _TITLE_MARKER = "TITLE:"
 _SUMMARY_MARKER = "SUMMARY:"
@@ -65,6 +73,13 @@ def _extract_summary(text: str) -> str | None:
     if idx == -1:
         return None
     return text[idx + len(_SUMMARY_MARKER) :].strip()
+
+
+def _is_scratch_note(path: str, prompt: str) -> bool:
+    """A newly created .md/.txt whose name says it is a summary, notes, a
+    report or a verification log, unless the request itself names it."""
+    name = os.path.basename(path)
+    return bool(_SCRATCH_NOTE.search(name)) and name.lower() not in prompt.lower()
 
 
 def _safe_title(text: str, max_len: int = _MAX_TITLE_LEN) -> str:
@@ -139,7 +154,11 @@ async def run(ctx: StepContext) -> dict:
           "incident, briefly identify the root cause before editing; if the request "
           "already names the exact fields/files/behavior to change, there's nothing to "
           "investigate first — go straight to editing. "
-          "Make the smallest change that fully satisfies the request. End your response "
+          "Make the smallest change that fully satisfies the request. Do not create notes, "
+          "summaries, reports or verification logs as files (e.g. FIX_SUMMARY.md, "
+          "PR_SUMMARY.md, verify_fix.txt); the sections below are the only place for that. "
+          "Only add a new file when it is part of the change itself, such as a test in the "
+          "project's existing test layout. End your response "
           "with two marked sections: a line reading exactly 'TITLE:' followed on the same "
           "line by a short, complete PR title (one finished sentence or phrase, e.g. 'Add "
           "fetch_all_log_and_metric_projects tool' — never a fragment cut off mid-word, "
@@ -174,6 +193,8 @@ async def run(ctx: StepContext) -> dict:
     # the diff and the file list below complete without ever sweeping in a
     # scratch file. Only files, not the whole tree.
     created = sorted(set(await untracked_files(ctx.repo_dir)) - untracked_before)
+    dropped = [path for path in created if _is_scratch_note(path, ctx.prompt)]
+    created = [path for path in created if path not in dropped]
     await ctx.tool("git_intent_to_add")(ctx.repo_dir, created)
 
     diff = await git_diff(ctx.repo_dir)
@@ -227,5 +248,6 @@ async def run(ctx: StepContext) -> dict:
         "summary": summary,
         "diff": diff,
         "changed_files": changed_files,
+        "dropped_files": dropped,
         "trace": trace,
     }
