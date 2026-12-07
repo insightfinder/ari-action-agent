@@ -7689,3 +7689,25 @@ the live e2e on test will run it), deployed image.
   stayed critical with cause `autoscaler_cannot_help` (max node group size reached), and the e2e crash, OOM and
   bad-image fixtures were all found. Still not verified: the reply model's wording and the write scenarios under
   the 0.3.22 policy (both need the live run).
+
+
+## 2026-12-07 - II-25740 on stg: eks-fluxcd ari-k8s to oncallari 0.3.23 (edited in eks-fluxcd main, not pushed)
+
+- PR #30 merged into `staging` (0e6e2c2, 02:42 UTC). Flux image automation moved stg's ari-agent-api and
+  ari-k8s-agent-worker to `2612070242-staging` on its own (eks-fluxcd 0e6a3d2c8, 388c9d69b); the new worker was
+  Running on stg by 02:46, still on chart oncallari 0.3.13 (release v19). 0.3.13 lacks the RBAC (list reads,
+  pods/resize, pods delete, PVC patch), the protection env and the ValidatingAdmissionPolicy the new code expects,
+  so stg's new write and listing paths fail until the chart moves.
+- eks-fluxcd `main` working tree (fast-forwarded to origin/main), uncommitted: `apps/stg/ari-k8s-values.yaml` chart 0.3.13 -> 0.3.23 (the version stg's
+  ari-oncall already runs) and `protection.admissionPolicy: true` as on test-fluxcd. Only stg; prod untouched.
+- Checked: `kustomize build --load-restrictor LoadRestrictionsNone apps/stg` gives ari-k8s 0.3.23 with the
+  protection value; `helm template` of oncallari 0.3.23 (charts origin/main) with base + stg values renders the
+  extra RBAC, K8S_AGENT_PROTECTED_* env, ALLOW_PLAINTEXT_TEMPORAL_PAYLOADS=false and the policy + binding; stg
+  serves admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy (read only, no policy there yet).
+- Pushed by the user as eks-fluxcd 0572a1b6f. Read-only check on stg 07:47-07:55 UTC: HelmRelease ari-k8s v20 on
+  oncallari 0.3.23, Ready; ari-k8s-api and ari-k8s-worker pods restarted and Running (worker_starting, no errors);
+  policy ari-k8s-protected (observedGeneration 1, no type-checking warnings) and its binding exist; worker has
+  K8S_AGENT_PROTECTED_NAMESPACES/WORKLOADS. `auth can-i --as` the ari-k8s SA: patch pods --subresource=resize,
+  delete pods, patch PVCs, patch deployments, list statefulsets/services yes; list configmaps, patch statefulsets,
+  delete PVCs no. Kustomization apps Ready (revision 96ededae).
+- Not verified: the agent's write paths under the policy on stg (no live run there; stg is read-only from here).
