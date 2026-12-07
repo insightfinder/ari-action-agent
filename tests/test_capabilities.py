@@ -574,6 +574,44 @@ async def test_generate_change_stages_only_the_newly_created_file_among_untracke
 
 
 @pytest.mark.asyncio
+async def test_generate_change_leaves_its_own_notes_out_of_the_change():
+    # PR #68 on OnCall-ARI-InfraCore-testing (test, 2026-12-07): the model
+    # committed FIX_SUMMARY.md, PR_SUMMARY.md and verify_fix.txt next to the
+    # real fix.
+    opencode = AsyncMock(return_value={"text": "TITLE: Fix leak\nSUMMARY:\nFixed it.", "trace": _STUB_TRACE})
+    created = [
+        "FIX_SUMMARY.md",
+        "PR_SUMMARY.md",
+        "verify_fix.txt",
+        "docs/notes.txt",
+        "src/main/java/Repo.java",
+        "src/test/java/RepoTest.java",
+    ]
+    tools = _change_tools(opencode, "diff --git a/src/main/java/Repo.java", ["src/main/java/Repo.java"], untracked=[[], created])
+    ctx = _ctx(results={}, tools=tools, capability="generate_change")
+
+    result = await opencode_change.run(ctx)
+
+    tools["git_intent_to_add"].assert_awaited_once_with(
+        ctx.repo_dir, ["src/main/java/Repo.java", "src/test/java/RepoTest.java"]
+    )
+    assert result["dropped_files"] == ["FIX_SUMMARY.md", "PR_SUMMARY.md", "docs/notes.txt", "verify_fix.txt"]
+
+
+@pytest.mark.asyncio
+async def test_generate_change_keeps_a_doc_file_the_request_asked_for():
+    opencode = AsyncMock(return_value={"text": "TITLE: Add notes\nSUMMARY:\nAdded them.", "trace": _STUB_TRACE})
+    tools = _change_tools(opencode, "diff --git a/RELEASE_NOTES.md", ["RELEASE_NOTES.md"], untracked=[[], ["RELEASE_NOTES.md", "CONTRIBUTING.md"]])
+    ctx = _ctx(results={}, tools=tools, capability="generate_change")
+    ctx.prompt = "Add a RELEASE_NOTES.md and a CONTRIBUTING.md"
+
+    result = await opencode_change.run(ctx)
+
+    tools["git_intent_to_add"].assert_awaited_once_with(ctx.repo_dir, ["CONTRIBUTING.md", "RELEASE_NOTES.md"])
+    assert result["dropped_files"] == []
+
+
+@pytest.mark.asyncio
 async def test_the_empty_tree_message_does_not_accuse_an_honest_model_of_lying():
     # Two different things reach this guard and the message has to be true
     # of both. Seen live on stg (2026-10-09) one hour after the fabricated

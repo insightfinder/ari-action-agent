@@ -36,6 +36,26 @@ def _ensure_propose_pr_by_default(plan: Plan, options: dict) -> list[Step]:
         return [*plan.steps, Step(capability="propose_pr")]
     return plan.steps
 
+
+def _ensure_verify_when_asked(steps: list[Step], options: dict) -> list[Step]:
+    """`options.verify` asks for the build/test step outright, so it runs
+    even when the planner leaves it out or its output was unusable and the
+    fallback plan (which has no verify) ran instead. Seen on stg and test,
+    2026-12-07: a small self-hosted model's planner JSON did not parse.
+    Inserted right after generate_change, which is where verify's
+    on_failure loop expects it. `skip_tests` still wins."""
+    if not options.get("verify") or options.get("skip_tests"):
+        return steps
+    names = [step.capability for step in steps]
+    if "generate_change" not in names or "verify" in names:
+        return steps
+    at = names.index("generate_change") + 1
+    return [*steps[:at], Step(capability="verify"), *steps[at:]]
+
+
+def _default_steps(plan: Plan, options: dict) -> list[Step]:
+    return _ensure_verify_when_asked(_ensure_propose_pr_by_default(plan, options), options)
+
 META = AgentMeta(
     description=(
         "On-call agent that takes an incident/prompt plus repo + LLM "
@@ -164,7 +184,7 @@ the capability already has a sensible default.""",
         "root_cause": "generate_change.root_cause",
         "pull_request": "publish_pr.pr",
     },
-    default_step_policy=_ensure_propose_pr_by_default,
+    default_step_policy=_default_steps,
     # Turns on the human-in-the-loop gate for this agent kind: tells
     # `plan_task`'s confirmation bypass which capability an approved
     # proposal resumes into, and makes `respond.execution_fact` compute
