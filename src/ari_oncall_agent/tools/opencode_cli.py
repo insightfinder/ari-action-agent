@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from common import skills
-from common.opencode_runtime import merge_traces, opencode_config_home, run_opencode as _run_opencode  # noqa: F401  (re-exported)
+from common.opencode_runtime import merge_traces, opencode_config_home, provider_config, run_opencode as _run_opencode  # noqa: F401  (re-exported)
 from common.settings import get_settings
 from ..protected_branches import protected_branches
 from .build_cache import reserve_build_cache_home
@@ -228,11 +228,7 @@ def write_config(workdir: str, llm: dict, repo: dict, *, include_github_mcp: boo
 
     config: dict[str, Any] = {
         "$schema": "https://opencode.ai/config.json",
-        "provider": {
-            # Well-known provider id (e.g. "openai", "anthropic") — opencode
-            # already knows its model catalog; we only need to override auth.
-            llm["provider"]: {"options": {"apiKey": llm["api_key"]}}
-        },
+        "provider": provider_config(llm),
         # Every tool from the github MCP server is off by default; only the
         # ari-publish agent re-enables it (see _AGENT_DEFS) — reached only
         # as publish_pr's fallback (capabilities/publish_pr.py), not on the
@@ -374,7 +370,7 @@ def skill_agent_definition(skill: skills.Skill, skill_dir: str) -> dict:
 def write_skill_config(path: str, llm: dict, skill: skills.Skill, skill_dir: str) -> str:
     config: dict[str, Any] = {
         "$schema": "https://opencode.ai/config.json",
-        "provider": {llm["provider"]: {"options": {"apiKey": llm["api_key"]}}},
+        "provider": provider_config(llm),
         "tools": {"github_*": False, "task": False},
         "agent": {CAPABILITY_AGENTS["run_skill"]: skill_agent_definition(skill, skill_dir)},
     }

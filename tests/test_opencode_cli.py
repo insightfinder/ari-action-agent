@@ -125,6 +125,43 @@ def test_every_agent_disables_the_task_delegation_tool():
         assert definition.get("tools", {}).get("task") is False, f"{name} must disable the task tool"
 
 
+def test_write_config_overrides_only_the_key_without_a_base_url(tmp_path):
+    path = write_config(
+        str(tmp_path), {"provider": "moonshotai", "api_key": "sk-x", "model": "kimi-k3.1-pro"}, {"url": "https://github.com/x/y"}
+    )
+    cfg = json.loads(Path(path).read_text())
+    assert cfg["provider"] == {"moonshotai": {"options": {"apiKey": "sk-x"}}}
+
+
+def test_write_config_points_opencode_at_the_base_url_and_declares_the_model(tmp_path):
+    # A self-hosted model (vLLM on RunPod) is not in opencode's catalog, and
+    # without baseURL opencode would send the request, and its key, to the
+    # provider's public endpoint instead.
+    llm = {
+        "provider": "moonshotai",
+        "api_key": "sk-x",
+        "model": "kimi-linear-48b",
+        "base_url": "https://pod-8000.proxy.runpod.net/v1",
+    }
+    path = write_config(str(tmp_path), llm, {"url": "https://github.com/x/y"})
+    cfg = json.loads(Path(path).read_text())
+    assert cfg["provider"] == {
+        "moonshotai": {
+            "options": {"apiKey": "sk-x", "baseURL": "https://pod-8000.proxy.runpod.net/v1"},
+            "models": {"kimi-linear-48b": {"name": "kimi-linear-48b", "tool_call": True}},
+        }
+    }
+
+
+def test_write_skill_config_uses_the_same_provider_block(tmp_path, monkeypatch):
+    llm = {"provider": "openai", "api_key": "sk-x", "model": "m", "base_url": "http://proxy:4000/v1"}
+    monkeypatch.setattr(opencode_cli, "skill_agent_definition", lambda *_: {"mode": "primary"})
+    path = opencode_cli.write_skill_config(str(tmp_path / "opencode.json"), llm, SimpleNamespace(name="demo"), str(tmp_path))
+    cfg = json.loads(Path(path).read_text())
+    assert cfg["provider"]["openai"]["options"]["baseURL"] == "http://proxy:4000/v1"
+    assert cfg["provider"]["openai"]["models"] == {"m": {"name": "m", "tool_call": True}}
+
+
 def test_write_config_disables_task_tool_globally_too(tmp_path):
     path = write_config(
         str(tmp_path), {"provider": "openai", "api_key": "sk-x", "model": "gpt-5"}, {"url": "https://github.com/x/y"}

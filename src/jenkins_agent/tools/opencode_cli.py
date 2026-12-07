@@ -24,7 +24,7 @@ from typing import Any
 
 import structlog
 
-from common.opencode_runtime import OpencodeStalled, merge_traces, run_opencode as _run_opencode  # noqa: F401  (re-exported)
+from common.opencode_runtime import OpencodeStalled, merge_traces, provider_config, run_opencode as _run_opencode  # noqa: F401  (re-exported)
 from jenkins_agent.tools import jenkins_rest
 
 logger = structlog.get_logger()
@@ -130,7 +130,7 @@ def write_config(workdir: str, llm: dict, jenkins: dict) -> str:
     """
     config: dict[str, Any] = {
         "$schema": "https://opencode.ai/config.json",
-        "provider": {llm["provider"]: {"options": {"apiKey": llm["api_key"]}}},
+        "provider": provider_config(llm),
         "tools": {"task": False, **_jenkins_tools()},
         "agent": _AGENT_DEFS,
         "mcp": {

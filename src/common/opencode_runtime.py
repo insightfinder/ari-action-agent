@@ -536,6 +536,28 @@ def opencode_config_home(workspace: str) -> str:
     return os.path.join(workspace, ".opencode-state", "config")
 
 
+def provider_config(llm: dict) -> dict:
+    """The `provider` block of a per-request opencode.json.
+
+    Without `llm.base_url` only the key is overridden and opencode resolves
+    the model from its own catalog for that provider id. With it, the same
+    provider is pointed at that endpoint (a self-hosted vLLM, a proxy) and
+    the model is declared, since a self-hosted model name is usually not in
+    the catalog and opencode refuses a model it does not know.
+    """
+    options = {"apiKey": llm["api_key"]}
+    base_url = llm.get("base_url")
+    if not base_url:
+        return {llm["provider"]: {"options": options}}
+    options["baseURL"] = base_url
+    return {
+        llm["provider"]: {
+            "options": options,
+            "models": {llm["model"]: {"name": llm["model"], "tool_call": True}},
+        }
+    }
+
+
 async def run_opencode(
     ctx,
     instruction: str,
