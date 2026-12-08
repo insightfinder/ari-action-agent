@@ -11,6 +11,14 @@ tools:
     module: k8s_agent.tools.read
     function: list_deployments
 
+  list_workloads:       # {kind, namespace, name} of every Deployment, StatefulSet, DaemonSet and CronJob
+    module: k8s_agent.tools.read
+    function: list_workloads
+
+  get_workload:         # one Deployment, StatefulSet, DaemonSet or CronJob as its view (changes: Deployments only)
+    module: k8s_agent.tools.read
+    function: get_workload
+
   list_deployment_views:
     module: k8s_agent.tools.read
     function: list_deployment_views
@@ -23,9 +31,21 @@ tools:
     module: k8s_agent.tools.read
     function: list_pods
 
+  list_pods_on_node:    # every pod bound to one node (field selector spec.nodeName)
+    module: k8s_agent.tools.read
+    function: list_pods_on_node
+
+  get_node:             # one node as its view, or null when it no longer exists
+    module: k8s_agent.tools.read
+    function: get_node
+
   list_events:
     module: k8s_agent.tools.read
     function: list_events
+
+  list_probe_kills:     # containers the kubelet restarted for a failed startup/liveness probe (Killing events)
+    module: k8s_agent.tools.read
+    function: list_probe_kills
 
   get_pod_log:
     module: k8s_agent.tools.read
@@ -39,6 +59,30 @@ tools:
     module: k8s_agent.tools.read
     function: find_autoscaler
 
+  get_pod:
+    module: k8s_agent.tools.read
+    function: get_pod
+
+  list_views:           # any catalog kind as whitelisted views; 403/404 raise typed errors (reported as gaps)
+    module: k8s_agent.tools.read
+    function: list_views
+
+  namespace_names:
+    module: k8s_agent.tools.read
+    function: namespace_names
+
+  get_field_owners:     # managedFields: which field managers set given fields (manager names only)
+    module: k8s_agent.tools.read
+    function: get_field_owners
+
+  get_replicaset_controller:  # {kind, name} of the controller owning a ReplicaSet (a pod's Deployment)
+    module: k8s_agent.tools.read
+    function: get_replicaset_controller
+
+  get_resize_support:   # discovery (/api/v1 pods/resize) and /version, read live
+    module: k8s_agent.tools.read
+    function: get_resize_support
+
   list_nodes:
     module: k8s_agent.tools.read
     function: list_nodes
@@ -46,6 +90,10 @@ tools:
   get_ca_status:
     module: k8s_agent.tools.read
     function: get_ca_status
+
+  list_scheduling_events:  # Normal and Warning scheduling/Cluster Autoscaler events of a namespace and kube-system
+    module: k8s_agent.tools.read
+    function: list_scheduling_events
 
   list_pdbs:
     module: k8s_agent.tools.read
@@ -55,6 +103,22 @@ tools:
     module: k8s_agent.tools.read
     function: get_pvcs
 
+  list_pvcs:            # namespace/name of every PVC (resolution of a disk-resize request)
+    module: k8s_agent.tools.read
+    function: list_pvcs
+
+  get_pvc:              # one PVC as expand_pvc judges it (size, resize state, who applies it)
+    module: k8s_agent.tools.read
+    function: get_pvc
+
+  get_storageclass:
+    module: k8s_agent.tools.read
+    function: get_storageclass
+
+  list_statefulsets:    # a namespace's StatefulSets with their claim templates
+    module: k8s_agent.tools.read
+    function: list_statefulsets
+
   get_flux_chain:
     module: k8s_agent.tools.read
     function: get_flux_chain
@@ -63,11 +127,23 @@ tools:
     module: k8s_agent.tools.rollout
     function: wait_rollout
 
+  wait_resize:
+    module: k8s_agent.tools.rollout
+    function: wait_resize
+
+  wait_pod_replaced:    # a deleted pod: old uid gone, replacement ready and stable
+    module: k8s_agent.tools.rollout
+    function: wait_pod_replaced
+
+  wait_pvc_expanded:    # a grown PVC: its capacity reaches the approved size
+    module: k8s_agent.tools.rollout
+    function: wait_pvc_expanded
+
   # ---- writes
   dry_run_patch:        # always dryRun=All — cannot change the cluster
     module: k8s_agent.tools.write
     function: dry_run_patch
 
-  patch_workload:       # the real write; listed only on apply_approved_change
+  patch_workload:       # the real write (patch, or a pod delete); listed only on apply_approved_change
     module: k8s_agent.tools.write
     function: patch_workload

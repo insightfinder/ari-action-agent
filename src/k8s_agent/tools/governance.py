@@ -10,6 +10,7 @@ Two separate questions with separate consequences:
   change, but decides what the user must be told about it lasting.
 """
 
+import re
 from datetime import datetime, timedelta, timezone
 
 KEDA_GENERATED_HPA_PREFIX = "keda-hpa-"
@@ -139,3 +140,59 @@ def drift_notice(ownership: dict, chain: dict | None = None) -> str:
             f"chart's value.{detail}"
         )
     return "This object has no GitOps or Helm owner: the change persists, but nothing in version control records it."
+
+
+def deployment_of(pod: dict) -> str | None:
+    """The Deployment that owns `pod` (a pod view), read from its ReplicaSet owner and pod-template-hash label."""
+    owner = pod.get("owner_name")
+    template_hash = (pod.get("labels") or {}).get("pod-template-hash")
+    if pod.get("owner_kind") == "ReplicaSet" and owner and template_hash and owner.endswith(f"-{template_hash}"):
+        return owner[: -len(template_hash) - 1]
+    return None
+
+
+async def confirmed_deployment_of(ctx, pod: dict) -> tuple[str | None, str | None]:
+    """`(deployment, None)` when `pod`'s ReplicaSet is controlled by the Deployment its name points to, else
+    `(None, what controls it)`. For a change to the pod itself (delete, in-place resize), the owner is read from
+    the ReplicaSet rather than taken from `deployment_of`'s name match."""
+    name = deployment_of(pod)
+    if not name:
+        return None, pod.get("owner_kind") or "none"
+    controller = await ctx.tool("get_replicaset_controller")(pod["namespace"], pod["owner_name"])
+    if controller == {"kind": "Deployment", "name": name}:
+        return name, None
+    held_by = f"{controller['kind']} {controller['name']}" if controller else "no controller"
+    return None, f"ReplicaSet {pod['owner_name']} ({held_by})"
+
+
+# The workload kinds this agent resolves a request to (find_workload) and changes as a whole.
+WORKLOAD_KINDS = ("Deployment", "StatefulSet", "DaemonSet")
+
+
+def workload_of(pod: dict) -> tuple[str, str] | None:
+    """`(kind, name)` of the workload that owns `pod` (a pod view): a Deployment through its ReplicaSet, or a
+    StatefulSet or DaemonSet directly. None for a bare pod, a Job's pod or a static (mirror) pod."""
+    deployment = deployment_of(pod)
+    if deployment:
+        return "Deployment", deployment
+    if pod.get("owner_kind") in ("StatefulSet", "DaemonSet") and pod.get("owner_name"):
+        return pod["owner_kind"], pod["owner_name"]
+    return None
+
+
+# What find_workload resolves a request to: the workloads above, plus a CronJob (read only, like the rest but
+# Deployments).
+RESOLVABLE_KINDS = (*WORKLOAD_KINDS, "CronJob")
+
+
+def is_cronjob_job(job: str | None, cronjob: str) -> bool:
+    """Whether a Job name is one `cronjob` makes on its schedule: `<cronjob>-<minutes since epoch>`. Read from
+    the name: a pod view carries its Job, not the Job's own owner. A Job someone made by hand
+    (`kubectl create job --from=cronjob/...`) has a name of their choosing and is not counted."""
+    return bool(job) and re.fullmatch(rf"{re.escape(cronjob)}-\d{{8,}}", job) is not None
+
+
+def owned_by(pod: dict, kind: str, name: str) -> bool:
+    if kind == "CronJob":
+        return pod.get("owner_kind") == "Job" and is_cronjob_job(pod.get("owner_name"), name)
+    return workload_of(pod) == (kind, name)

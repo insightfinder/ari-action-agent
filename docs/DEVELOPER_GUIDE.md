@@ -515,21 +515,40 @@ a request never carries cluster credentials.
 ### What it does
 
 - **Health checks** (read-only, never paused): Pod-level findings for a
-  Deployment, a namespace or the whole cluster — crash loops with the
-  previous container's termination reason (OOMKilled vs a failing probe),
+  Deployment, StatefulSet, DaemonSet, CronJob, node, a namespace or the
+  whole cluster — crash loops with the previous container's termination
+  reason and what killed it (OOMKilled, a startup or liveness probe),
   image pull failures, unschedulable pods, restarts, warning events, usage
-  near limits — plus the gaps it could not check. Artifact: `health_report`.
-- **Changes**, always proposed first and applied only after approval:
+  near limits — plus the gaps it could not check. Events are read by rule
+  (`tools/event_context.py`): what a scheduler or kubelet wording means
+  (`context`, `scheduling`), and events that are over (pod or node gone, a
+  pod's start-up events once it is ready) go to `settled_events`; a scale-up
+  still starting or waiting for a Cluster Autoscaler node is `info`, not a
+  fault. Artifact: `health_report`.
+- **Listings** (read-only): any readable kind as a table, filtered,
+  sorted and capped in code. Artifact: `query_result`.
+- **Changes**, always proposed first and applied only after approval, to
+  Deployments (StatefulSets, DaemonSets, CronJobs and nodes are read only;
+  protected namespaces and workloads are never changed, see
+  docs/K8S_AGENT_INTERFACE.md), plus growing a StatefulSet's claim-template
+  PVC (`expand_pvc`):
   - replica count of a Deployment that no autoscaler manages;
   - min and/or max of the KEDA ScaledObject or HPA that manages a
     Deployment — **only when the request names the autoscaler and the
     values** (a plain "scale X to 5" on a managed Deployment is refused,
     with its current min/max);
   - CPU and/or memory requests/limits of one container — **only the fields
-    the request states values for**.
+    the request states values for** — in the template or in place on one
+    running pod;
+  - more time for a container to start (`set_startup_probe`), with the
+    time stated in the request;
+  - without a stated number, and only when the request's own words ask for
+    it (decided in code): a rolling restart, deleting one pod (never the
+    only ready one). Full list:
+    docs/K8S_AGENT_INTERFACE.md, "Action names".
 
   Never below 1 replica. Targets above `options.high_replica_threshold`
-  (default 50) are proposed with `risk_tier: critical`. CPU/memory values
+  (default 30) are proposed with `risk_tier: critical`. CPU/memory values
   above what one eligible node can give the container (allocatable minus
   DaemonSet requests, minus `options.node_headroom_ratio`, default 20%,
   minus the requests of the pod's other containers; CPU and memory taken
@@ -545,9 +564,10 @@ a request never carries cluster credentials.
   "llm": {"provider": "anthropic", "api_key": "...", "model": "..."},
   "options": {
     "namespace": "shop",
-    "high_replica_threshold": 50,
+    "high_replica_threshold": 30,
     "node_headroom_ratio": 0.2,
-    "include_logs": true
+    "include_logs": true,
+    "proposal_max_age_hours": 24
   }
 }
 ```
@@ -561,7 +581,12 @@ are `a2a-task:k8s`, `plan_task`, one `capability:<name>` per step (`check_health
 
 1. `message/send` "scale checkout to 5 replicas" → the task ends in
    `TASK_STATE_INPUT_REQUIRED` with a `pending_action` artifact: `id`,
-   `action` (`scale_replicas` | `set_autoscaler_bounds` | `set_resources`),
+   `action` (`scale_replicas` | `set_autoscaler_bounds` | `set_resources` |
+   `resize_pod` | `restart_rollout` | `delete_pod` | `expand_pvc` | `set_startup_probe`, see
+   docs/K8S_AGENT_INTERFACE.md; a restart or pod delete, which takes no
+   stated number, is proposed only when the request's own words ask for it;
+   `expand_pvc` grows only a StatefulSet's claim-template PVC, to a size
+   read from the request by code),
    `action_name` (the line an approval email shows), `before`/`after`,
    `clamped`, `risk_tier`, `risks`, `capacity_outlook`, the server-side
    `dry_run` result, `drift_notice`, `persistence`, and a `snapshot` of
@@ -570,10 +595,19 @@ are `a2a-task:k8s`, `plan_task`, one `capability:<name>` per step (`check_health
    whose config `DataPart` repeats `llm` and adds
    `"confirm_pending_action": {"id": "<pending_action.id>"}`. Decline:
    `POST /tasks/{id}:cancel`.
-3. The agent re-reads the target; if anything changed since the proposal
-   it refuses and nothing is applied, unless the target already holds the
-   approved values (a retried step whose first attempt wrote them), in
-   which case it skips the write and verifies. It writes at most once and
+3. The agent re-reads the target; if anything the change depends on
+   changed since the proposal (the object deleted and made again, its
+   replicas or the container's resources changed by someone else (for a
+   scale-up, any container's CPU/memory), an
+   autoscaler added or changed, a rollout since a proposed restart, a
+   PVC's size or StorageClass, ...) it refuses and nothing is applied,
+   unless the target already holds the approved values (a retried step
+   whose first attempt wrote them, as its field manager's ownership of
+   the fields shows), in which case it skips the write and verifies
+   (`applied.changed_since_proposal` lists what differed). A
+   proposal older than `options.proposal_max_age_hours` (default 24, from
+   the approving request's config; 0 turns it off) is refused the same
+   way. It writes at most once and
    verifies from cluster state; new pods must also stay up without a
    restart for 45 s after the rollout looks done. A
    `ProgressDeadlineExceeded` left over from a rollout that was already
@@ -588,9 +622,11 @@ are `a2a-task:k8s`, `plan_task`, one `capability:<name>` per step (`check_health
    Cluster Autoscaler could not add a node for these pods, e.g. an EC2
    quota; `autoscaler_cannot_help`; or `failed_scheduling`), `reverted`
    (the approved value was put back while or after it was verified —
-   replicas, resources or the autoscaler's bounds — e.g. by a GitOps
-   reconcile or a Helm upgrade), or `verification_unavailable` (applied,
-   but the rollout could not be checked). Every value in a proposal must
+   replicas, resources or the autoscaler's bounds —
+   e.g. by a GitOps reconcile, a Helm upgrade or image automation), or
+   `verification_unavailable` (applied, but the rollout could not be
+   checked). A deleted pod is verified by its replacement: the old uid
+   gone and a new pod ready and stable. Every value in a proposal must
    be stated in the quote the model extracted it from ("3 replicas"
    cannot back 2024), and a memory value must carry a real unit: `512m`
    (Kubernetes reads it as milli-bytes) or anything under 4Mi is refused.
@@ -636,7 +672,7 @@ including a code agent the on-call coordinator calls next:
 Worker image `ari-k8s-agent-worker` (`Dockerfile.k8s`, no shell tooling),
 API image `ari-agent-api` with `AGENT_KIND=k8s`. RBAC:
 `docs/examples/k8s-rbac.yaml` (enumerated, no Secrets, no exec, no
-create/delete). Set `TEMPORAL_PAYLOAD_ENCRYPTION_KEY` so request LLM keys
+create, and no delete except pods). Set `TEMPORAL_PAYLOAD_ENCRYPTION_KEY` so request LLM keys
 are encrypted in Temporal history. A temporary test-cluster deployment
 and fixtures: `deploy/k8s-agent-e2e/`; live scenarios:
 `scripts/k8s_agent_live_test.py`; sample client:
