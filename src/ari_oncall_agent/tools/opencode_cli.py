@@ -118,7 +118,7 @@ _AGENT_DEFS = {
     # branch, and its otherwise-broad bash access would silently permit it
     # without this.
     "ari-verify": {
-        "description": "Runs the project's build/lint/test suite and reports pass/fail.",
+        "description": "Builds the project, runs the tests that cover the change, and reports pass/fail.",
         "mode": "primary",
         "permission": {
             "edit": "deny",

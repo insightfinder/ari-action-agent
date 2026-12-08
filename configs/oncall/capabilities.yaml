@@ -68,8 +68,8 @@ capabilities:
     module: ari_oncall_agent.capabilities.verify
     description: >
       Use opencode (agent: ari-verify, can run arbitrary build/lint/test
-      commands but cannot edit files) to run the project's test suite
-      against the generated change. Opt-in, NOT part of the default
+      commands but cannot edit files) to build the project and run the
+      tests that cover the generated change (not the whole test suite). Opt-in, NOT part of the default
       pipeline: only include this step when the request explicitly asks
       for tests/verification to be run (e.g. "verify it works", "run the
       tests", "make sure it builds") — omit it for an ordinary bug
