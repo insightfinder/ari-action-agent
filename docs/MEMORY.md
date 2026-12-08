@@ -7254,3 +7254,52 @@ the live e2e on test will run it), deployed image.
   stayed critical with cause `autoscaler_cannot_help` (max node group size reached), and the e2e crash, OOM and
   bad-image fixtures were all found. Still not verified: the reply model's wording and the write scenarios under
   the 0.3.22 policy (both need the live run).
+
+## 2026-12-08 - verify builds the project and runs only the tests for the change (II-25920)
+
+**Why.** Ayush reported that the stg GitHub agent "always" failed in
+verify. The encrypted Temporal failure was
+`opencode (ari-verify) timed out after 1155s ... and was killed`. Over every
+execution stg still kept (77 runs, 2026-12-01 to 12-08), verify on
+InfrastructureCore was killed in 10 of 26 runs; the median was about 950s,
+and runs that finished took 148-1128s. OnCall-ARI-InfraCore-testing was
+killed in 3 of 11 runs. Small repos took 30-193s. A killed verify carries
+`inconclusive` into the proposal, so those changes reached the reviewer
+with nothing verified. The default instruction told `ari-verify` to "run
+this project's build/lint/test suite". One run made 10-11 bash calls of
+95-280s each, under a 2-CPU limit that throttled 40% of CFS periods.
+Earlier rounds raised the timeout (480 -> 900 -> 1200), added the build
+cache, more memory and the no-loopback rule. None of them changed what verify
+is asked to run, so the duration kept growing toward each new limit.
+
+Ruled out on stg: the build-cache PVC (mounted, `.m2` 2.6G and warm), OOM,
+orphaned processes, and agent code changes (staging had none from 12-03 to
+12-07).
+
+**Change.** `capabilities/verify.py` builds its default instruction from
+`results["generate_change"]["changed_files"]`, listing up to 30 paths. It asks
+for:
+1. a whole-project build including test sources (Maven
+   `mvn -o -q test-compile`, dropping `-o` only for a missing artifact), so
+   that every caller broken by a changed signature still fails here;
+2. only the tests named after the changed files plus the tests of their
+   direct users, at most 10 classes, in one command (`-Dtest=...
+   -Dsurefire.failIfNoSpecifiedTests=false`);
+3. the build alone when no such tests exist;
+4. at most 3 build or test commands in total.
+
+The vendored-jar paragraph from 2026-09 stays as it was. A planner-supplied
+`instruction` param is still used unchanged. The `verify` description in
+`capabilities.yaml` and the `ari-verify` agent description say the same.
+
+The full suite still runs: InfrastructureCore's
+`.github/workflows/unit-test-on-pr.yml` runs `mvn -B clean test` and the
+PowerMock profile on every pull request, including ARI's.
+
+**Verified:** `tests/test_capabilities.py` has 4 new tests: the scoped
+instruction and its file list, the 30-path cap, the no-file-list fallback,
+and the planner instruction being kept. Full suite on Linux (Python 3.14):
+1002 passed, 11 skipped. **Not yet verified live**: whether opencode keeps to
+the scope and how far verify durations drop on stg. Check the verify
+duration distribution on InfrastructureCore over a few days after this
+reaches staging.
