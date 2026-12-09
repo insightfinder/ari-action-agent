@@ -53,7 +53,7 @@ import time
 import structlog
 from opentelemetry.trace import SpanKind
 
-from . import skills, subprocess_watch, tracing
+from . import sandbox_user, skills, subprocess_watch, tracing
 from .settings import get_settings
 
 logger = structlog.get_logger()
@@ -528,6 +528,12 @@ async def run_opencode(
     # opencode.json the caller names (OPENCODE_CONFIG in `extra_env` for
     # oncall; the jenkins kind's in --dir), never from anything under
     # HOME/XDG_DATA_HOME.
+    # Under a sandbox lease (common/sandbox_user.py) opencode and everything
+    # it runs belong to an unprivileged uid that may have left symlinks or
+    # processes behind in an earlier call; root writes the state below only
+    # after those are gone, then hands it over.
+    sandboxed = sandbox_user.current() is not None
+    await sandbox_user.prepare_for_root(ctx.workspace)
     opencode_state_dir = os.path.join(ctx.workspace, ".opencode-state")
     os.makedirs(opencode_state_dir, exist_ok=True)
     skills.prepare(opencode_config_home(ctx.workspace))
@@ -538,9 +544,16 @@ async def run_opencode(
         "XDG_CACHE_HOME": os.path.join(opencode_state_dir, "cache"),
         "XDG_STATE_HOME": os.path.join(opencode_state_dir, "state"),
     }
+    if sandboxed:
+        # root's own HOME is unreadable to the sandbox uid.
+        base_env["HOME"] = os.path.join(opencode_state_dir, "home")
+        os.makedirs(base_env["HOME"], exist_ok=True)
+        sandbox_user.adopt(opencode_state_dir)
     env = {**base_env, **skills.opencode_env(), **(extra_env or {})}
     for name in drop_env:
         env.pop(name, None)
+    if sandboxed:
+        env = sandbox_user.child_env(env)
 
     start = time.monotonic()
     started_ns = time.time_ns()
@@ -549,6 +562,7 @@ async def run_opencode(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=env,
+        **sandbox_user.subprocess_kwargs(),
     )
     try:
         stdout, stderr = await _communicate(proc, agent, _subprocess_deadline(ctx))
@@ -558,6 +572,10 @@ async def run_opencode(
         record_spans(ctx, agent, [], started_ns, time.time_ns(), f"{type(exc).__name__}: {exc}",
                      continued_session=should_continue)
         raise
+    finally:
+        # Whatever the run started and left behind (a build daemon, a
+        # background shell) dies with it.
+        await sandbox_user.reap()
     wall_elapsed = time.monotonic() - start
     result = _parse_events(stdout)
     result["trace"] = _build_trace(result["raw_events"], wall_elapsed)

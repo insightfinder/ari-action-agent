@@ -441,14 +441,25 @@ class _FailedGit:
         pass
 
 
+def _carries_pat_in_env(env: dict) -> bool:
+    import base64
+
+    token = base64.b64encode(f"x-access-token:{_PAT}".encode()).decode()
+    count = int(env.get("GIT_CONFIG_COUNT") or 0)
+    return any(
+        env.get(f"GIT_CONFIG_KEY_{i}") == "http.extraHeader"
+        and env.get(f"GIT_CONFIG_VALUE_{i}") == f"Authorization: Basic {token}"
+        for i in range(count)
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_failed_push_never_puts_the_pat_in_its_error(tmp_path, monkeypatch):
     seen = []
 
     async def fake_exec(*args, **kwargs):
-        seen.append(args)
-        url = next(a for a in args if "x-access-token" in a)
-        return _FailedGit(f"fatal: unable to access '{url}/': Could not resolve host\n".encode())
+        seen.append((args, kwargs))
+        return _FailedGit(b"fatal: unable to access 'https://github.com/example/repo/': Could not resolve host\n")
 
     monkeypatch.setattr(git_ops.asyncio, "create_subprocess_exec", fake_exec)
     with pytest.raises(RuntimeError) as excinfo:
@@ -457,16 +468,21 @@ async def test_a_failed_push_never_puts_the_pat_in_its_error(tmp_path, monkeypat
     message = str(excinfo.value)
     assert message.startswith("git push failed")
     assert _PAT not in message
-    assert "https://[REDACTED]@github.com/example/repo" in message
-    # The push itself still carries the credential, on its own command line.
-    assert f"https://x-access-token:{_PAT}@github.com/example/repo" in seen[0]
+    # The credential travels in git's environment, never on the command line
+    # (which every process in the container can read in /proc, II-25859).
+    args, kwargs = seen[0]
+    assert not any(_PAT in a for a in args)
+    assert "https://github.com/example/repo" in args
+    assert _carries_pat_in_env(kwargs["env"])
 
 
 @pytest.mark.asyncio
-async def test_a_failed_clone_never_puts_the_pat_in_its_error(tmp_path, monkeypatch):
+async def test_a_failed_clone_never_puts_the_pat_in_its_error_or_command_line(tmp_path, monkeypatch):
+    seen = []
+
     async def fake_exec(*args, **kwargs):
-        url = next(a for a in args if "x-access-token" in a)
-        return _FailedGit(f"fatal: repository '{url}' not found\n".encode())
+        seen.append((args, kwargs))
+        return _FailedGit(b"fatal: repository 'https://github.com/example/repo' not found\n")
 
     monkeypatch.setattr(git_ops.asyncio, "create_subprocess_exec", fake_exec)
     with pytest.raises(RuntimeError) as excinfo:
@@ -474,6 +490,36 @@ async def test_a_failed_clone_never_puts_the_pat_in_its_error(tmp_path, monkeypa
 
     assert _PAT not in str(excinfo.value)
     assert "git clone failed" in str(excinfo.value)
+    args, kwargs = seen[0]
+    assert not any(_PAT in a for a in args)
+    assert _carries_pat_in_env(kwargs["env"])
+
+
+def test_the_mirror_fetch_keeps_the_pat_off_the_command_line(tmp_path, monkeypatch):
+    from ari_oncall_agent.tools import repo_cache
+
+    calls = []
+
+    def fake_run(args, cwd=None, env=None):
+        calls.append((args, env))
+
+    monkeypatch.setattr(repo_cache, "_run", fake_run)
+    repo_cache._sync_refresh_cache(_REPO, str(tmp_path))
+    (tmp_path / repo_cache._cache_key(_REPO["url"])).mkdir()
+    repo_cache._sync_refresh_cache(_REPO, str(tmp_path))
+
+    assert [a[:2] for a, _ in calls] == [["git", "clone"], ["git", "remote"], ["git", "fetch"]]
+    for args, env in calls:
+        assert not any(_PAT in a for a in args)
+    assert _carries_pat_in_env(calls[0][1]) and _carries_pat_in_env(calls[2][1])
+
+
+def test_credential_env_appends_to_existing_env_config():
+    env = git_ops.credential_env(_REPO, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_VALUE_0": "c"})
+    assert env["GIT_CONFIG_COUNT"] == "2"
+    assert env["GIT_CONFIG_KEY_0"] == "a.b"
+    assert _carries_pat_in_env(env)
+    assert git_ops.credential_env({"url": "x"}, {"A": "1"}) == {"A": "1"}
 
 
 def test_a_failed_mirror_fetch_never_puts_the_pat_in_its_error(monkeypatch):

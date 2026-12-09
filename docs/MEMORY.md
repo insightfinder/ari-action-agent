@@ -7113,3 +7113,234 @@ the live e2e on test will run it), deployed image.
   stayed critical with cause `autoscaler_cannot_help` (max node group size reached), and the e2e crash, OOM and
   bad-image fixtures were all found. Still not verified: the reply model's wording and the write scenarios under
   the 0.3.22 policy (both need the live run).
+
+## 2026-12-09 - Repository code runs as an unprivileged uid, not root (II-25859)
+
+Why: the 2026-12-03 security assessment (Option A, reviewed by Mustafa and
+Maoyu) found that in the hosted product a tenant can point the agent at a
+repository they wrote, and `verify` then ran that repository's build as root
+in the shared worker container. From there it could read
+`/proc/<worker>/environ` (the Temporal payload encryption key, which decrypts
+every tenant's LLM key and PAT in Temporal history, and Temporal accepts
+unauthenticated clients), every mirror in the repo cache, and poison the
+shared build cache for other tenants' later runs. Verified on prod that day:
+the worker is uid 0, the key is in its environment, `ptrace_scope` is 0.
+
+What changed:
+- `common/sandbox_user.py` (new). `SANDBOX_UID_RANGE` (Dockerfile.oncall sets
+  `20000-20015` and creates one user per uid, each with its own group; ssh
+  refuses a uid with no passwd entry) is a pool. `activities.execute_step`
+  takes a lease around each step except `respond`: a free uid, the workspace
+  cleaned of escaping symlinks and handed to it (0700), the uid recorded in a
+  context variable. Every subprocess the step starts in that workspace runs
+  as the uid with no supplementary groups, umask 077, and without the
+  worker's service secrets (`SERVICE_SECRET_ENV` moved here from
+  opencode_cli.py, still re-exported there).
+- After each sandboxed subprocess, and at both ends of a lease, every process
+  of that uid is killed (`kill(-1, SIGKILL)` from a helper running as the uid,
+  repeated until /proc shows none). A build can leave a daemon behind; it
+  must not survive into the next tenant's step on the same uid, or into the
+  window where root writes into the workspace.
+- Before root reads or writes inside a workspace repository code has had
+  (opencode state, skills, the opencode config, the repository's own skill
+  scan, the run_skill config), `prepare_for_root` reaps the uid and removes
+  every symlink that resolves outside the workspace. Without this a build
+  could leave `.opencode-state -> /root` and have root write and chown
+  through it. `chown_tree` only ever uses `lchown` and refuses a top-level
+  link. This relies on the host's `fs.protected_hardlinks=1` (default on
+  every distro we run): with it a uid cannot hardlink a file it does not own,
+  so the recursive chown cannot be pointed at one.
+- opencode runs as the uid with HOME under `.opencode-state/home`; its
+  config directory (still outside the repo, 0700) is handed to the uid.
+- git: every command whose cwd is in the leased workspace runs as the uid,
+  HOME=/nonexistent (root's HOME is unreadable to it and git treats an
+  unreadable ~/.gitconfig as fatal), with `core.hooksPath=/dev/null` and
+  `core.fsmonitor=false`. The push carries the PAT on its command line; this
+  keeps a repository-written hook from running during it. The mirror
+  (`default_branch`, `branch_exists`, fetch) and the clone from it stay root.
+  "In the workspace" is decided on the path as written, never resolved:
+  repository code can replace `<workspace>/repo` with a link to a directory
+  of its own under /tmp, and resolving it would run git as root against
+  that directory's `.git/config`.
+- `git clone` now passes `--no-hardlinks`. A local clone from the mirror
+  hardlinked the mirror's object files into the checkout; handing the
+  checkout to the uid would have handed it those same inodes, which every
+  other tenant's clone reads.
+- Deploy keys: `clone()` no longer leaves `<workspace>/deploy_key` behind,
+  and `push()` no longer writes `deploy_key_push` into the checkout. Both
+  write an O_EXCL temp file beside the checkout, owned by the uid, removed
+  in `finally`, and ssh gets `UserKnownHostsFile=/dev/null`.
+- Repo cache root is 0700 (root only). Build cache: each repository gets
+  its own HOME, `<build-cache>/repo-<sha256(url)[:20]>`, cleaned and handed to
+  the step's uid before verify; the root is 0711. Old shared `.m2`/`.npm`
+  directories at the root are no longer used and age out through the
+  existing LRU eviction. The first verify per repository after deploy pays a
+  cold dependency download.
+- Chart (oncallari 0.3.24) and deploy/k8s: worker `securityContext` drops all
+  capabilities except CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID,
+  `allowPrivilegeEscalation: false`, seccomp RuntimeDefault. The worker
+  cannot be `runAsNonRoot`: switching uid needs root.
+
+Off by default outside the oncall image: no range, or a process that is not
+root (local development, the k8s and jenkins images), leaves everything as it
+was.
+
+Accepted, not fixed: opencode itself runs as the uid and must read the
+request's own LLM key, so repository code can read that key (finding F5; the
+repository and the key belong to the same customer). Two concurrent verify
+runs of the same repository: the second hands the build cache directory to
+its own uid while the first may still be writing to it, so the first build
+can fail on a permission error; rare at a concurrency of 2. Network egress
+and Temporal authentication are separate follow-ups (phases 2 and 3 of the
+assessment).
+
+Verified on Windows (py 3.12, fcntl stubbed): the platform-independent
+tests in `tests/test_sandbox_user.py` pass, and the existing
+opencode_runtime, opencode_cli, git_ops, build_cache, run_skill and skills
+suites show no new failures (the remaining ones are Windows-only: chmod,
+symlink privilege, fcntl).
+
+Verified live on test, 2026-12-09, image `2612090800-test` (merge b8de1e3
+into `test`, chart still 0.3.23, so no securityContext yet): in the worker
+`id` is root, `SANDBOX_UID_RANGE=20000-20015`, `ari-sandbox-20000..20015`
+exist, `sandbox_user.enabled()` is True, `fs.protected_hardlinks` is 1.
+`scripts/oncall_live_test.py card empty propose` against
+OnCall-ARI-InfraCore-testing@dev with a PAT and a prompt that asks for the
+build and tests: 3/3 PASS, propose 678 s, branch pushed. Snapshots of
+/proc in the worker every 15 s (the image has no `ps`) showed every one of
+these as uid 20000, none as root: opencode `ari-change` and `ari-verify`,
+Maven's `java` with `-Dmaven.repo.local=<build-cache>/repo-aa19.../.m2/
+repository`, `bash -c mvn -q test-compile`, the repository's own
+`target/protoc-plugins/protoc-3.25.6-linux-x86_64.exe`, `git -c
+core.hooksPath=/dev/null -c core.fsmonitor=false ... commit`, and the
+reaper (`os.kill(-1, SIGKILL)`). The workspace and
+`build-cache/repo-aa19943a9876dbe534fb` were uid 20000, 0700; sandbox root
+0711, repo-cache 0700, build-cache root 0711. Ten minutes after the run no
+process of any uid other than root was left. The first verify of a
+repository downloads its dependencies again into its own directory; this
+one did, inside the 678 s.
+
+Worker log for the run (rechecked after MFA, 09:00Z): no `sandbox_*`
+warning (no escaping symlink removed, no uid surviving a reap), no
+permission or EACCES error. The two tracebacks are the `empty` scenario's
+intended "working tree is unmodified" guard. One `subprocess_exit_recovered`
+(08:31:47, the generate_change follow-up opencode call) is the existing
+lost-child-exit watchdog from 2026-10-14 doing its job; not attributed to
+this change (inferred, not proven). `opencode_slow_call` fired for
+generate_change (212 s) and verify (437 s), each with a ~195 s gap before
+the first tool call and no retry lines in opencode's own log; the same
+shape was seen on test on 2026-12-04 before this change, so it is not
+attributed to running as a sandbox uid either (also inferred).
+
+Not yet verified at that point: the push itself, a deploy-key repository,
+an npm repository, two requests at once on different uids, the full suite
+on Linux (symlink, lchown and real-clone tests), and chart 0.3.24's
+securityContext on a live pod (the push and the securityContext are
+covered by the second round below).
+
+Second round on test, same day, with chart 0.3.24's securityContext. The
+HelmRelease `ari-oncall` was suspended (`flux suspend`) and upgraded by
+hand from the branch's chart, because the charts PR was still in review;
+it must be resumed once 0.3.24 is published and test-fluxcd is pinned to
+it. In the pod: `CapEff=0xeb` (exactly CHOWN, DAC_OVERRIDE, FOWNER, KILL,
+SETGID, SETUID), `NoNewPrivs=1`, `Seccomp=2`. A self-check inside it as
+uid 20015: take_over chowned and removed a link to /proc/1/environ, the
+child ran as 20015, could not read /proc/1/environ or the repo cache, and
+a `sleep` it left behind was killed. A full bug-fix run on
+OnCall-ARI-InfraCore-testing (a HikariPool incident prompt), `propose` +
+`confirm --allow-writes`: both PASS (891 s, PR #72 opened through the
+REST API). A /proc watcher at 0.2 s caught `git ... commit` and `git -c
+core.hooksPath=/dev/null -c core.fsmonitor=false push` as uid 20000, verify
+ran `mvn -o` (offline: the repository's own build cache from the first run
+was reused), and the only root git processes were the mirror fetch and
+the `--no-hardlinks` clone from it.
+
+That watcher found a real leak. /proc in the worker is mounted without
+`hidepid`, so every process's command line is readable by every uid, and
+the PAT was on the command line of the mirror `git fetch`/`clone
+--mirror` (root), of `git push` (sandbox uid), and of the
+`git-remote-https` child git starts for each. A sandbox uid read pid 1's
+cmdline in a check but was refused its environ. So another tenant's build
+running at the same time (the main and interactive lanes can overlap)
+could have read a PAT out of /proc. Fixed: `git_ops.credential_env` passes
+the PAT as an `http.extraHeader` (`Authorization: Basic
+base64(x-access-token:<pat>)`, what actions/checkout does) through
+`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, and clone,
+push and the mirror clone/fetch all use the plain URL. `authed_url` stays
+for the redaction tests and callers outside these paths. The watcher's own
+log masked only the first occurrence and printed the test PAT once into the
+session; the log was deleted from the pod. The PAT was not rotated (user's
+decision: it is shared by colleagues and configured in several systems).
+Lesson for any future /proc watcher: mask every credential in a command
+line, not the first one, or do not record command lines at all.
+
+Also from that self-check: `_uid_has_processes` counted zombies, so a
+process the worker had killed but not yet waited for (an opencode killed on
+timeout) made every reap retry five times and log
+`sandbox_uid_processes_survived_reap`. Zombies (State Z/X) no longer count.
+
+Merging into `test` also changed `slow_call_log_excerpt` (opencode_runtime,
+test-only for now, not on main): it ran as root over the sandbox-owned
+`.opencode-state` and opened every `*.log` there, so a `.log` that is a link
+to `/proc/<worker>/environ` would have copied the worker's secrets into the
+worker's own log. It now opens a log only with O_NOFOLLOW|O_NONBLOCK and only
+if it is a regular file (regression test in tests/test_opencode_slow_call.py).
+That fix exists only in the test merge commit b8de1e3: whoever promotes that
+code to staging and main must carry it.
+
+### Jenkins worker runs as non-root (same ticket, 2026-12-09)
+
+The assessment's findings were about the oncall worker, which runs
+repository code. The jenkins worker runs none (its opencode agents deny
+bash, edit and webfetch and only call the target Jenkins's MCP tools), but
+it still ran as root with no securityContext while holding the Temporal
+payload key and AGENT_API_KEYS in its environment. Defense in depth, done
+the way the k8s kind already is:
+- `Dockerfile.jenkins`: `useradd --uid 10001 --create-home agent`,
+  `USER 10001`. Everything the worker writes is under SANDBOX_ROOT (the
+  request workspace with opencode's XDG state, the per-request
+  `opencode.json`, the Jenkins CA bundle), an emptyDir in the chart that
+  any uid can write; HOME is /home/agent.
+- Chart oncallari 0.3.24 (same version as the oncall change, not yet
+  published when this was added): `ariJenkinsAgent.worker.securityContext`
+  with `runAsNonRoot`, `runAsUser`/`runAsGroup` 10001,
+  `allowPrivilegeEscalation: false`, capabilities drop ALL, seccomp
+  RuntimeDefault.
+- Not `readOnlyRootFilesystem` (the k8s worker has it): opencode and node
+  may write under HOME or /tmp outside the XDG overrides, and that has not
+  been checked for this image. Add it later only after a live run with it.
+
+Rollout order matters: the image must be non-root before an environment
+takes chart 0.3.24, or an old root image would be forced to uid 10001
+without a passwd entry or a writable HOME. The jenkins kind runs on test
+and stg only.
+
+### Third round on test: back under Flux, credentials off the command line (2026-12-09)
+
+charts PR #122 merged (oncallari 0.3.24 published with both the oncall and
+the jenkins securityContext). test-fluxcd main 83c8659 pins `ari-oncall`
+and `ari-jenkins` to 0.3.24; `flux resume helmrelease ari-oncall` ended the
+manual-helm period, so test is GitOps-managed again. Images
+`2612091051-test` (test merge 16c18a4).
+
+- jenkins worker: `id` is `uid=10001(agent)`, `CapEff=0`, `NoNewPrivs=1`,
+  HOME /home/agent, sandbox emptyDir writable. A read-only request through
+  `jenkins_sample_client.py chat` on `Jenkins-Backup` completed
+  (resolve_target, inspect, respond) with the right answer (#130 SUCCESS,
+  idle); no permission, EACCES or read-only-filesystem error in the log.
+- oncall worker: `CapEff=0xeb`, root, same as round two. `propose` +
+  `confirm --allow-writes` on OnCall-ARI-InfraCore-testing: both PASS
+  (1120 s, PR #73). A checker in the pod recorded, per git process, only
+  uid, subcommand and whether the command line held a credential (no
+  command line was stored this time): 31 git processes, 0 with a
+  credential. The root mirror `fetch` and its `remote-https` child carried
+  the auth header in their environment and the fetch succeeded (GitHub
+  accepts the `http.extraHeader`); the uid-20000 `commit`, `push` and its
+  `remote-https` child had clean command lines and the branch reached
+  GitHub. The checker (root, but without CAP_SYS_PTRACE) could not read the
+  sandbox processes' environment at all. No
+  `sandbox_uid_processes_survived_reap`, traceback or permission error in
+  the worker log. The checker was removed from the pod afterwards.
+
+Still not verified: a deploy-key repository, an npm repository, the full
+suite on Linux, and anything on stg or prod.

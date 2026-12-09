@@ -23,6 +23,15 @@ spec:
       containers:
         - name: worker
           image: docker.io/insightfinderinc/ari-oncall-agent-worker:main
+          # Root, but only with what it needs to run repository code as the
+          # image's sandbox users (src/common/sandbox_user.py).
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID"]
+            seccompProfile:
+              type: RuntimeDefault
           env:
             - name: AGENT_KIND
               value: oncall
