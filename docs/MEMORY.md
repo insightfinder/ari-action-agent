@@ -4284,7 +4284,7 @@ outside `common/`: `Dockerfile.k8s` sets `SKILLS_ENABLED=false`, and
   vowel-free safe-encoding alphabet.
 - `find_workload`'s verbatim-name shortcut no longer fires when the prompt
   uses that name for a namespace ("the cert-manager namespace",
-  "namespace cert-manager", "-n cert-manager", "命名空间"); the model decides.
+  "namespace cert-manager", "-n cert-manager"); the model decides.
 - The plan policy now puts `find_workload` before `check_health` too, as
   its docstring always claimed.
 - `capacity.resource_cap` subtracts the pod's other containers' requests
@@ -5992,7 +5992,7 @@ template fields to change in Git and the lifetime notice says the resize lasts u
 `set_resources` is unchanged and still the default for "change the Deployment's CPU/memory".
 
 **Rules, all in code:** chosen only when the request itself asks for an in-place change
-(`policy.asks_in_place`: "in place", "resize ... pod", "without a restart/rollout", 原地/不重建/不重启); a
+(`policy.asks_in_place`: "in place", "resize ... pod", "without a restart/rollout"); a
 request that merely names a pod (on-call prompts quote them from findings) is planned as `set_resources`
 even if the model picked `resize_pod`. One pod per proposal (named verbatim in the request, or the
 Deployment's only active pod; else a refusal listing the pods). Supported only if live discovery serves
@@ -6227,8 +6227,8 @@ there.
   the new `wait_pod_replaced` (old uid gone, a pod created after the delete ready and stable). "restart pod X"
   counts as a delete.
 - Intent gates in code (`policy.asks_restart/asks_rollback/asks_delete_pod`): these actions take no value, so
-  the model's pick alone never proposes one; health wording ("restarted 9 times", "restart count", "重启了 5
-  次", "without a restart") does not count. `ActionSpec.accepts` now refuses (`asked_for`) when there is no
+  the model's pick alone never proposes one; health wording ("restarted 9 times", "restart count", "without a restart")
+  does not count. `ActionSpec.accepts` now refuses (`asked_for`) when there is no
   fallback.
 - Shared: `find_workload` resolves StatefulSets and DaemonSets too (`scope: "workload"`, `kind`; Deployments
   unchanged); `check_health` on one looks at its own pods only, plus a `ReplicasUnavailable` finding.
@@ -6305,8 +6305,8 @@ not-ignored stray file still fails it (checked). Full suite on 3.12: 1202 passed
 ## 2026-11-25 - II-25740 write batch 2: set_image, pause/resume rollout, CronJob suspend/resume (trigger built, then removed)
 
 Branch `II-25740-Expand-k8s-agent-capabilities` (batch 1 already merged into test). Six new actions, each
-proposed only when the request's own words ask for it (code gates in `tools/policy.py`, with Chinese
-state-description exclusions such as 被暂停/已恢复/恢复正常/告警触发 and longer negations 不要/不用/无需, which also
+proposed only when the request's own words ask for it (code gates in `tools/policy.py`, with
+state-description exclusions (paused, recovered, back to normal, alert fired) and longer negations (don't, no need), which also
 apply to the batch 1 gates now):
 - `set_image` (Deployment/StatefulSet/DaemonSet, `actions/set_image.py`): strategic merge on one container by
   name. The image must be written in the request verbatim and not as part of a longer reference (`app:1.2` is
@@ -6424,7 +6424,7 @@ unpaused, not suspended, no Jobs afterwards.
 User: one phase at a time; node operations may be tested live on test. New `actions/node.py`.
 - Target: `find_workload` resolves a node the request writes out (full name, or the part before the first dot,
   e.g. `ip-10-1-21-112`) to `{"scope": "node", "kind": "Node", "namespace": null}` when a sentence asks for a node
-  action and names that node or says node/节点 ("drain the queue, then restart checkout; its pod is on node-a"
+  action and names that node or says "node" ("drain the queue, then restart checkout; its pod is on node-a"
   stays checkout), and otherwise only when the usual resolution finds no workload, or only the whole cluster
   ("scale the payment workers to 5, node ... is full" stays the workers). On-call prompts quote node names while
   asking about a workload. `health_report.scope.type` can be `node`. `stepkit`, `propose_change` (node context for the model, no
@@ -6815,7 +6815,7 @@ other owner) is grown; everything else is refused with "change the size in Git".
   `workload_kind`/`workload` (the StatefulSet). Eligible only: a StatefulSet claim-template PVC (name
   `<template>-<sts>-<ordinal>`), no Helm/Flux/Argo label, annotation or field manager, no other owner, StatefulSet
   and namespace not protected, StorageClass `allowVolumeExpansion`, Bound, not resizing. Size read by code
-  (`policy.requested_storage`: unit required; "by/add/加/增加 N" refused; several sizes need one "to" target
+  (`policy.requested_storage`: unit required; "by/add N" refused; several sizes need one "to" target
   and the rest "from"). Cap max(2x capacity, capacity + 50Gi). Tier high; EBS 6-hour note; note that the
   StatefulSet template keeps its size. Verified by `rollout.wait_pvc_expanded` (`succeeded` /
   `resize_pending` / `resize_failed` / `pvc_replaced`).
@@ -6842,7 +6842,7 @@ other owner) is grown; everything else is refused with "change the size in Git".
   (allowed); RBAC lists updated. Fixture StatefulSet `e2e-disk` (1 replica, `data` 1Gi) added to fixtures.yaml
   and applied on test.
 - Review fixes the same day: (1) the PVC shortcut now needs a disk word within 12 characters of the PVC's name
-  ("pvc X", "the disk of X", "X 这个 pvc") and no CPU/memory/replica/limit/ephemeral-storage/disk-pressure words in
+  ("pvc X", "the disk of X", "this pvc X") and no CPU/memory/replica/limit/ephemeral-storage/disk-pressure words in
   the request, so "increase the memory limit of grafana to 2Gi, its volume is slow" stays with the Deployment
   (charts name Deployment and PVC alike: prometheus-server, grafana, ari-coordinator, modelserving). (2) Also
   refused: a PVC with `kubectl.kubernetes.io/last-applied-configuration` (kubectl apply; a StatefulSet's own PVCs
@@ -6852,17 +6852,17 @@ other owner) is grown; everything else is refused with "change the size in Git".
   propose_change, real reads and server dry runs, no model): data-e2e-disk-0 1Gi -> 2Gi proposed (high, dry run
   ok); prometheus-server refused (Flux HelmRelease monitoring/prometheus), jaeger-badger-data refused
   (Kustomization apps), data-vault-0 refused (protected namespace), shrink and 100Gi (cap 51Gi) refused; a
-  Chinese request for redis-data-redis-cluster-0 -> 10Gi was proposed (dry run only; size still 8Gi after).
+  request for redis-data-redis-cluster-0 -> 10Gi was proposed (dry run only; size still 8Gi after).
   Not yet: the deployed agent (needs merge, image, chart 0.3.19).
 
-**`expand_pvc` accepts an amount to add (2026-11-26, user).** The user asked why "加 10Gi" was refused; the refusal
-was my own caution, not needed. Now "by/add/+/加/增加/再加 N" is read as relative (`requested_storage(...)["relative"]`):
+**`expand_pvc` accepts an amount to add (2026-11-26, user).** The user asked why "add 10Gi" was refused; the refusal
+was my own caution, not needed. Now "by/add/+/increase by/add another N" is read as relative (`requested_storage(...)["relative"]`):
 the plan adds it to `status.capacity` at proposal time, writes that size (`_quantity`: 30Gi, 1536Mi, or bytes),
 and shows `requested.computed` ("10Gi + 10Gi = 20Gi"); a retried or late approval sets the same size, never adds
 again (drift refuses if the size changed meanwhile). A size to reach and an amount to add in one request are
-refused; "增加到 100Gi" is a size to reach. Cap and grow-only unchanged. "add"/"加" now count as asking for a size
+refused; "increase to 100Gi" is a size to reach. Cap and grow-only unchanged. "add" now counts as asking for a size
 change. Suite on 3.12: 1295 passed, 11 skipped. Local run against test (dry run only): "by 1Gi" -> 1Gi to 2Gi,
-"增加 512Mi" -> 1Gi to 1536Mi; the PVC still 1Gi.
+"increase by 512Mi" -> 1Gi to 1536Mi; the PVC still 1Gi.
 
 **EBS limit corrected (2026-11-26).** The proposal's EBS note said "one change about every 6 hours"; that was an old
 rule. AWS docs now (ebs-modify-volume.html, Considerations; re:Post "VolumeModificationRateExceeded"): a size
@@ -6943,12 +6943,12 @@ three ways: code, docs/examples/k8s-rbac.yaml, oncallari 0.3.20). Write path hel
 re-checked at approval, `patch_workload` only on `apply_approved_change`, RBAC identical in all three. Fixed:
 
 - **Intent gates.** `asks_restart` / `asks_delete_pod` took health reports and questions as requests
-  ("pod 重启了很多次，请检查" passed both; "why does it restart?", "rollout restart failed" passed restart). The
-  verbs now exclude `restart failed/failing/errors`, `重启了很多次/好几次/N 次`, `重启失败/不了`; the words right
-  before the verb are checked for negations and for reports or questions (`why`, `does it`, `为什么`, `一直在`,
-  `反复`, `正在`, `在`; `现在重启` still counts; a question word followed by "and"/"then"/a comma before the verb
+  ("the pod restarted many times, please check" passed both; "why does it restart?", "rollout restart failed" passed restart). The
+  verbs now exclude `restart failed/failing/errors`, restarted many/several/N times, restart failed/cannot restart; the words right
+  before the verb are checked for negations and for reports or questions (`why`, `does it`, keeps, repeatedly, is/currently;
+  "restart now" still counts; a question word followed by "and"/"then"/a comma before the verb
   does not count: "check why it fails and restart checkout" is a request). The delete-pod patterns are split per word order so the check
-  looks before the verb itself: "checkout-1 这个 pod 不要删掉" used to count as a request.
+  looks before the verb itself: "don't delete this pod checkout-1" used to count as a request.
 - **PVC names in the disk check.** `asks_disk_size_change(prompt, names)` leaves the PVC names and namespaces out
   (namespace `memory-db` had the same problem) before looking
   for cpu/memory/replicas/limit words: `redis-data-redis-replicas-0` (Bitnami Redis) could never be grown. None
@@ -7118,7 +7118,7 @@ delete, "the pod is gone" cannot tell whose delete it was. Changes:
   each refusal ran twice (worker logs showed attempt 1 and 2), and the second look 10 s later could act on a
   state the first ruled out (e.g. `no other pod ... is ready now`, a sibling ready again by then). Other errors
   stay retryable (a read timeout).
-- Every action (user, after the pod delete: "其他操作也按同样规则改"): on attempt 1, a target already holding
+- Every action (user, after the pod delete: change the other actions by the same rule): on attempt 1, a target already holding
   the approved result (pod gone or terminating, replicas, resources, bounds, pod resources, PVC size) is refused
   with the drift text plus "; it already holds what was approved, done by someone else, not this agent"; from
   attempt 2 on it still counts as done (`already_at_target`). A 404/409 from the write itself on attempt 1 is
@@ -7374,7 +7374,7 @@ every read, change and refusal, and tells the coordinator to call it for anythin
 kubectl commands for it, pass values verbatim and not retry refused requests with other values; on-call rule K2 the
 same; `is_kubernetes_change` reads `kubernetes_change: true` (and the new action names); `query_result` rows are
 rendered as a Markdown table under the final answer by code (`a2a.query_tables`, coordinator `with_tables`), the
-coordinator sees only a summary; a message that is only approve/reject (or 批准/拒绝, yes, cancel, ...) is passed to
+coordinator sees only a summary; a message that is only approve/reject (or yes, cancel, ...) is passed to
 the agent in code (`chat_decision`), the reply is the agent's own message without artifact JSON
 (`decision_reply`), and a proposal the next message did not answer is cancelled with a note
 (`_drop_unanswered`; `K8sChatApproval.peek_answerable`). Its suite: no new failures against main's baseline (13
@@ -7426,7 +7426,7 @@ fixtures during its rollout (the agent's revert detection was right); rerun foll
   refusals, and set image / delete Deployment / exec were answered without the agent. What the coordinator does with a refusal is the caller's
   matter; the interface doc only states what the agent does. No approvals in this round; fixtures untouched. Restored 10:12 UTC: Flux
   resumed, and both Deployments set back to 2611242139-test by hand (the reconcile alone kept the swapped image).
-- User decision (2026-11-27): the agent says nothing beyond its own scope ("不要提示超出范围的东西", "做好自己的事就行了").
+- User decision (2026-11-27): the agent says nothing beyond its own scope (no hints about what lies outside it; it just does its own job).
   Removed from refusal reasons: "use kubectl if a change is really needed" (protected namespaces/workloads), "Use
   kubectl" (nodes), "or change it in Git" (disk beyond one step), "Change it where the Deployment is defined if it
   really needs longer" (start time over an hour); a Helm/Flux PVC's refusal now says its size is set in Git instead of
@@ -7474,7 +7474,6 @@ fixtures during its rollout (the agent's revert detection was right); rerun foll
   The doc describes the capabilities from outside, with no particular caller (user, same day: it may be used
   through ARI chat or not): no ARI chat steps, "approve or decline each proposal", and a listing "returns the
   matching rows (up to 200, `table.MAX_ROWS`) with a summary", with no promise of how the rows are shown.
-  No Chinese prompts or "English and Chinese both work" (user: the agent and InsightFinder are used in English).
 ---
 
 ## 2026-11-27 - Kimi (Moonshot AI) as an LLM provider (II-25490)
@@ -7531,7 +7530,7 @@ provider list. Adding `moonshotai` there moved "other" from option 3 to option 4
 ## 2026-11-27 - II-25740 branch review: write-path, proposal and doc fixes; admission policy narrows Deployment fields
 
 A full review of the branch (three Opus reviewers: write path; proposal/read path; docs, RBAC, tests and fixtures),
-each finding re-run or read before acting, then fixed at the user's request ("全部按你的建议修复").
+each finding re-run or read before acting, then fixed at the user's request (fix everything as suggested).
 Uncommitted; charts repo branch `II-25740-k8s-agent-write-fields` (from origin/main, no upstream), uncommitted.
 
 Write path (`apply_approved_change`, actions):
@@ -7575,7 +7574,7 @@ Proposal/read path:
   `test_the_callers_namespace_param_is_used_and_said` asserted the opposite of the doc and module docstring; replaced
   by two tests); filter values and limits must stand on their own in the request; a list capped at 5,000 by the
   client (`Listing.incomplete`) is a gap with `truncated` (also a check_health gap for pods).
-- Time to add ("10 more minutes", "add 5 minutes", "another 5 minutes", "by 5 minutes", "再加 10 分钟") is refused
+- Time to add ("10 more minutes", "add 5 minutes", "another 5 minutes", "by 5 minutes", "add another 10 minutes") is refused
   with a request for the total (`policy.duration_is_added`; the add-word must stand right before the number, so
   "add a 10 minute startup probe" and "more time to start: 10 minutes" still pass). User decision 2026-11-27.
 - Messages the cluster wrote are fenced as untrusted everywhere they reach an artifact (user: do it all at once so
@@ -7630,7 +7629,7 @@ faults. Checked read-only on prod (kubectl get with my kubeconfig): `configmap/a
 config object" was the kubelet's `object "monitor"/"alloy" not registered`, a new node's first seconds); node
 ip-172-31-8-29 no longer existed (the "failed DaemonSet pods" were `FailedDaemonPod` on a node CA removed);
 "memory pressure on 41 nodes" was FailedScheduling's "N Insufficient memory" (requests vs allocatable); the
-"degraded" workers were autoscaled and scaling up (2/2 an hour later). The user said do the fix ("做").
+"degraded" workers were autoscaled and scaling up (2/2 an hour later). The user said do the fix.
 
 - New `tools/event_context.py`: `scheduling_failure` parses "0/N nodes are available: ..." into counts per reason
   with a plain meaning; `event_context` gives a sentence for not-registered / cache-sync / CNI / FailedDaemonPod /
@@ -7760,3 +7759,33 @@ and the planner instruction being kept. Full suite on Linux (Python 3.14):
 the scope and how far verify durations drop on stg. Check the verify
 duration distribution on InfrastructureCore over a few days after this
 reaches staging.
+
+## 2026-12-09 - II-25740 on prod: eks-fluxcd ari-k8s to oncallari 0.3.23
+
+- PR #31 merged into `main` (b30b8d2, 2026-12-08 16:54 UTC). Flux image automation moved prod's ari-agent-api and
+  ari-k8s-agent-worker to `2612081706-main` (eks-fluxcd a9f9d15aa, 5012c97ad); both pods Running on prod, still on
+  chart oncallari 0.3.13 (HelmRelease ari-k8s v10), which lacks the RBAC, protection env and admission policy the new
+  code expects - the same gap stg had on 12-07.
+- mcp-service side: insightfinder-mcp-service PR #93 (II-25883, merge f266ecc, 16:54 UTC) adds the new protocol
+  (`kubernetes_change` actions incl. resize_pod/restart_rollout/expand_pvc, `query_result` listings, arik8s.yaml).
+  Prod runs `mcp-service:2612081659-main` (insightfinder-mcp-service, -worker, nbc-insightfinder-mcp-service, pods
+  started 17:06 UTC). Image built after the merge; not checked that the image's commit is exactly f266ecc.
+- eks-fluxcd `main` working tree (fast-forwarded to 5fdb21e7a), uncommitted: `apps/prod/ari-k8s-values.yaml` chart
+  0.3.13 -> 0.3.23 (what prod ari-oncall already runs) and `protection.admissionPolicy: true`, same as stg.
+- Checked: `kustomize build --load-restrictor LoadRestrictionsNone apps/prod` gives ari-k8s 0.3.23 with the protection
+  value; `helm template` of oncallari 0.3.23 (charts origin/main) with the built values adds only the
+  ValidatingAdmissionPolicy ari-k8s-protected + binding to the current release's objects (PVC ari-k8s-task-store
+  already exists and is Bound), plus K8S_AGENT_PROTECTED_* env and ALLOW_PLAINTEXT_TEMPORAL_PAYLOADS=false. Prod
+  (EKS v1.36) serves admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy.
+- `protection.workloads` written out in full (it replaces the chart default): the default five plus
+  `nbc-insightfinder-mcp-service`, which prod also runs. `nbc-insightfinder-mcp-server` left out, as the default
+  leaves out `insightfinder-mcp-server`. helm template: the worker's K8S_AGENT_PROTECTED_WORKLOADS and the policy's
+  protected list both carry `insightfinder/nbc-insightfinder-mcp-service`.
+- Pushed by the user as eks-fluxcd f65c1b37e. Read-only check on prod 02:17-02:19 UTC: Kustomization apps applied
+  f65c1b37e; HelmRelease ari-k8s v11 on oncallari 0.3.23, Ready (UpgradeSucceeded 02:19); ari-k8s-api and
+  ari-k8s-worker pods restarted 02:18, Running/Ready, 0 restarts, worker logs worker_starting with no errors; policy
+  ari-k8s-protected (generation 1, observedGeneration 1, no type-checking warnings) and its binding (Deny) exist;
+  worker K8S_AGENT_PROTECTED_WORKLOADS includes insightfinder/nbc-insightfinder-mcp-service. `auth can-i --as` the
+  ari-k8s SA: patch pods --subresource=resize, delete pods, patch PVCs, patch deployments, list statefulsets/services
+  yes; list configmaps, patch statefulsets, delete PVCs no.
+- Not verified: the agent's write paths under the policy on prod (no live run there; prod is read-only from here).
