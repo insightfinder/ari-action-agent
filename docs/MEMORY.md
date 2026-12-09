@@ -7269,7 +7269,10 @@ base64(x-access-token:<pat>)`, what actions/checkout does) through
 push and the mirror clone/fetch all use the plain URL. `authed_url` stays
 for the redaction tests and callers outside these paths. The watcher's own
 log masked only the first occurrence and printed the test PAT once into the
-session; the log was deleted from the pod and the PAT is being rotated.
+session; the log was deleted from the pod. The PAT was not rotated (user's
+decision: it is shared by colleagues and configured in several systems).
+Lesson for any future /proc watcher: mask every credential in a command
+line, not the first one, or do not record command lines at all.
 
 Also from that self-check: `_uid_has_processes` counted zombies, so a
 process the worker had killed but not yet waited for (an opencode killed on
@@ -7310,5 +7313,34 @@ the way the k8s kind already is:
 Rollout order matters: the image must be non-root before an environment
 takes chart 0.3.24, or an old root image would be forced to uid 10001
 without a passwd entry or a writable HOME. The jenkins kind runs on test
-and stg only. Not yet verified: a live jenkins request on test with the
-new image and chart.
+and stg only.
+
+### Third round on test: back under Flux, credentials off the command line (2026-12-09)
+
+charts PR #122 merged (oncallari 0.3.24 published with both the oncall and
+the jenkins securityContext). test-fluxcd main 83c8659 pins `ari-oncall`
+and `ari-jenkins` to 0.3.24; `flux resume helmrelease ari-oncall` ended the
+manual-helm period, so test is GitOps-managed again. Images
+`2612091051-test` (test merge 16c18a4).
+
+- jenkins worker: `id` is `uid=10001(agent)`, `CapEff=0`, `NoNewPrivs=1`,
+  HOME /home/agent, sandbox emptyDir writable. A read-only request through
+  `jenkins_sample_client.py chat` on `Jenkins-Backup` completed
+  (resolve_target, inspect, respond) with the right answer (#130 SUCCESS,
+  idle); no permission, EACCES or read-only-filesystem error in the log.
+- oncall worker: `CapEff=0xeb`, root, same as round two. `propose` +
+  `confirm --allow-writes` on OnCall-ARI-InfraCore-testing: both PASS
+  (1120 s, PR #73). A checker in the pod recorded, per git process, only
+  uid, subcommand and whether the command line held a credential (no
+  command line was stored this time): 31 git processes, 0 with a
+  credential. The root mirror `fetch` and its `remote-https` child carried
+  the auth header in their environment and the fetch succeeded (GitHub
+  accepts the `http.extraHeader`); the uid-20000 `commit`, `push` and its
+  `remote-https` child had clean command lines and the branch reached
+  GitHub. The checker (root, but without CAP_SYS_PTRACE) could not read the
+  sandbox processes' environment at all. No
+  `sandbox_uid_processes_survived_reap`, traceback or permission error in
+  the worker log. The checker was removed from the pod afterwards.
+
+Still not verified: a deploy-key repository, an npm repository, the full
+suite on Linux, and anything on stg or prod.
