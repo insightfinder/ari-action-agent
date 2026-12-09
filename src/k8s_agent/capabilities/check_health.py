@@ -12,17 +12,24 @@ from datetime import datetime, timezone
 
 from common.capabilities_base import StepContext
 
-from ..stepkit import finish, options, resolved_target, untrusted_block
-from ..tools import health_rules
+from ..stepkit import cluster_message, finish, options, resolved_target, untrusted_block
+from ..tools import capacity, event_context, governance, health_rules, policy, quantities
 
-_FINDINGS_LIMIT = {"deployment": 40, "namespace": 40, "cluster": 30}
+_FINDINGS_LIMIT = {"deployment": 40, "workload": 40, "node": 40, "namespace": 40, "cluster": 30}
 _EVENTS_LIMIT = 15
+_SETTLED_EVENTS_LIMIT = 10
+# How long a new pod may be not ready before its Deployment's missing replica counts as a problem: pulling an
+# image and passing a readiness check on a node that just joined takes minutes.
+STARTING_GRACE_SECONDS = 600
+# Namespaces whose scheduling events are read for Pending pods (one listing each).
+_SCHEDULING_NAMESPACES = 5
 _LOG_TAILS = 5
 _RESOURCES_LIMIT = 20
 
 
-def _event_digest(events: list[dict], limit: int) -> list[dict]:
-    """Warning events grouped by (reason, involved object) — bounded."""
+def _event_groups(events: list[dict]) -> list[dict]:
+    """Warning events grouped by (reason, involved object), most frequent first. `raw_message` and `involved` are
+    for the rules only and are dropped before the report (see `_digest`)."""
     grouped: dict = {}
     for e in events:
         involved = e.get("involved") or {}
@@ -34,11 +41,132 @@ def _event_digest(events: list[dict], limit: int) -> list[dict]:
                 "object": f"{involved.get('kind')}/{involved.get('namespace')}/{involved.get('name')}",
                 "count": 0,
                 "last_seen": e.get("last_seen"),
-                "message": e.get("message"),
+                "message": cluster_message(e.get("message")),
+                "raw_message": e.get("message"),
+                "involved": involved,
             },
         )
         entry["count"] += e.get("count") or 1
-    return sorted(grouped.values(), key=lambda g: -g["count"])[:limit]
+    return sorted(grouped.values(), key=lambda g: -g["count"])
+
+
+def _digest(groups: list[dict], pods: dict | None, nodes: set[str] | None) -> tuple[list[dict], list[dict]]:
+    """(ongoing, settled): each group with a `context` sentence where its wording is routinely misread (and the
+    parsed `scheduling` failure for FailedScheduling); the settled ones carry `settled`, why they are over."""
+    ongoing, settled = [], []
+    for group in groups:
+        entry = {k: v for k, v in group.items() if k not in ("raw_message", "involved")}
+        context = event_context.event_context(group)
+        if context:
+            entry["context"] = context
+        if group.get("reason") == "FailedScheduling":
+            parsed = event_context.scheduling_failure(group.get("raw_message"))
+            if parsed:
+                entry["scheduling"] = parsed
+        why = event_context.settled_because(group, pods, nodes)
+        if why:
+            entry["settled"] = why
+            settled.append(entry)
+        else:
+            ongoing.append(entry)
+    return ongoing, settled
+
+
+def _age_seconds(created_at, now: datetime) -> float | None:
+    try:
+        return (now - datetime.fromisoformat(str(created_at))).total_seconds()
+    except ValueError:
+        return None
+
+
+async def _pending_scheduling(ctx: StepContext, findings: list[dict], pods: list[dict], gaps: list[str]) -> None:
+    """Adds `scheduling` (Cluster Autoscaler's part, from `capacity.classify_pending`) to each Pending pod's finding,
+    per Deployment (or pod) and namespace. A pod CA is adding a node for is waiting, not failing: info."""
+    pending = [f for f in findings if f["kind"] == "Pod" and f["severity"] == "critical" and f.get("pending")]
+    if not pending:
+        return
+    by_pod = {(p.get("namespace"), p.get("name")): p for p in pods}
+    namespaces = sorted({f["namespace"] for f in pending})[:_SCHEDULING_NAMESPACES]
+    try:
+        ca = await ctx.tool("get_ca_status")()
+    except Exception as exc:  # noqa: BLE001 — context for the finding, not the finding itself
+        ca = {"available": False, "reason": str(exc)}
+    events: dict = {}
+    for i, ns in enumerate(namespaces):
+        try:
+            events[ns] = await ctx.tool("list_scheduling_events")(ns, 30, i == 0)
+        except Exception as exc:  # noqa: BLE001
+            gaps.append(f"scheduling events in {ns} could not be read: {exc}")
+            events[ns] = []
+    groups: dict = {}
+    for f in pending:
+        if f["namespace"] not in events:
+            continue
+        pod = by_pod.get((f["namespace"], f["name"])) or {"name": f["name"]}
+        groups.setdefault((f["namespace"], governance.deployment_of(pod) or f["name"]), []).append((f, pod))
+    shared = events.get(namespaces[0], []) if namespaces else []
+    kube_system = [e for e in shared if (e.get("involved") or {}).get("namespace") == "kube-system"]
+    # Events can be written by anything allowed to create them, so a TriggeredScaleUp alone never clears a pod:
+    # Cluster Autoscaler's own status ConfigMap must show a scale-up under way.
+    ca_scaling = bool(ca.get("available")) and (
+        str(ca.get("cluster_scale_up_status") or "") == "InProgress"
+        or any((g.get("target") or 0) > (g.get("registered") or 0) for g in ca.get("node_groups") or [] if g.get("registered") is not None)
+    )
+    now = datetime.now(timezone.utc)
+    for (ns, _), members in groups.items():
+        pool = events[ns] + ([] if ns == namespaces[0] else kube_system)
+        for finding, pod in members:
+            # Per pod: a sibling's scale-up says nothing about a pod that fits no node.
+            verdict = capacity.classify_pending([pod], pool, ca)
+            finding["scheduling"] = {**(finding.get("scheduling") or {}), "cause": verdict["cause"], "autoscaler": verdict["detail"]}
+            age = _age_seconds(pod.get("created_at"), now)
+            if verdict["cause"] == "scaling_up" and ca_scaling and age is not None and age <= STARTING_GRACE_SECONDS:
+                finding["severity"] = "info"
+                finding["reason"] = "Unschedulable (waiting for a new node)"
+                finding["scheduling"]["meaning"] = (
+                    "Cluster Autoscaler is adding a node for this pod; it is scheduled when the node joins (a few minutes)"
+                )
+
+
+def _starting_replicas(findings: list[dict], pods: list[dict], now: datetime) -> None:
+    """A Deployment short of replicas only because its missing pods are new and still starting, or waiting for a node
+    Cluster Autoscaler is adding (a scale-up, or a rollout in progress), is not degraded: its ReplicasUnavailable
+    finding becomes ReplicasStarting (info)."""
+    # A usage reading near a limit is not a failure: a JVM starting up runs at its CPU limit for a minute.
+    flagged = {
+        (f["namespace"], f["name"]) for f in findings
+        if f["kind"] == "Pod" and f["severity"] != "info" and f["reason"] not in ("NearCpuLimit", "NearMemoryLimit")
+    }
+    waiting = {(f["namespace"], f["name"]) for f in findings if f["kind"] == "Pod" and f["reason"] == "Unschedulable (waiting for a new node)"}
+    for finding in findings:
+        if finding["kind"] != "Deployment" or finding["reason"] != "ReplicasUnavailable":
+            continue
+        ns, name = finding["namespace"], finding["name"]
+        not_ready = [
+            p for p in pods
+            if p.get("namespace") == ns and governance.deployment_of(p) == name and not p.get("deleting")
+            and not event_context.pod_ready(p)
+        ]
+        missing = finding.get("missing") or 0
+        if not not_ready or len(not_ready) < missing:
+            continue
+
+        def starting(p):
+            key = (p.get("namespace"), p.get("name"))
+            if key in waiting:
+                return True
+            age = _age_seconds(p.get("created_at"), now)
+            return key not in flagged and age is not None and age <= STARTING_GRACE_SECONDS
+
+        if all(starting(p) for p in not_ready):
+            new_node = any((p.get("namespace"), p.get("name")) in waiting for p in not_ready)
+            finding["severity"] = "info"
+            finding["reason"] = "ReplicasStarting"
+            finding["evidence"] += (
+                f"; the other {len(not_ready)} pod(s) are new and starting"
+                + (" or waiting for a node Cluster Autoscaler is adding" if new_node else "")
+                + ", with no failure found on them"
+            )
 
 
 # Kubernetes' vowel-free safe-encoding alphabet: pod-template-hash values and
@@ -64,13 +192,7 @@ def _belongs_to(name: str | None, deployment: str, own_pods: set[str] | frozense
     return re.fullmatch(pattern, name) is not None
 
 
-def _deployment_of(pod: dict) -> str | None:
-    """The Deployment that owns `pod`, read from its ReplicaSet owner and pod-template-hash label."""
-    owner = pod.get("owner_name")
-    template_hash = (pod.get("labels") or {}).get("pod-template-hash")
-    if pod.get("owner_kind") == "ReplicaSet" and owner and template_hash and owner.endswith(f"-{template_hash}"):
-        return owner[: -len(template_hash) - 1]
-    return None
+_deployment_of = governance.deployment_of
 
 
 def _flagged_keys(findings: list[dict], pods: list[dict]) -> set[tuple[str, str]]:
@@ -83,6 +205,86 @@ def _flagged_keys(findings: list[dict], pods: list[dict]) -> set[tuple[str, str]
         elif f["kind"] == "Pod" and owners.get((f["namespace"], f["name"])):
             keys.add((f["namespace"], owners[(f["namespace"], f["name"])]))
     return keys
+
+
+# An OOM-killed container's suggested memory limit: this many times its current limit (user decision, 2026-11-27).
+# The peak it needed is not on record (metrics-server samples before the kill, and a crash loop leaves few), so
+# this is a first step, capped by what the largest eligible node can give; still killed, raise it again.
+OOM_LIMIT_FACTOR = 2
+# Killed after running at least this long: more like a leak or growth with load than a limit set too low.
+LONG_RUN_SECONDS = 3600
+
+
+async def _oom_suggestions(ctx: StepContext, findings: list[dict], pods: list[dict], templates: dict) -> None:
+    """Adds `suggestion` to each OOMKilled finding: a memory limit of `OOM_LIMIT_FACTOR` x the current one, capped by
+    node capacity, and for a Deployment the request that would get it proposed. `templates` maps (namespace,
+    Deployment) to its view."""
+    oom = [f for f in findings if f.get("kind") == "Pod" and f.get("killed_by") == "oom"]
+    if not oom:
+        return
+    by_pod = {(p.get("namespace"), p.get("name")): p for p in pods}
+    nodes = all_pods = None
+    made: dict = {}
+    for finding in oom:
+        pod = by_pod.get((finding["namespace"], finding["name"])) or {}
+        container = finding.get("container")
+        owner = governance.deployment_of(pod)
+        key = (finding["namespace"], owner or finding["name"], container)
+        if key in made:
+            finding["suggestion"] = made[key]
+            continue
+        limit = ((pod.get("limits") or {}).get(container) or {}).get("memory")
+        if not limit:
+            made[key] = finding["suggestion"] = {
+                "field": "limits.memory",
+                "container": container,
+                "note": "the container has no memory limit, so it was killed when its node ran out of memory, not at "
+                "a limit of its own: set a memory request that reserves what it uses rather than a larger limit",
+            }
+            continue
+        current = quantities.to_units("memory", limit)
+        want = -(-current * OOM_LIMIT_FACTOR // quantities.MI) * quantities.MI
+        suggestion = {"field": "limits.memory", "container": container, "from": limit,
+                      "basis": f"{OOM_LIMIT_FACTOR} x the current limit {limit}"}
+        dep = templates.get((finding["namespace"], owner)) if owner else None
+        if dep is not None:
+            if nodes is None:
+                nodes = await ctx.tool("list_nodes")()
+                all_pods = await ctx.tool("list_pods")(None, None, True)
+            cap = capacity.resource_cap(nodes, all_pods, dep["template"], policy.headroom_ratio(options(ctx)), container, {"memory": want})
+            room = (cap or {}).get("memory", {}).get("cap")
+            if room is not None and room < want:
+                if room <= current:
+                    suggestion["note"] = (
+                        f"no eligible node can give container {container} more than its current limit "
+                        f"({quantities.format_memory(room)} at most on {cap['memory']['node']}); larger nodes, or less "
+                        "memory used, are needed"
+                    )
+                    made[key] = finding["suggestion"] = suggestion
+                    continue
+                want = room
+                suggestion["basis"] += f", capped by the largest eligible node ({cap['memory']['node']})"
+        suggestion["to"] = quantities.format_memory(want)
+        ran = finding.get("last_run_seconds")
+        if ran is not None and ran >= LONG_RUN_SECONDS:
+            suggestion["pattern"] = "long_run"
+            suggestion["note"] = (
+                f"it ran {ran // 60} min before being killed, which looks more like a memory leak or growth with load "
+                "than a limit set too low: a larger limit only delays the next OOM kill; use it to stop the restarts "
+                "and find what uses the memory"
+            )
+        else:
+            suggestion["pattern"] = "early" if ran is not None else "unknown"
+            suggestion["note"] = (
+                "a first step, not a measured need (the peak it used before being killed is not on record): if it is "
+                "still OOM-killed, raise it again or find what uses the memory"
+            )
+        if dep is not None:
+            suggestion["request"] = (
+                f"set the memory limit of container {container} in deployment {owner} in namespace "
+                f"{finding['namespace']} to {suggestion['to']}"
+            )
+        made[key] = finding["suggestion"] = suggestion
 
 
 async def run(ctx: StepContext) -> dict:
@@ -109,33 +311,67 @@ async def run(ctx: StepContext) -> dict:
     target = resolved_target(ctx)
     scope = target.get("scope")
     namespace = target.get("namespace") or options(ctx).get("namespace")
-    if scope not in ("deployment", "namespace", "cluster"):
+    if scope not in ("deployment", "workload", "node", "namespace", "cluster"):
         scope = "namespace" if namespace else "cluster"
-    if scope == "cluster":
+    if scope in ("cluster", "node"):
         namespace = None
 
     gaps: list[str] = []
-    if scope == "deployment":
+    workload = None
+    workload_incomplete = False
+    node = None
+    if scope == "node":
+        # The pods running on one node, in any namespace, and the node itself.
+        node = await ctx.tool("get_node")(target["name"])
+        deployments = []
+        pods = await ctx.tool("list_pods_on_node")(target["name"]) if node else []
+        if node is None:
+            gaps.append(f"node {target['name']} no longer exists (Cluster Autoscaler may have removed it)")
+    elif scope == "deployment":
         dep = await ctx.tool("get_deployment")(namespace, target["name"])
         deployments = [dep]
         pods = await ctx.tool("list_pods")(namespace, dep.get("label_selector") or dep.get("selector") or None)
+    elif scope == "workload":
+        # A StatefulSet, DaemonSet or CronJob: its own pods (a CronJob's are its Jobs'), never widened to the
+        # namespace.
+        workload = await ctx.tool("get_workload")(target["kind"], namespace, target["name"])
+        deployments = []
+        selected = await ctx.tool("list_pods")(namespace, workload.get("label_selector") or workload.get("selector") or None)
+        pods = [p for p in selected if governance.owned_by(p, target["kind"], target["name"])]
+        workload_incomplete = getattr(selected, "incomplete", False)
     else:
         deployments = await ctx.tool("list_deployment_views")(namespace)
         pods = await ctx.tool("list_pods")(namespace)
+    # The filtered list of a workload's pods is a plain list: the listing's flag is kept separately.
+    incomplete = getattr(pods, "incomplete", False) or (scope == "workload" and workload_incomplete)
+    if incomplete:
+        gaps.append(f"more pods than one listing reads: only the first {len(pods)} were checked")
 
     try:
         events = await ctx.tool("list_events")(namespace)
     except Exception as exc:  # noqa: BLE001 — events are supporting evidence
         events = []
         gaps.append(f"events could not be read: {exc}")
-    if scope == "deployment":
+    if scope in ("deployment", "workload", "node"):
         own_pods = {p.get("name") for p in pods}
-        events = [e for e in events if _belongs_to((e.get("involved") or {}).get("name"), target["name"], own_pods)]
+        events = [
+            e
+            for e in events
+            if _belongs_to((e.get("involved") or {}).get("name"), target["name"], own_pods)
+            or (target.get("kind") == "CronJob" and governance.is_cronjob_job((e.get("involved") or {}).get("name"), target["name"]))
+        ]
     if not events:
         gaps.append(
             "No Warning events in the last 60 minutes. Events expire (about an hour by default), so this "
             "means nothing recent was recorded — not that nothing happened."
         )
+
+    try:
+        # What restarted a container: a probe kill is a Normal event, so list_events (Warning only) misses it.
+        kills = await ctx.tool("list_probe_kills")(namespace)
+    except Exception as exc:  # noqa: BLE001 — supporting evidence, like the events
+        kills = []
+        gaps.append(f"probe kills (Killing events) could not be read: {exc}")
 
     metrics = await ctx.tool("get_pod_metrics")(namespace)
     usage = metrics.get("usage") or {}
@@ -147,9 +383,19 @@ async def run(ctx: StepContext) -> dict:
     findings = []
     for dep in deployments:
         findings.extend(health_rules.deployment_findings(dep))
+    if workload is not None:
+        findings.extend(health_rules.workload_findings(workload))
+    if node is not None:
+        findings.extend(health_rules.node_findings(node))
     for pod in pods:
-        findings.extend(health_rules.pod_findings(pod))
+        findings.extend(health_rules.pod_findings(pod, kills))
     findings.extend(health_rules.usage_findings(pods, usage))
+
+    await _pending_scheduling(ctx, findings, pods, gaps)
+    _starting_replicas(findings, pods, datetime.now(timezone.utc))
+
+    templates = {(d["namespace"], d["name"]): d for d in deployments}
+    await _oom_suggestions(ctx, findings, pods, templates)
 
     if options(ctx).get("include_logs", True):
         get_log = ctx.tool("get_pod_log")
@@ -157,7 +403,11 @@ async def run(ctx: StepContext) -> dict:
         for finding in findings:
             if tails >= _LOG_TAILS:
                 break
-            if finding["kind"] == "Pod" and str(finding["reason"]).startswith("CrashLoopBackOff"):
+            # A crash loop's previous log, and a probe-killed container's (a slow start mostly shows as running,
+            # restarted now and then, not as CrashLoopBackOff): what it was doing when it was stopped.
+            if finding["kind"] == "Pod" and (
+                str(finding["reason"]).startswith("CrashLoopBackOff") or finding.get("killed_by") in ("startup_probe", "liveness_probe")
+            ):
                 tail = await get_log(finding["namespace"], finding["name"], finding.get("container"), True)
                 if tail:
                     finding["previous_log_tail"] = untrusted_block(tail)
@@ -171,6 +421,8 @@ async def run(ctx: StepContext) -> dict:
         d for d in deployments
         if scope == "deployment" or (d["namespace"], d["name"]) in flagged_keys
     ][:_RESOURCES_LIMIT]
+    if workload is not None:
+        flagged = [workload]
     container_resources = {
         f"{d['namespace']}/{d['name']}": [
             {"container": c["name"], **(c.get("resources") or {})} for c in (d.get("template") or {}).get("containers") or []
@@ -178,9 +430,27 @@ async def run(ctx: StepContext) -> dict:
         for d in flagged
     }
     unhealthy_pods = {(f["namespace"], f["name"]) for f in findings if f["kind"] == "Pod" and f["severity"] != "info"}
-    degraded = {(f["namespace"], f["name"]) for f in findings if f["kind"] == "Deployment"}
+    degraded = {(f["namespace"], f["name"]) for f in findings if f["kind"] == "Deployment" and f["severity"] != "info"}
+    for f in findings:
+        f.pop("pending", None)
+        f.pop("missing", None)
+    groups = _event_groups(events)
+    nodes = None
+    if event_context.needs_nodes(groups):
+        try:
+            nodes = {n.get("name") for n in await ctx.tool("list_nodes")()}
+        except Exception as exc:  # noqa: BLE001 — without nodes, no event is called over on a node's account
+            gaps.append(f"nodes could not be listed to tell which events are over: {exc}")
+    # A missing pod proves it is gone only when every pod of the scope was listed.
+    pod_index = None if incomplete else {(p.get("namespace"), p.get("name")): p for p in pods}
+    ongoing, settled = _digest(groups, pod_index, nodes)
     report = {
-        "scope": {"type": scope, "namespace": namespace, "deployment": target.get("name") if scope == "deployment" else None},
+        "scope": {
+            "type": scope,
+            "namespace": namespace,
+            "deployment": target.get("name") if scope == "deployment" else None,
+            **({"kind": target["kind"], "name": target["name"]} if scope in ("workload", "node") else {}),
+        },
         "as_of": datetime.now(timezone.utc).isoformat(),
         "summary": {
             "deployments": len(deployments),
@@ -188,10 +458,15 @@ async def run(ctx: StepContext) -> dict:
             "pods": len(pods),
             "pods_unhealthy": len(unhealthy_pods),
             "findings": len(findings),
+            "warning_events": len(ongoing),
+            "settled_events": len(settled),
         },
         "findings": bounded,
         "findings_omitted": omitted,
-        "warning_events": _event_digest(events, _EVENTS_LIMIT),
+        "warning_events": ongoing[:_EVENTS_LIMIT],
+        # Warning events the cluster shows are over (the pod is gone or started, the node is gone): not current
+        # problems, kept so a reader can see what happened.
+        "settled_events": settled[:_SETTLED_EVENTS_LIMIT],
         "container_resources": container_resources,
         "gaps": gaps,
     }
