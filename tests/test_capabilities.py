@@ -376,6 +376,82 @@ async def test_verify_reads_only_the_final_verdict(text, status):
 
 
 @pytest.mark.asyncio
+async def test_verify_scopes_its_default_instruction_to_the_changed_files():
+    opencode = AsyncMock(return_value={"text": "RESULT: PASS", "trace": _STUB_TRACE})
+    changed = [
+        "src/main/java/com/insightfinder/RabbitMQ/IFARabbitmqConsumer.java",
+        "src/main/java/com/insightfinder/RabbitMQ/IFARabbitmqController.java",
+    ]
+    ctx = _ctx(
+        results={"generate_change": {"changed_files": changed}},
+        tools={"opencode": opencode},
+        capability="verify",
+    )
+
+    await verify.run(ctx)
+
+    instruction = opencode.await_args.args[1]
+    for path in changed:
+        assert f"- {path}\n" in instruction
+    assert "Do not run the project's whole test suite" in instruction
+    assert "mvn -o -q test-compile" in instruction
+    assert "-Dtest=" in instruction
+    assert f"at most {verify.MAX_BUILD_COMMANDS} build or test commands" in instruction
+    assert f"at most {verify.MAX_TEST_CLASSES} test classes" in instruction
+    assert "Run this project's build/lint/test suite" not in instruction
+    # Still carried over from the unscoped instruction: InfrastructureCore
+    # only builds once its vendored jars are installed.
+    assert "mvn install:install-file" in instruction
+    assert instruction.rstrip().endswith("Name the commands you ran.")
+    assert "'RESULT: PASS'" in instruction
+
+
+@pytest.mark.asyncio
+async def test_verify_lists_at_most_thirty_changed_files():
+    opencode = AsyncMock(return_value={"text": "RESULT: PASS", "trace": _STUB_TRACE})
+    changed = [f"src/f{i}.py" for i in range(35)]
+    ctx = _ctx(
+        results={"generate_change": {"changed_files": changed}},
+        tools={"opencode": opencode},
+        capability="verify",
+    )
+
+    await verify.run(ctx)
+
+    instruction = opencode.await_args.args[1]
+    assert "- src/f29.py\n" in instruction
+    assert "- src/f30.py\n" not in instruction
+    assert "- ... and 5 more (see `git diff --name-only`)\n" in instruction
+
+
+@pytest.mark.asyncio
+async def test_verify_without_a_changed_file_list_asks_git_for_it():
+    opencode = AsyncMock(return_value={"text": "RESULT: PASS", "trace": _STUB_TRACE})
+    ctx = _ctx(results={}, tools={"opencode": opencode}, capability="verify")
+
+    await verify.run(ctx)
+
+    instruction = opencode.await_args.args[1]
+    assert "Find the changed files with `git status` and `git diff --name-only`." in instruction
+    assert "Do not run the project's whole test suite" in instruction
+
+
+@pytest.mark.asyncio
+async def test_verify_keeps_a_planner_supplied_instruction():
+    opencode = AsyncMock(return_value={"text": "RESULT: PASS", "trace": _STUB_TRACE})
+    ctx = _ctx(
+        results={"generate_change": {"changed_files": ["a.py"]}},
+        tools={"opencode": opencode},
+        params={"instruction": "run the full test suite as the request asks"},
+        capability="verify",
+    )
+
+    await verify.run(ctx)
+
+    assert opencode.await_args.args[1] == "run the full test suite as the request asks"
+
+
+@pytest.mark.asyncio
 async def test_propose_pr_raises_clearly_when_clone_repo_never_ran():
     # The repo guard moved here with the push itself. publish_pr has the
     # opposite requirement now -- see
