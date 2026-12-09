@@ -6594,7 +6594,7 @@ delete, "the pod is gone" cannot tell whose delete it was. Changes:
   each refusal ran twice (worker logs showed attempt 1 and 2), and the second look 10 s later could act on a
   state the first ruled out (e.g. `no other pod ... is ready now`, a sibling ready again by then). Other errors
   stay retryable (a read timeout).
-- Every action (user, after the pod delete: "其他操作也按同样规则改"): on attempt 1, a target already holding
+- Every action (user, after the pod delete: apply the same rule to the other actions): on attempt 1, a target already holding
   the approved result (pod gone or terminating, replicas, resources, bounds, pod resources, PVC size) is refused
   with the drift text plus "; it already holds what was approved, done by someone else, not this agent"; from
   attempt 2 on it still counts as done (`already_at_target`). A 404/409 from the write itself on attempt 1 is
@@ -6902,7 +6902,7 @@ fixtures during its rollout (the agent's revert detection was right); rerun foll
   refusals, and set image / delete Deployment / exec were answered without the agent. What the coordinator does with a refusal is the caller's
   matter; the interface doc only states what the agent does. No approvals in this round; fixtures untouched. Restored 10:12 UTC: Flux
   resumed, and both Deployments set back to 2611242139-test by hand (the reconcile alone kept the swapped image).
-- User decision (2026-11-27): the agent says nothing beyond its own scope ("不要提示超出范围的东西", "做好自己的事就行了").
+- User decision (2026-11-27): the agent says nothing beyond its own scope (no hints outside its scope; it only does its own job).
   Removed from refusal reasons: "use kubectl if a change is really needed" (protected namespaces/workloads), "Use
   kubectl" (nodes), "or change it in Git" (disk beyond one step), "Change it where the Deployment is defined if it
   really needs longer" (start time over an hour); a Helm/Flux PVC's refusal now says its size is set in Git instead of
@@ -6955,7 +6955,7 @@ fixtures during its rollout (the agent's revert detection was right); rerun foll
 ## 2026-11-27 - II-25740 branch review: write-path, proposal and doc fixes; admission policy narrows Deployment fields
 
 A full review of the branch (three Opus reviewers: write path; proposal/read path; docs, RBAC, tests and fixtures),
-each finding re-run or read before acting, then fixed at the user's request ("全部按你的建议修复").
+each finding re-run or read before acting, then fixed at the user's request (fix everything as suggested).
 Uncommitted; charts repo branch `II-25740-k8s-agent-write-fields` (from origin/main, no upstream), uncommitted.
 
 Write path (`apply_approved_change`, actions):
@@ -7054,7 +7054,7 @@ faults. Checked read-only on prod (kubectl get with my kubeconfig): `configmap/a
 config object" was the kubelet's `object "monitor"/"alloy" not registered`, a new node's first seconds); node
 ip-172-31-8-29 no longer existed (the "failed DaemonSet pods" were `FailedDaemonPod` on a node CA removed);
 "memory pressure on 41 nodes" was FailedScheduling's "N Insufficient memory" (requests vs allocatable); the
-"degraded" workers were autoscaled and scaling up (2/2 an hour later). The user said do the fix ("做").
+"degraded" workers were autoscaled and scaling up (2/2 an hour later). The user said do the fix.
 
 - New `tools/event_context.py`: `scheduling_failure` parses "0/N nodes are available: ..." into counts per reason
   with a plain meaning; `event_context` gives a sentence for not-registered / cache-sync / CNI / FailedDaemonPod /
