@@ -1,6 +1,7 @@
 """Clone helper supporting PAT (HTTPS) and SSH-key auth, matching
-`RepoConfig` (api/schemas.py). Credentials are used only to build the
-clone URL / SSH command for this one process call — never written to disk,
+`RepoConfig` (api/schemas.py). Credentials are used only for this one process
+call (a PAT in its environment, see `credential_env`; an SSH key as a temp
+file) — never written to disk,
 never logged.
 
 `repo.url` is not restricted to a network remote — a local filesystem path
@@ -19,6 +20,7 @@ just don't reach for `-c` if this check ever needs revisiting.
 """
 
 import asyncio
+import base64
 import os
 import tempfile
 from urllib.parse import urlsplit, urlunsplit
@@ -161,6 +163,32 @@ def _stderr_text(stderr: bytes) -> str:
     return redact_secrets(stderr.decode(errors="replace"))
 
 
+def credential_env(repo_config: dict, env: dict[str, str]) -> dict[str, str]:
+    """`env` plus the request's PAT as an `http.extraHeader`, passed through
+    git's environment-only config (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` /
+    `GIT_CONFIG_VALUE_n`) so the URL on the command line stays plain.
+
+    Why not `authed_url`: a command line is world-readable in
+    `/proc/<pid>/cmdline` (the worker's /proc is mounted without hidepid),
+    so `git fetch https://x-access-token:<pat>@...` handed the PAT to every
+    process in the container, including another tenant's build running as
+    a different sandbox uid at the same time. A process's environment is
+    readable only by its own uid (verified on test, 2026-12-09: a sandbox
+    uid read pid 1's cmdline but was refused its environ). II-25859.
+
+    Same credential, same user name (`x-access-token`) as the URL form, so
+    GitHub and GitLab accept it the same way."""
+    if not repo_config.get("pat"):
+        return env
+    token = base64.b64encode(f"x-access-token:{repo_config['pat']}".encode()).decode()
+    result = dict(env)
+    index = int(result.get("GIT_CONFIG_COUNT") or 0)
+    result[f"GIT_CONFIG_KEY_{index}"] = "http.extraHeader"
+    result[f"GIT_CONFIG_VALUE_{index}"] = f"Authorization: Basic {token}"
+    result["GIT_CONFIG_COUNT"] = str(index + 1)
+    return result
+
+
 def authed_url(url: str, repo_config: dict) -> str:
     """Builds a PAT-embedded clone/remote URL when `repo_config` has one;
     otherwise returns `url` unchanged. Shared by `clone()`/`push()` here and
@@ -194,7 +222,7 @@ async def clone(repo_config: dict, workspace: str) -> str:
     env = os.environ.copy()
     key_path = None
     if repo_config.get("pat"):
-        url = authed_url(url, repo_config)
+        env = credential_env(repo_config, env)
     elif repo_config.get("ssh_key"):
         key_path = _write_ssh_key(workspace, repo_config["ssh_key"])
         env["GIT_SSH_COMMAND"] = _ssh_command(key_path)
@@ -285,8 +313,8 @@ async def set_origin(workdir: str, repo_config: dict) -> None:
     Always the plain URL, never the PAT-embedded one: this clone's
     `.git/config` sits in the working tree the opencode agents read and run
     shell commands in, so a credential stored there is a credential handed
-    to the LLM. `push()` supplies the authenticated URL on its own command
-    line instead, the same way `tools/repo_cache.py` fetches the mirror."""
+    to the LLM. `push()` supplies the credential in git's environment
+    instead (`credential_env`), the same way `tools/repo_cache.py` fetches the mirror."""
     url = repo_config["url"]
     proc = await _spawn_git(
         "remote", "set-url", "origin", url,
@@ -360,8 +388,8 @@ async def push(workdir: str, repo_config: dict, branch: str) -> None:
     whatever's currently checked out locally (e.g. still "main"), without
     needing to rename or check out a local branch first, and without
     touching the real main/master on the remote."""
-    url = authed_url(repo_config["url"], repo_config)
-    env = os.environ.copy()
+    url = repo_config["url"]
+    env = credential_env(repo_config, os.environ.copy())
     key_path = None
     if not repo_config.get("pat") and repo_config.get("ssh_key"):
         # Beside the checkout, not in it (where it would show up as an

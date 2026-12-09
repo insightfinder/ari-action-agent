@@ -174,6 +174,21 @@ async def test_concurrent_steps_get_different_uids_and_a_full_pool_waits(tmp_pat
     assert len(entered) == 3
 
 
+def test_zombies_do_not_count_as_survivors(tmp_path):
+    def proc(pid, state, uid):
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "status").write_text(
+            f"Name:\tx\nState:\t{state} (x)\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+        )
+
+    proc(1, "S", 0)
+    proc(42, "Z", 20015)
+    assert not sandbox_user._uid_has_processes(20015, proc_root=str(tmp_path))
+    proc(43, "S", 20015)
+    assert sandbox_user._uid_has_processes(20015, proc_root=str(tmp_path))
+    assert not sandbox_user._uid_has_processes(20001, proc_root=str(tmp_path))
+
+
 def test_child_env_drops_service_secrets_and_sets_home():
     env = {"PATH": "/usr/bin", "TEMPORAL_PAYLOAD_ENCRYPTION_KEY": "k", "AGENT_API_KEYS": "a", "HOME": "/root"}
     cleaned = sandbox_user.child_env(env, home="/nonexistent")
