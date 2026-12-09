@@ -7194,11 +7194,55 @@ can fail on a permission error; rare at a concurrency of 2. Network egress
 and Temporal authentication are separate follow-ups (phases 2 and 3 of the
 assessment).
 
-Verified so far: on Windows (py 3.12, fcntl stubbed) the 11 platform-
-independent tests in `tests/test_sandbox_user.py` pass, and the existing
+Verified on Windows (py 3.12, fcntl stubbed): the platform-independent
+tests in `tests/test_sandbox_user.py` pass, and the existing
 opencode_runtime, opencode_cli, git_ops, build_cache, run_skill and skills
 suites show no new failures (the remaining ones are Windows-only: chmod,
-symlink privilege, fcntl). Not yet verified: the full suite on Linux (the
-symlink, lchown and real-clone tests), and a live run on test as uid 2000x
-(clone, generate_change, verify on a Maven and an npm repo, propose_pr with
-a PAT and with a deploy key).
+symlink privilege, fcntl).
+
+Verified live on test, 2026-12-09, image `2612090800-test` (merge b8de1e3
+into `test`, chart still 0.3.23, so no securityContext yet): in the worker
+`id` is root, `SANDBOX_UID_RANGE=20000-20015`, `ari-sandbox-20000..20015`
+exist, `sandbox_user.enabled()` is True, `fs.protected_hardlinks` is 1.
+`scripts/oncall_live_test.py card empty propose` against
+OnCall-ARI-InfraCore-testing@dev with a PAT and a prompt that asks for the
+build and tests: 3/3 PASS, propose 678 s, branch pushed. Snapshots of
+/proc in the worker every 15 s (the image has no `ps`) showed every one of
+these as uid 20000, none as root: opencode `ari-change` and `ari-verify`,
+Maven's `java` with `-Dmaven.repo.local=<build-cache>/repo-aa19.../.m2/
+repository`, `bash -c mvn -q test-compile`, the repository's own
+`target/protoc-plugins/protoc-3.25.6-linux-x86_64.exe`, `git -c
+core.hooksPath=/dev/null -c core.fsmonitor=false ... commit`, and the
+reaper (`os.kill(-1, SIGKILL)`). The workspace and
+`build-cache/repo-aa19943a9876dbe534fb` were uid 20000, 0700; sandbox root
+0711, repo-cache 0700, build-cache root 0711. Ten minutes after the run no
+process of any uid other than root was left. The first verify of a
+repository downloads its dependencies again into its own directory; this
+one did, inside the 678 s.
+
+Worker log for the run (rechecked after MFA, 09:00Z): no `sandbox_*`
+warning (no escaping symlink removed, no uid surviving a reap), no
+permission or EACCES error. The two tracebacks are the `empty` scenario's
+intended "working tree is unmodified" guard. One `subprocess_exit_recovered`
+(08:31:47, the generate_change follow-up opencode call) is the existing
+lost-child-exit watchdog from 2026-10-14 doing its job; not attributed to
+this change (inferred, not proven). `opencode_slow_call` fired for
+generate_change (212 s) and verify (437 s), each with a ~195 s gap before
+the first tool call and no retry lines in opencode's own log; the same
+shape was seen on test on 2026-12-04 before this change, so it is not
+attributed to running as a sandbox uid either (also inferred).
+
+Not yet verified: the push itself (it fell between two snapshots; the code
+path is the same `_spawn_git` as the commit, and the branch did reach
+GitHub), a deploy-key repository, an npm repository, two requests at once on
+different uids, the full suite on Linux (symlink, lchown and real-clone
+tests), and chart 0.3.24's securityContext on a live pod.
+
+Merging into `test` also changed `slow_call_log_excerpt` (opencode_runtime,
+test-only for now, not on main): it ran as root over the sandbox-owned
+`.opencode-state` and opened every `*.log` there, so a `.log` that is a link
+to `/proc/<worker>/environ` would have copied the worker's secrets into the
+worker's own log. It now opens a log only with O_NOFOLLOW|O_NONBLOCK and only
+if it is a regular file (regression test in tests/test_opencode_slow_call.py).
+That fix exists only in the test merge commit b8de1e3: whoever promotes that
+code to staging and main must carry it.
