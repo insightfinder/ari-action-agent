@@ -24,8 +24,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from common import skills
+from common import sandbox_user, skills
 from common.opencode_runtime import merge_traces, opencode_config_home, run_opencode as _run_opencode  # noqa: F401  (re-exported)
+from common.sandbox_user import SERVICE_SECRET_ENV  # noqa: F401  (re-exported)
 from common.settings import get_settings
 from ..protected_branches import protected_branches
 from .build_cache import reserve_build_cache_home
@@ -42,14 +43,6 @@ CAPABILITY_AGENTS = {
 
 SKILL_RUN_DIR = "skill-run"
 SKILL_CONFIG_FILE = "ari-skill.json"
-SERVICE_SECRET_ENV = (
-    "AGENT_API_KEYS",
-    "TEMPORAL_API_KEY",
-    "TEMPORAL_PAYLOAD_ENCRYPTION_KEY",
-    "GITHUB_PAT",
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
-)
 SKILL_AGENTS_FOR_REPO_SKILLS = ("ari-change", "ari-verify")
 
 # Read-only git inspection only — `ari-change` has no business committing
@@ -262,6 +255,9 @@ def write_config(workdir: str, llm: dict, repo: dict, *, include_github_mcp: boo
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(json.dumps(config, indent=2))
+    # opencode runs as the step's sandbox uid when there is one, and must
+    # be able to read its own config; no other uid can.
+    sandbox_user.adopt(config_dir)
     return path
 
 
@@ -313,6 +309,10 @@ async def run_opencode(ctx, instruction: str, *, continue_session: bool | None =
     """
     agent = CAPABILITY_AGENTS[ctx.capability]
 
+    # write_config reads the checkout (the repository's own skills) as
+    # root; an earlier sandboxed call may have planted links there.
+    await sandbox_user.prepare_for_root()
+
     # The config comes from outside the repo (see write_config), and the
     # repository's own opencode.json / .opencode directories are ignored, as
     # run_skill already does: opencode merges project config over
@@ -340,7 +340,8 @@ async def _run_opencode_with_config(ctx, instruction: str, agent: str, continue_
         # XDG_* handling). Held for the duration of the call so eviction
         # (build_cache.py) can never delete anything out from under an
         # in-flight build.
-        async with reserve_build_cache_home() as build_cache_root:
+        repo_url = (ctx.config.get("repo") or {}).get("url") or ""
+        async with reserve_build_cache_home(repo_url) as build_cache_root:
             return await _run_opencode(
                 ctx,
                 instruction,
@@ -385,11 +386,14 @@ def write_skill_config(path: str, llm: dict, skill: skills.Skill, skill_dir: str
 
 
 async def run_skill_agent(ctx, skill: skills.Skill, instruction: str) -> dict:
+    await sandbox_user.prepare_for_root(ctx.workspace)
     workdir = Path(ctx.workspace) / SKILL_RUN_DIR
     workdir.mkdir(parents=True, exist_ok=True)
+    sandbox_user.adopt(str(workdir))
     skill_dir = skills.materialized_dir(opencode_config_home(ctx.workspace)) / skill.name
     config_path = Path(ctx.workspace) / ".opencode-state" / SKILL_CONFIG_FILE
     write_skill_config(str(config_path), ctx.config["llm"], skill, skill_dir.as_posix())
+    sandbox_user.adopt(str(config_path.parent))
     return await _run_opencode(
         ctx,
         instruction,
