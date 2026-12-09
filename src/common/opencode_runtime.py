@@ -48,6 +48,7 @@ CLI/config behavior, not just docs):
 import asyncio
 import json
 import os
+import re
 import time
 
 import structlog
@@ -128,6 +129,62 @@ async def _communicate(proc, agent: str, timeout: float):
         raise RuntimeError(
             f"opencode ({agent}) timed out after {timeout:g}s (pid {proc.pid}) and was killed"
         ) from None
+
+
+class OpencodeStalled(RuntimeError):
+    """opencode printed no event for `idle_seconds` and was killed."""
+
+
+async def _collect_with_idle_limit(proc, agent: str, timeout: float, idle_seconds: float, check_seconds: float = 5.0):
+    """Like `_communicate`, but also kills the child when stdout has been
+    silent for `idle_seconds`. On 2026-12-04 the Jenkins agent's read steps
+    intermittently produced no event for 210-285 s after a tool result, with
+    opencode at full CPU and nothing in its own log, then finished normally;
+    the cause is not known, so a silent child is cut short instead."""
+    out = bytearray()
+    last_event = time.monotonic()
+    started = last_event
+
+    async def read_stdout():
+        nonlocal last_event
+        while True:
+            chunk = await proc.stdout.read(65536)
+            if not chunk:
+                return
+            out.extend(chunk)
+            last_event = time.monotonic()
+
+    reader = asyncio.ensure_future(read_stdout())
+    errors = asyncio.ensure_future(proc.stderr.read())
+
+    def kill():
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+    try:
+        while True:
+            done, _ = await asyncio.wait({reader}, timeout=min(check_seconds, idle_seconds))
+            if done:
+                reader.result()
+                break
+            now = time.monotonic()
+            if now - last_event >= idle_seconds:
+                kill()
+                raise OpencodeStalled(
+                    f"opencode ({agent}) printed nothing for {now - last_event:.0f}s (pid {proc.pid}) and was killed"
+                )
+            if now - started >= timeout:
+                kill()
+                raise RuntimeError(f"opencode ({agent}) timed out after {timeout:g}s (pid {proc.pid}) and was killed")
+        stderr = await errors
+        await subprocess_watch.wait(proc)
+        return bytes(out), stderr
+    finally:
+        for task in (reader, errors):
+            if not task.done():
+                task.cancel()
 
 
 def _iter_json_lines(raw: bytes):
@@ -449,6 +506,32 @@ def _record_tool(parent, part: dict, state: dict, fallback_ns) -> None:
     span.end(end_time=_ns(times.get("end")) or fallback_ns)
 
 
+SLOW_CALL_SECONDS = 90.0
+_SLOW_LOG_PATTERN = re.compile(r"retry|retrying|error|overload|rate.?limit|\b(?:429|529)\b|status[=:]\s*5\d\d|timeout|timed out", re.I)
+_SECRET_PATTERN = re.compile(r"(sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|Basic\s+\S+|api[_-]?key\S*\s*[:=]\s*\S+)", re.I)
+
+
+def slow_call_log_excerpt(state_dir: str, max_lines: int = 15, everything: bool = False) -> list[str]:
+    """opencode's own log lines about retries and errors for a call that
+    took unusually long. Its log lives under the per-request state dir and is
+    deleted with the workspace, and the JSON event stream says nothing about
+    provider retries: on 2026-12-04 a resolve_target call read one file at
+    0.4 s and then produced nothing for 210 s, with no way to tell why."""
+    hits: list[str] = []
+    for root, _dirs, files in os.walk(state_dir):
+        for name in sorted(files):
+            if not name.endswith(".log"):
+                continue
+            try:
+                with open(os.path.join(root, name), encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if everything or _SLOW_LOG_PATTERN.search(line):
+                            hits.append(_SECRET_PATTERN.sub("[redacted]", line.strip())[:300])
+            except OSError:
+                continue
+    return hits[-max_lines:]
+
+
 def opencode_config_home(workspace: str) -> str:
     return os.path.join(workspace, ".opencode-state", "config")
 
@@ -462,6 +545,7 @@ async def run_opencode(
     extra_env: dict[str, str] | None = None,
     workdir: str | None = None,
     drop_env: tuple[str, ...] = (),
+    idle_seconds: float | None = None,
 ) -> dict:
     """Runs one opencode turn for the calling capability. `ctx` is the
     capability's `StepContext`; `agent` is the specific opencode agent name
@@ -551,8 +635,20 @@ async def run_opencode(
         env=env,
     )
     try:
-        stdout, stderr = await _communicate(proc, agent, _subprocess_deadline(ctx))
+        if idle_seconds:
+            stdout, stderr = await _collect_with_idle_limit(proc, agent, _subprocess_deadline(ctx), idle_seconds)
+        else:
+            stdout, stderr = await _communicate(proc, agent, _subprocess_deadline(ctx))
     except BaseException as exc:
+        if isinstance(exc, OpencodeStalled):
+            logger.warning(
+                "opencode_stalled",
+                request_id=ctx.request_id,
+                capability=ctx.capability,
+                agent=agent,
+                elapsed_s=round(time.monotonic() - start, 2),
+                opencode_log=slow_call_log_excerpt(opencode_state_dir, max_lines=40, everything=True),
+            )
         # A timed-out call is the one most worth seeing in the trace; its
         # output died with the process, so the span carries only the failure.
         record_spans(ctx, agent, [], started_ns, time.time_ns(), f"{type(exc).__name__}: {exc}",
@@ -561,6 +657,15 @@ async def run_opencode(
     wall_elapsed = time.monotonic() - start
     result = _parse_events(stdout)
     result["trace"] = _build_trace(result["raw_events"], wall_elapsed)
+    if wall_elapsed >= SLOW_CALL_SECONDS:
+        logger.warning(
+            "opencode_slow_call",
+            request_id=ctx.request_id,
+            capability=ctx.capability,
+            agent=agent,
+            elapsed_s=round(wall_elapsed, 2),
+            opencode_log=slow_call_log_excerpt(opencode_state_dir),
+        )
     logger.info(
         "opencode_call",
         request_id=ctx.request_id,

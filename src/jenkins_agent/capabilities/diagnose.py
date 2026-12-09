@@ -1,59 +1,34 @@
-"""Only for a failure. Reads the console log from the tail backwards (a
-full Jenkins console log routinely runs to hundreds of megabytes and is
-mostly noise — fetching it whole would be both useless and impossible
-within a context window) plus the test report when one exists, and
-produces a cause with evidence.
-
-Uses the same "SUMMARY:" marker + enforcement-retry pattern proven for
-the oncall agent's `generate_change` (docs/MEMORY.md, 2026-09-18): opencode
-doesn't always end its turn with the exact marker asked for, and silently
-falling back to the full raw narration would reintroduce a real bug
-(a diagnosis buried in step-by-step tool-use commentary instead of a
-clean cause)."""
+"""Only for a failure. Reads the build over REST: its result, causes, failed
+tests, and the last 40 KB of its console log (a full log can be hundreds of
+megabytes and is mostly noise), then asks the model once for the cause with
+evidence. The build is the one named in the request, or the job's last
+failed build. See jenkins_agent.facts for why this is not opencode."""
 
 from common.capabilities_base import StepContext
-from common.opencode_runtime import merge_traces
-from jenkins_agent.timefmt import humanize, with_time_rule
+from jenkins_agent.facts import ask, build_number_in, build_text
 
-_SUMMARY_MARKER = "SUMMARY:"
-
-_ENFORCEMENT_INSTRUCTION = (
-    "Reply with ONLY a concise diagnosis: the failing step, the first real error line "
-    "(exception, assertion, or test failure), and the cause. No narration, no 'let's do X' "
-    "commentary, no markdown headers, no tool calls. Just the diagnosis text."
+SYSTEM = (
+    "You diagnose a failed Jenkins build from facts read from the Jenkins REST API: its result, test "
+    "report and the end of its console log. Reply with a concise diagnosis: the failing stage or step, "
+    "the first real error line quoted exactly (exception, assertion, failed test or command error), and "
+    "the cause. Use only what the facts show; if the log tail does not contain the error, say so and "
+    "say what to look at next. No preamble."
 )
 
 
-def _extract_summary(text: str) -> str | None:
-    idx = text.rfind(_SUMMARY_MARKER)
-    if idx == -1:
-        return None
-    return text[idx + len(_SUMMARY_MARKER) :].strip()
-
-
 async def run(ctx: StepContext) -> dict:
-    write_config = ctx.tool("opencode_config")
-    opencode = ctx.tool("opencode")
+    resolved = ctx.results.get("resolve_target") or {}
+    job = resolved.get("job")
+    if not job:
+        return {"cause": "No single Jenkins job was identified, so no build was diagnosed. "
+                + (resolved.get("resolution") or "")}
 
-    write_config(ctx.workspace, ctx.config["llm"], ctx.config["jenkins"])
-    target = ctx.results.get("resolve_target", {}).get("resolution")
+    number = resolved.get("build_number") or build_number_in(ctx.prompt) or "lastFailedBuild"
+    try:
+        build = await ctx.tool("jenkins_build_detail")(ctx.config["jenkins"], job, number)
+    except ValueError as exc:
+        return {"cause": f"No build to diagnose: {exc}."}
 
-    instruction = ctx.params.get("instruction") or (
-        "Diagnose why the resolved Jenkins build failed, using the Jenkins MCP tools. Read "
-        "the console log from the tail backwards first — it holds the failure in the large "
-        "majority of cases — and walk backwards or filter further only if that's not "
-        "enough; never dump the whole log. Check the test report too when one exists. "
-        "Identify the failing step and the first real error line, not just a pass/fail "
-        "restatement. End your response with a line reading exactly 'SUMMARY:' followed by "
-        "a concise cause with evidence (file/step/line where relevant).\n\n"
-        + (f"Resolved target: {target}\n\n" if target else "")
-        + f"Request: {ctx.prompt}"
-    )
-    result = await opencode(ctx, with_time_rule(instruction))
-    trace = result["trace"]
-    cause = _extract_summary(result["text"])
-    if cause is None:
-        followup = await opencode(ctx, _ENFORCEMENT_INSTRUCTION, continue_session=True)
-        cause = followup["text"].strip() or result["text"].strip()
-        trace = merge_traces(trace, followup["trace"])
-    return {"cause": humanize(cause), "trace": trace}
+    facts = build_text(job, build)
+    cause = await ask(ctx, SYSTEM, f"Request: {ctx.prompt}\n\nFacts:\n{facts}")
+    return {"cause": cause.strip(), "build_number": build.get("number"), "result": build.get("result")}

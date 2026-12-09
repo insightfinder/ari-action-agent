@@ -10,11 +10,10 @@ Two independent layers make this safe, not one:
    a2a_server/executor.py's structured `confirm_pending_action` resume
    does. A bare "yes, go ahead" executes nothing, for either action.
 
-Stopping a build goes through a direct REST call (tools/jenkins_rest.py),
-not opencode+MCP — the Jenkins MCP plugin's own documented tool list
-doesn't clearly include a stop/cancel tool, so this is deliberately not
-left to an LLM to discover live. Triggering goes through opencode+MCP,
-which is clearly documented and supported.
+Both actions go through direct REST calls (tools/jenkins_rest.py), with no
+model in the loop: once a proposal is approved its job and parameters are
+fixed, and on 2026-12-04 the opencode run that used to trigger the build
+intermittently stalled for minutes before calling triggerBuild.
 
 Mutations are never retried automatically by the engine (see each
 capability's `retry.max_attempts: 1` in configs/jenkins/capabilities.yaml)
@@ -22,9 +21,18 @@ capability's `retry.max_attempts: 1` in configs/jenkins/capabilities.yaml)
 build is far worse than surfacing the timeout to the user.
 """
 
+import asyncio
 from datetime import datetime, timezone
 
+import structlog
+
 from common.capabilities_base import StepContext
+
+logger = structlog.get_logger()
+
+# How long to let a trigger whose response was lost show up in the Jenkins
+# queue before looking for it.
+LANDING_WAIT_SECONDS = 5.0
 
 _MAX_PROPOSAL_AGE_SECONDS = 30 * 60  # "yes" long after the discussion moved on re-proposes, doesn't fire
 
@@ -85,25 +93,109 @@ async def run(ctx: StepContext) -> dict:
     if confirmed["action"] == "stop_build":
         if confirmed["build_number"] is None:
             raise RuntimeError("execute_action: a confirmed stop_build requires a build_number")
-        stop_build = ctx.tool("jenkins_stop_build")
-        await stop_build(jenkins, confirmed["job"], confirmed["build_number"])
-        return {"result": {"action": "stop_build", "job": confirmed["job"], "build_number": confirmed["build_number"]}}
-
-    if confirmed["action"] == "trigger_build":
-        write_config = ctx.tool("opencode_config")
-        opencode = ctx.tool("opencode")
-        write_config(ctx.workspace, ctx.config["llm"], jenkins)
-
-        instruction = ctx.params.get("instruction") or (
-            "Re-validate first (the job still exists, these parameters are still valid, no "
-            "identical build is already queued or running) using the Jenkins MCP tools, "
-            "then trigger exactly this build — do not change any parameter from what's "
-            f"given here.\n\nJob: {confirmed['job']}\nParameters: {confirmed['parameters']}"
-        )
-        result = await opencode(ctx, instruction)
+        job, number = confirmed["job"], confirmed["build_number"]
+        state = await ctx.tool("jenkins_build_state")(jenkins, job, number)
+        if not state["building"]:
+            return {
+                "result": {
+                    "action": "stop_build",
+                    "job": job,
+                    "build_number": number,
+                    "stopped": False,
+                    "outcome": f"Build #{number} was no longer running when the stop was confirmed "
+                    f"(result: {state['result']}), so nothing was stopped.",
+                }
+            }
+        await ctx.tool("jenkins_stop_build")(jenkins, job, number)
         return {
-            "result": {"action": "trigger_build", "job": confirmed["job"], "parameters": confirmed["parameters"]},
-            "trace": result["trace"],
+            "result": {
+                "action": "stop_build",
+                "job": job,
+                "build_number": number,
+                "stopped": True,
+                "outcome": f"Stop sent to build #{number}, which was running.",
+            }
         }
 
+    if confirmed["action"] == "trigger_build":
+        try:
+            duplicates = await ctx.tool("jenkins_matching_builds")(jenkins, confirmed["job"], confirmed["parameters"])
+        except Exception as exc:
+            logger.warning("jenkins_duplicate_check_failed", request_id=ctx.request_id, error=f"{type(exc).__name__}: {exc}")
+            duplicates = []
+        if duplicates:
+            where = ", ".join(
+                f"build #{d['number']} (running)" if d["where"] == "running" else f"queue item {d['queue_id']} (queued)"
+                for d in duplicates
+            )
+            return {
+                "result": {
+                    "action": "trigger_build",
+                    "job": confirmed["job"],
+                    "parameters": confirmed["parameters"],
+                    "triggered": False,
+                    "outcome": f"triggerBuild was NOT called, so no build was started: {where} already has exactly "
+                    "these parameters. Stop it first or change a parameter to run another one.",
+                }
+            }
+        def result(triggered: bool, outcome: str, **extra) -> dict:
+            return {
+                "result": {
+                    "action": "trigger_build",
+                    "job": confirmed["job"],
+                    "parameters": confirmed["parameters"],
+                    "triggered": triggered,
+                    "outcome": outcome,
+                    **extra,
+                }
+            }
+
+        try:
+            started = await ctx.tool("jenkins_trigger_build")(jenkins, confirmed["job"], confirmed["parameters"])
+        except ValueError as exc:
+            return result(False, f"No build was started: {exc}.")
+        except Exception as exc:
+            landed = await _trigger_landed(ctx, jenkins, confirmed, exc)
+            logger.warning("jenkins_trigger_unconfirmed", request_id=ctx.request_id, landed=bool(landed), error=str(exc))
+            if landed:
+                return result(True, f"The trigger reached Jenkins ({_where(landed)}) although its response was lost.")
+            return result(
+                False,
+                f"No build was started: the trigger failed ({type(exc).__name__}: {exc}) and Jenkins shows no "
+                "running or queued build with these parameters.",
+            )
+
+        if started["build_number"] is not None:
+            outcome = f"Build #{started['build_number']} was started."
+        else:
+            outcome = (
+                f"The build was queued (queue item {started['queue_id']}) and had not started yet when this reply "
+                "was written."
+            )
+        return result(True, outcome, build_number=started["build_number"], queue_id=started["queue_id"])
+
     raise RuntimeError(f"execute_action: unknown confirmed action {confirmed['action']!r}")
+
+
+def _where(found: list[dict]) -> str:
+    return ", ".join(
+        f"build #{d['number']} (running)" if d["where"] == "running" else f"queue item {d['queue_id']} (queued)"
+        for d in found
+    )
+
+
+async def _trigger_landed(ctx: StepContext, jenkins: dict, confirmed: dict, cause: Exception) -> list[dict]:
+    """After a trigger POST whose response never arrived: did it queue a
+    build anyway? The duplicate check before the POST found no build with
+    these parameters, so any match now is this request's own. If Jenkins
+    cannot be checked either, the outcome is unknown and is raised as such
+    rather than risking a second build."""
+    await asyncio.sleep(LANDING_WAIT_SECONDS)
+    try:
+        return await ctx.tool("jenkins_matching_builds")(jenkins, confirmed["job"], confirmed["parameters"])
+    except Exception as exc:
+        raise RuntimeError(
+            f"execute_action: the trigger failed ({type(cause).__name__}: {cause}) and Jenkins could not be checked "
+            f"afterwards ({type(exc).__name__}: {exc}); whether a build was started is unknown, check Jenkins "
+            "before retrying"
+        ) from exc
