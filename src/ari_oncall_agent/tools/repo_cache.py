@@ -42,8 +42,8 @@ Scope/limits, documented rather than silently assumed:
   (in-flight fetch/clone). Opportunistic, not a guarantee — a sweep that
   finds every other entry busy evicts nothing that round.
 - Never persists a caller's credential to disk: the initial mirror clone
-  and every later fetch pass a one-off authenticated URL on the command
-  line (never stored), and the cache's persisted `origin` remote is
+  and every later fetch get the credential in git's environment
+  (`git_ops.credential_env`; never stored, never on a command line), and the cache's persisted `origin` remote is
   scrubbed back to the plain URL immediately after the initial clone — a
   later request's cache *read* (the local clone into its own sandbox)
   needs no credential at all, since it's a plain local filesystem clone.
@@ -63,7 +63,8 @@ from common import sandbox_user
 from common.cache_gc import evict_lru_entries_if_low_on_space
 from common.redaction import redact_secrets
 from common.settings import get_settings
-from .git_ops import authed_url
+from .git_ops import authed_url  # noqa: F401  (kept for callers and tests)
+from .git_ops import credential_env
 from .git_ops import branch_exists as git_branch_exists
 from .git_ops import clone as git_clone
 from .git_ops import default_branch as git_default_branch
@@ -112,15 +113,17 @@ def _sync_refresh_cache(repo_config: dict, cache_root: str) -> str:
         env["GIT_SSH_COMMAND"] = f"ssh -i {deploy_key_path} -o StrictHostKeyChecking=no"
 
     try:
-        fetch_url = authed_url(plain_url, repo_config)
+        # The PAT travels in git's environment, never in the URL: a command
+        # line is readable by every process in the container, including
+        # another tenant's sandboxed build (git_ops.credential_env, II-25859).
+        env = credential_env(repo_config, env)
         if not os.path.isdir(cache_dir):
-            _run(["git", "clone", "--mirror", fetch_url, cache_dir], env=env)
-            # Scrub the credential out of the cache's own persisted
-            # config immediately — every later fetch supplies it fresh on
-            # the command line instead of relying on this.
+            _run(["git", "clone", "--mirror", plain_url, cache_dir], env=env)
+            # Keeps the persisted origin the plain URL even if a credential
+            # ever reaches it another way.
             _run(["git", "remote", "set-url", "origin", plain_url], cwd=cache_dir)
         else:
-            _run(["git", "fetch", fetch_url, "+refs/*:refs/*", "--prune"], cwd=cache_dir, env=env)
+            _run(["git", "fetch", plain_url, "+refs/*:refs/*", "--prune"], cwd=cache_dir, env=env)
     finally:
         if deploy_key_path:
             os.remove(deploy_key_path)

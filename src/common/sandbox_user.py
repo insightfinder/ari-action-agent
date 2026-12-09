@@ -148,19 +148,26 @@ class _Pool:
 _pool = _Pool()
 
 
-def _uid_has_processes(uid: int) -> bool:
+def _uid_has_processes(uid: int, proc_root: str = "/proc") -> bool:
+    """Whether a live process runs as `uid`. Zombies do not count: they have
+    already exited and run nothing; one whose parent is the worker (an
+    opencode it just killed on a timeout, not yet waited for) would
+    otherwise look like a survivor (seen on test, 2026-12-09)."""
     try:
-        entries = os.listdir("/proc")
+        entries = os.listdir(proc_root)
     except OSError:
         return False
     for entry in entries:
         if not entry.isdigit():
             continue
+        state = ""
         try:
-            with open(f"/proc/{entry}/status") as status:
+            with open(os.path.join(proc_root, entry, "status")) as status:
                 for line in status:
-                    if line.startswith("Uid:"):
-                        if uid in {int(part) for part in line.split()[1:]}:
+                    if line.startswith("State:"):
+                        state = line.split()[1] if len(line.split()) > 1 else ""
+                    elif line.startswith("Uid:"):
+                        if uid in {int(part) for part in line.split()[1:]} and state not in ("Z", "X"):
                             return True
                         break
         except (OSError, ValueError):

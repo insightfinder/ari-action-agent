@@ -36,12 +36,22 @@ COPY pyproject.toml ./
 COPY src ./src
 COPY configs ./configs
 
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir . \
+    && useradd --uid 10001 --create-home --shell /usr/sbin/nologin agent
 
 ENV PYTHONUNBUFFERED=1
 ENV AGENT_KIND=jenkins
 # Global npm install puts `opencode` on PATH already; settings.py's
 # OPENCODE_BIN default ("opencode") relies on exactly that.
+
+# Non-root, like Dockerfile.k8s (II-25859). This worker runs no repository
+# code and its opencode agents may not use a shell, but it still holds the
+# Temporal payload key and the agent's API keys in its environment and talks
+# to Jenkins with per-request credentials; root bought it nothing. Everything
+# it writes (the request workspace with opencode's state, its opencode.json
+# and a Jenkins CA bundle) is under SANDBOX_ROOT, an emptyDir in the chart,
+# which any uid can write; HOME is /home/agent.
+USER 10001
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python", "-m", "api.worker"]

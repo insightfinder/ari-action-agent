@@ -7232,11 +7232,49 @@ the first tool call and no retry lines in opencode's own log; the same
 shape was seen on test on 2026-12-04 before this change, so it is not
 attributed to running as a sandbox uid either (also inferred).
 
-Not yet verified: the push itself (it fell between two snapshots; the code
-path is the same `_spawn_git` as the commit, and the branch did reach
-GitHub), a deploy-key repository, an npm repository, two requests at once on
-different uids, the full suite on Linux (symlink, lchown and real-clone
-tests), and chart 0.3.24's securityContext on a live pod.
+Not yet verified at that point: the push itself, a deploy-key repository,
+an npm repository, two requests at once on different uids, the full suite
+on Linux (symlink, lchown and real-clone tests), and chart 0.3.24's
+securityContext on a live pod (the push and the securityContext are
+covered by the second round below).
+
+Second round on test, same day, with chart 0.3.24's securityContext. The
+HelmRelease `ari-oncall` was suspended (`flux suspend`) and upgraded by
+hand from the branch's chart, because the charts PR was still in review;
+it must be resumed once 0.3.24 is published and test-fluxcd is pinned to
+it. In the pod: `CapEff=0xeb` (exactly CHOWN, DAC_OVERRIDE, FOWNER, KILL,
+SETGID, SETUID), `NoNewPrivs=1`, `Seccomp=2`. A self-check inside it as
+uid 20015: take_over chowned and removed a link to /proc/1/environ, the
+child ran as 20015, could not read /proc/1/environ or the repo cache, and
+a `sleep` it left behind was killed. A full bug-fix run on
+OnCall-ARI-InfraCore-testing (a HikariPool incident prompt), `propose` +
+`confirm --allow-writes`: both PASS (891 s, PR #72 opened through the
+REST API). A /proc watcher at 0.2 s caught `git ... commit` and `git -c
+core.hooksPath=/dev/null -c core.fsmonitor=false push` as uid 20000, verify
+ran `mvn -o` (offline: the repository's own build cache from the first run
+was reused), and the only root git processes were the mirror fetch and
+the `--no-hardlinks` clone from it.
+
+That watcher found a real leak. /proc in the worker is mounted without
+`hidepid`, so every process's command line is readable by every uid, and
+the PAT was on the command line of the mirror `git fetch`/`clone
+--mirror` (root), of `git push` (sandbox uid), and of the
+`git-remote-https` child git starts for each. A sandbox uid read pid 1's
+cmdline in a check but was refused its environ. So another tenant's build
+running at the same time (the main and interactive lanes can overlap)
+could have read a PAT out of /proc. Fixed: `git_ops.credential_env` passes
+the PAT as an `http.extraHeader` (`Authorization: Basic
+base64(x-access-token:<pat>)`, what actions/checkout does) through
+`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, and clone,
+push and the mirror clone/fetch all use the plain URL. `authed_url` stays
+for the redaction tests and callers outside these paths. The watcher's own
+log masked only the first occurrence and printed the test PAT once into the
+session; the log was deleted from the pod and the PAT is being rotated.
+
+Also from that self-check: `_uid_has_processes` counted zombies, so a
+process the worker had killed but not yet waited for (an opencode killed on
+timeout) made every reap retry five times and log
+`sandbox_uid_processes_survived_reap`. Zombies (State Z/X) no longer count.
 
 Merging into `test` also changed `slow_call_log_excerpt` (opencode_runtime,
 test-only for now, not on main): it ran as root over the sandbox-owned
@@ -7246,3 +7284,31 @@ worker's own log. It now opens a log only with O_NOFOLLOW|O_NONBLOCK and only
 if it is a regular file (regression test in tests/test_opencode_slow_call.py).
 That fix exists only in the test merge commit b8de1e3: whoever promotes that
 code to staging and main must carry it.
+
+### Jenkins worker runs as non-root (same ticket, 2026-12-09)
+
+The assessment's findings were about the oncall worker, which runs
+repository code. The jenkins worker runs none (its opencode agents deny
+bash, edit and webfetch and only call the target Jenkins's MCP tools), but
+it still ran as root with no securityContext while holding the Temporal
+payload key and AGENT_API_KEYS in its environment. Defense in depth, done
+the way the k8s kind already is:
+- `Dockerfile.jenkins`: `useradd --uid 10001 --create-home agent`,
+  `USER 10001`. Everything the worker writes is under SANDBOX_ROOT (the
+  request workspace with opencode's XDG state, the per-request
+  `opencode.json`, the Jenkins CA bundle), an emptyDir in the chart that
+  any uid can write; HOME is /home/agent.
+- Chart oncallari 0.3.24 (same version as the oncall change, not yet
+  published when this was added): `ariJenkinsAgent.worker.securityContext`
+  with `runAsNonRoot`, `runAsUser`/`runAsGroup` 10001,
+  `allowPrivilegeEscalation: false`, capabilities drop ALL, seccomp
+  RuntimeDefault.
+- Not `readOnlyRootFilesystem` (the k8s worker has it): opencode and node
+  may write under HOME or /tmp outside the XDG overrides, and that has not
+  been checked for this image. Add it later only after a live run with it.
+
+Rollout order matters: the image must be non-root before an environment
+takes chart 0.3.24, or an old root image would be forced to uid 10001
+without a passwd entry or a writable HOME. The jenkins kind runs on test
+and stg only. Not yet verified: a live jenkins request on test with the
+new image and chart.
