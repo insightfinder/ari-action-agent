@@ -4,6 +4,7 @@ pure so it can safely run in Temporal's workflow sandbox.
 """
 
 import asyncio
+import contextlib
 import os
 from dataclasses import replace
 
@@ -11,7 +12,7 @@ import structlog
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from common import tracing
+from common import sandbox_user, tracing
 from common.agent_meta import get_agent_meta
 from common.capabilities_base import StepContext, StepRefused
 from common.capabilities_registry import get_capability, run_capability
@@ -222,6 +223,15 @@ async def _reclone_if_the_sandbox_is_gone(ctx: StepContext) -> None:
     ctx.results["clone_repo"] = await run_capability("clone_repo", clone_ctx)
 
 
+def _sandbox_user_for(ctx: StepContext):
+    """The uid this step's repository work runs as (common/sandbox_user.py).
+    `respond` never touches the checkout, so it gets none: a lease would
+    only re-create and re-own a workspace cleanup has just deleted."""
+    if ctx.capability in _NO_REPO_NEEDED or not ctx.workspace:
+        return contextlib.nullcontext()
+    return sandbox_user.lease(ctx.workspace)
+
+
 @activity.defn(name="execute_step")
 async def execute_step(payload: dict) -> dict:
     info = activity.info()
@@ -246,12 +256,13 @@ async def execute_step(payload: dict) -> dict:
     try:
         try:
             with _activity_span(f"capability:{ctx.capability}", ctx.config) as span:
-                await _reclone_if_the_sandbox_is_gone(ctx)
-                try:
-                    result = await run_capability(payload["capability"], ctx)
-                except StepRefused as exc:
-                    # Not retried: the same step would refuse again, or act on a state its refusal ruled out.
-                    raise ApplicationError(str(exc), type="StepRefused", non_retryable=True) from exc
+                async with _sandbox_user_for(ctx):
+                    await _reclone_if_the_sandbox_is_gone(ctx)
+                    try:
+                        result = await run_capability(payload["capability"], ctx)
+                    except StepRefused as exc:
+                        # Not retried: the same step would refuse again, or act on a state its refusal ruled out.
+                        raise ApplicationError(str(exc), type="StepRefused", non_retryable=True) from exc
                 _describe_step_result(span, result)
         except Exception as exc:
             # The workflow falls back to a canned reply once `respond` is out

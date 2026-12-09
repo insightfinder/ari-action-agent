@@ -60,6 +60,12 @@ class Settings(BaseSettings):
 
     sandbox_root: str = "/tmp/ari-agent-sandbox"
 
+    # Pool of unprivileged uids that repository code runs as, e.g.
+    # "20000-20015" (see common/sandbox_user.py). Empty, or a worker that
+    # is not root, keeps the old behavior: everything runs as the worker's
+    # own user. Dockerfile.oncall sets it and creates the users.
+    sandbox_uid_range: str = ""
+
     # Per-worker local mirror cache of target repos (see tools/repo_cache.py)
     # — kept separate from sandbox_root deliberately: sandbox_root is wiped
     # per-request by cleanup_workspace, this must survive across requests.
