@@ -7789,3 +7789,92 @@ reaches staging.
   ari-k8s SA: patch pods --subresource=resize, delete pods, patch PVCs, patch deployments, list statefulsets/services
   yes; list configmaps, patch statefulsets, delete PVCs no.
 - Not verified: the agent's write paths under the policy on prod (no live run there; prod is read-only from here).
+
+## 2026-12-09 - Repository code runs as an unprivileged uid, not root (II-25859)
+
+Why: the 2026-12-03 security assessment (Option A, reviewed by Mustafa and
+Maoyu) found that in the hosted product a tenant can point the agent at a
+repository they wrote, and `verify` then ran that repository's build as root
+in the shared worker container. From there it could read
+`/proc/<worker>/environ` (the Temporal payload encryption key, which decrypts
+every tenant's LLM key and PAT in Temporal history, and Temporal accepts
+unauthenticated clients), every mirror in the repo cache, and poison the
+shared build cache for other tenants' later runs. Verified on prod that day:
+the worker is uid 0, the key is in its environment, `ptrace_scope` is 0.
+
+What changed:
+- `common/sandbox_user.py` (new). `SANDBOX_UID_RANGE` (Dockerfile.oncall sets
+  `20000-20015` and creates one user per uid, each with its own group; ssh
+  refuses a uid with no passwd entry) is a pool. `activities.execute_step`
+  takes a lease around each step except `respond`: a free uid, the workspace
+  cleaned of escaping symlinks and handed to it (0700), the uid recorded in a
+  context variable. Every subprocess the step starts in that workspace runs
+  as the uid with no supplementary groups, umask 077, and without the
+  worker's service secrets (`SERVICE_SECRET_ENV` moved here from
+  opencode_cli.py, still re-exported there).
+- After each sandboxed subprocess, and at both ends of a lease, every process
+  of that uid is killed (`kill(-1, SIGKILL)` from a helper running as the uid,
+  repeated until /proc shows none). A build can leave a daemon behind; it
+  must not survive into the next tenant's step on the same uid, or into the
+  window where root writes into the workspace.
+- Before root reads or writes inside a workspace repository code has had
+  (opencode state, skills, the opencode config, the repository's own skill
+  scan, the run_skill config), `prepare_for_root` reaps the uid and removes
+  every symlink that resolves outside the workspace. Without this a build
+  could leave `.opencode-state -> /root` and have root write and chown
+  through it. `chown_tree` only ever uses `lchown` and refuses a top-level
+  link. This relies on the host's `fs.protected_hardlinks=1` (default on
+  every distro we run): with it a uid cannot hardlink a file it does not own,
+  so the recursive chown cannot be pointed at one.
+- opencode runs as the uid with HOME under `.opencode-state/home`; its
+  config directory (still outside the repo, 0700) is handed to the uid.
+- git: every command whose cwd is in the leased workspace runs as the uid,
+  HOME=/nonexistent (root's HOME is unreadable to it and git treats an
+  unreadable ~/.gitconfig as fatal), with `core.hooksPath=/dev/null` and
+  `core.fsmonitor=false`. The push carries the PAT on its command line; this
+  keeps a repository-written hook from running during it. The mirror
+  (`default_branch`, `branch_exists`, fetch) and the clone from it stay root.
+  "In the workspace" is decided on the path as written, never resolved:
+  repository code can replace `<workspace>/repo` with a link to a directory
+  of its own under /tmp, and resolving it would run git as root against
+  that directory's `.git/config`.
+- `git clone` now passes `--no-hardlinks`. A local clone from the mirror
+  hardlinked the mirror's object files into the checkout; handing the
+  checkout to the uid would have handed it those same inodes, which every
+  other tenant's clone reads.
+- Deploy keys: `clone()` no longer leaves `<workspace>/deploy_key` behind,
+  and `push()` no longer writes `deploy_key_push` into the checkout. Both
+  write an O_EXCL temp file beside the checkout, owned by the uid, removed
+  in `finally`, and ssh gets `UserKnownHostsFile=/dev/null`.
+- Repo cache root is 0700 (root only). Build cache: each repository gets
+  its own HOME, `<build-cache>/repo-<sha256(url)[:20]>`, cleaned and handed to
+  the step's uid before verify; the root is 0711. Old shared `.m2`/`.npm`
+  directories at the root are no longer used and age out through the
+  existing LRU eviction. The first verify per repository after deploy pays a
+  cold dependency download.
+- Chart (oncallari 0.3.24) and deploy/k8s: worker `securityContext` drops all
+  capabilities except CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID,
+  `allowPrivilegeEscalation: false`, seccomp RuntimeDefault. The worker
+  cannot be `runAsNonRoot`: switching uid needs root.
+
+Off by default outside the oncall image: no range, or a process that is not
+root (local development, the k8s and jenkins images), leaves everything as it
+was.
+
+Accepted, not fixed: opencode itself runs as the uid and must read the
+request's own LLM key, so repository code can read that key (finding F5; the
+repository and the key belong to the same customer). Two concurrent verify
+runs of the same repository: the second hands the build cache directory to
+its own uid while the first may still be writing to it, so the first build
+can fail on a permission error; rare at a concurrency of 2. Network egress
+and Temporal authentication are separate follow-ups (phases 2 and 3 of the
+assessment).
+
+Verified so far: on Windows (py 3.12, fcntl stubbed) the 11 platform-
+independent tests in `tests/test_sandbox_user.py` pass, and the existing
+opencode_runtime, opencode_cli, git_ops, build_cache, run_skill and skills
+suites show no new failures (the remaining ones are Windows-only: chmod,
+symlink privilege, fcntl). Not yet verified: the full suite on Linux (the
+symlink, lchown and real-clone tests), and a live run on test as uid 2000x
+(clone, generate_change, verify on a Maven and an npm repo, propose_pr with
+a PAT and with a deploy key).

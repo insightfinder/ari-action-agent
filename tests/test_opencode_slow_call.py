@@ -78,3 +78,15 @@ def test_the_excerpt_keeps_retry_and_error_lines_and_redacts_secrets(tmp_path):
 
 def test_the_excerpt_is_empty_without_a_log(tmp_path):
     assert slow_call_log_excerpt(str(tmp_path)) == []
+
+
+def test_the_excerpt_never_reads_through_a_link(tmp_path):
+    # The state dir belongs to the step's sandbox uid and this runs as root
+    # (II-25859): a ".log" pointing at a file outside must not be read.
+    secret = tmp_path / "outside-secret"
+    secret.write_text("ERROR TEMPORAL_PAYLOAD_ENCRYPTION_KEY=abc\n", encoding="utf-8")
+    log_dir = tmp_path / "state" / "data" / "opencode" / "log"
+    log_dir.mkdir(parents=True)
+    (log_dir / "evil.log").symlink_to(secret)
+
+    assert slow_call_log_excerpt(str(tmp_path / "state"), everything=True) == []

@@ -20,25 +20,42 @@ reader/writer lock over the whole root, one file:
 
 import asyncio
 import fcntl
+import hashlib
 import os
 from contextlib import asynccontextmanager
 
+from common import sandbox_user
 from common.cache_gc import evict_lru_children_if_low_on_space
 from common.settings import get_settings
 
 _LOCK_NAME = ".build-cache.lock"
 
 
+def repo_cache_dir_name(repo_url: str) -> str:
+    return "repo-" + hashlib.sha256(repo_url.encode()).hexdigest()[:20]
+
+
 @asynccontextmanager
-async def reserve_build_cache_home():
-    """Runs an opportunistic eviction sweep, then yields the build cache's
-    root path held under a shared lock for the duration of the caller's
+async def reserve_build_cache_home(repo_url: str = ""):
+    """Runs an opportunistic eviction sweep, then yields the HOME for one
+    verify run, held under a shared lock for the duration of the caller's
     block — guarantees eviction can never delete anything out from under
-    an in-flight verify run."""
+    an in-flight verify run.
+
+    With a `repo_url` that HOME is a directory of its own for that
+    repository, `<root>/repo-<hash>` (II-25859). One directory shared by
+    every repository let one tenant's build plant a modified artifact in
+    `.m2`/`.npm` that another tenant's later build would run; now a build
+    can only reach the cache of the repository it was given. Under a
+    sandbox lease the directory is cleaned of escaping links and handed to
+    the lease's uid (0700) first, so no other uid can read or change it.
+    Eviction keeps working unchanged: each repository's directory is one
+    of the root's immediate children."""
     settings = get_settings()
     root = settings.build_cache_root
     os.makedirs(root, exist_ok=True)
     lock_path = os.path.join(root, _LOCK_NAME)
+    home = os.path.join(root, repo_cache_dir_name(repo_url)) if repo_url else root
 
     await asyncio.to_thread(
         evict_lru_children_if_low_on_space,
@@ -52,7 +69,14 @@ async def reserve_build_cache_home():
     try:
         await asyncio.to_thread(fcntl.flock, lock_file, fcntl.LOCK_SH)
         try:
-            yield root
+            os.makedirs(home, exist_ok=True)
+            user = sandbox_user.current()
+            if user is not None and home != root:
+                # The root itself stays root's: a sandbox uid may pass
+                # through it to its own repository's directory, nothing more.
+                os.chmod(root, 0o711)
+                await asyncio.to_thread(sandbox_user.take_over, home, user)
+            yield home
         finally:
             await asyncio.to_thread(fcntl.flock, lock_file, fcntl.LOCK_UN)
     finally:

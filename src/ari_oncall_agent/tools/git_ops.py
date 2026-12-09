@@ -20,9 +20,10 @@ just don't reach for `-c` if this check ever needs revisiting.
 
 import asyncio
 import os
+import tempfile
 from urllib.parse import urlsplit, urlunsplit
 
-from common import subprocess_watch
+from common import sandbox_user, subprocess_watch
 from common.redaction import redact_secrets
 from common.settings import get_settings
 
@@ -89,8 +90,49 @@ _NETWORK_TIMEOUT_SECONDS = float(os.getenv("GIT_NETWORK_TIMEOUT_SECONDS", "120")
 _DEFAULT_TIMEOUT_SECONDS = float(os.getenv("GIT_SUBPROCESS_TIMEOUT_SECONDS", "30"))
 
 
+# Prepended to every git command that runs in a step's checkout. That
+# checkout's `.git/config` and hooks are repository-controlled once verify has
+# run its build there, and git executes several of those settings itself
+# (hooks on commit and push, `core.fsmonitor` on almost any command). The
+# command already runs as the step's sandbox uid, so this is not what keeps
+# root safe; it keeps the push, which carries the PAT on its command line,
+# from handing control to a hook.
+_CHECKOUT_GIT_OVERRIDES = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
+
+
+async def _spawn_git(*args: str, cwd: str | None = None, env: dict | None = None, stdout=asyncio.subprocess.PIPE,
+                     stderr=asyncio.subprocess.PIPE):
+    """Starts `git <args>`. In a step's checkout under a sandbox lease
+    (common/sandbox_user.py) it runs as that lease's uid, without the
+    worker's service secrets and with a HOME it can read; anywhere else
+    (the repo-cache mirror) as the worker, unchanged."""
+    if not sandbox_user.runs_sandboxed(cwd):
+        return await asyncio.create_subprocess_exec("git", *args, cwd=cwd, env=env, stdout=stdout, stderr=stderr)
+    proc = await asyncio.create_subprocess_exec(
+        "git", *_CHECKOUT_GIT_OVERRIDES, *args,
+        cwd=cwd,
+        env=sandbox_user.child_env(env if env is not None else os.environ.copy(), home="/nonexistent"),
+        stdout=stdout,
+        stderr=stderr,
+        **sandbox_user.subprocess_kwargs(),
+    )
+    proc.ari_sandboxed = True
+    return proc
+
+
 async def _communicate(proc, what: str, timeout: float | None = None):
-    """`proc.communicate()` with a deadline; kills the child and raises on expiry."""
+    """`proc.communicate()` with a deadline; kills the child and raises on
+    expiry. A sandboxed git's uid is reaped afterwards either way: a
+    repository-controlled setting may have started something that outlives
+    git itself."""
+    try:
+        return await _communicate_within(proc, what, timeout)
+    finally:
+        if getattr(proc, "ari_sandboxed", False):
+            await sandbox_user.reap()
+
+
+async def _communicate_within(proc, what: str, timeout: float | None):
     try:
         return await asyncio.wait_for(
             subprocess_watch.communicate(proc), timeout=timeout or _DEFAULT_TIMEOUT_SECONDS
@@ -133,30 +175,69 @@ def authed_url(url: str, repo_config: dict) -> str:
 
 
 async def clone(repo_config: dict, workspace: str) -> str:
+    """Clones `repo_config['url']` into `<workspace>/repo`, as the worker
+    itself (root): the source is either the trusted repo-cache mirror or the
+    remote, and nothing in the new checkout has run yet.
+
+    `--no-hardlinks` matters for the mirror case. A local clone otherwise
+    hardlinks the mirror's object files into the checkout, and the checkout
+    is then handed to the step's sandbox uid (repo_cache.py): that chown
+    would give the uid the mirror's own objects too, the same inodes, which
+    every other tenant's later clone reads (II-25859).
+
+    An SSH key, when one is used, is written next to the checkout only for
+    the duration of the clone."""
     url = repo_config["url"]
     ref = repo_config.get("ref", "main")
     dest = os.path.join(workspace, "repo")
 
     env = os.environ.copy()
+    key_path = None
     if repo_config.get("pat"):
         url = authed_url(url, repo_config)
     elif repo_config.get("ssh_key"):
-        key_path = os.path.join(workspace, "deploy_key")
-        with open(key_path, "w") as f:
-            f.write(repo_config["ssh_key"])
-        os.chmod(key_path, 0o600)
-        env["GIT_SSH_COMMAND"] = f"ssh -i {key_path} -o StrictHostKeyChecking=no"
+        key_path = _write_ssh_key(workspace, repo_config["ssh_key"])
+        env["GIT_SSH_COMMAND"] = _ssh_command(key_path)
 
-    proc = await asyncio.create_subprocess_exec(
-        "git", "clone", "--depth", "1", "--branch", ref, url, dest,
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    _, stderr = await _communicate(proc, "git clone", timeout=_CLONE_TIMEOUT_SECONDS)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git", "clone", "--no-hardlinks", "--depth", "1", "--branch", ref, url, dest,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await _communicate(proc, "git clone", timeout=_CLONE_TIMEOUT_SECONDS)
+    finally:
+        if key_path:
+            _remove_quietly(key_path)
     if proc.returncode != 0:
         raise RuntimeError(f"git clone failed: {_stderr_text(stderr)}")
     return dest
+
+
+def _write_ssh_key(directory: str, key: str) -> str:
+    """A 0600 file holding `key`, created with O_EXCL (so never through a
+    link someone left in `directory`), owned by the current sandbox uid
+    when there is one so that uid's ssh can read it."""
+    fd, path = tempfile.mkstemp(prefix=".ari-deploy-key-", dir=directory)
+    with os.fdopen(fd, "w") as f:
+        f.write(key)
+    os.chmod(path, 0o600)
+    sandbox_user.adopt(path)
+    return path
+
+
+def _ssh_command(key_path: str) -> str:
+    # UserKnownHostsFile: a sandbox uid has no writable ~/.ssh to record
+    # the host key in, and StrictHostKeyChecking=no already accepts it.
+    return f"ssh -i {key_path} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
 
 
 async def default_branch(cache_dir: str) -> str:
@@ -166,8 +247,8 @@ async def default_branch(cache_dir: str) -> str:
     verbatim at clone time, so `git symbolic-ref` here reports exactly what
     the remote considers its default branch — no guessing, no hardcoded
     fallback string."""
-    proc = await asyncio.create_subprocess_exec(
-        "git", "symbolic-ref", "--short", "HEAD",
+    proc = await _spawn_git(
+        "symbolic-ref", "--short", "HEAD",
         cwd=cache_dir,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -184,8 +265,8 @@ async def branch_exists(cache_dir: str, branch: str) -> bool:
     guess (e.g. the planner assuming "main" for a repo whose real default
     branch is "dev") is caught proactively (no failed clone attempt, no
     fragile matching on git's own error text) rather than reactively."""
-    proc = await asyncio.create_subprocess_exec(
-        "git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}",
+    proc = await _spawn_git(
+        "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}",
         cwd=cache_dir,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
@@ -207,8 +288,8 @@ async def set_origin(workdir: str, repo_config: dict) -> None:
     to the LLM. `push()` supplies the authenticated URL on its own command
     line instead, the same way `tools/repo_cache.py` fetches the mirror."""
     url = repo_config["url"]
-    proc = await asyncio.create_subprocess_exec(
-        "git", "remote", "set-url", "origin", url,
+    proc = await _spawn_git(
+        "remote", "set-url", "origin", url,
         cwd=workdir,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -224,8 +305,8 @@ async def diff(workdir: str) -> str:
     from opencode's own output: git is authoritative on what actually
     changed on disk, regardless of how opencode's event stream describes it.
     """
-    proc = await asyncio.create_subprocess_exec(
-        "git", "diff", "HEAD",
+    proc = await _spawn_git(
+        "diff", "HEAD",
         cwd=workdir,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -240,8 +321,8 @@ async def add(workdir: str, files: list[str]) -> None:
     """Stages exactly `files` — never `-A`/`.` (see publish_pr.py's own
     instruction text for why: other steps, e.g. verify, can leave scratch
     files behind in the working tree that must never end up in a PR)."""
-    proc = await asyncio.create_subprocess_exec(
-        "git", "add", "--", *files,
+    proc = await _spawn_git(
+        "add", "--", *files,
         cwd=workdir,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -262,8 +343,8 @@ async def commit(workdir: str, title: str, body: str = "") -> None:
     ]
     if body:
         args += ["-m", body]
-    proc = await asyncio.create_subprocess_exec(
-        *args,
+    proc = await _spawn_git(
+        *args[1:],
         cwd=workdir,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -281,21 +362,25 @@ async def push(workdir: str, repo_config: dict, branch: str) -> None:
     touching the real main/master on the remote."""
     url = authed_url(repo_config["url"], repo_config)
     env = os.environ.copy()
+    key_path = None
     if not repo_config.get("pat") and repo_config.get("ssh_key"):
-        key_path = os.path.join(workdir, "deploy_key_push")
-        with open(key_path, "w") as f:
-            f.write(repo_config["ssh_key"])
-        os.chmod(key_path, 0o600)
-        env["GIT_SSH_COMMAND"] = f"ssh -i {key_path} -o StrictHostKeyChecking=no"
+        # Beside the checkout, not in it (where it would show up as an
+        # untracked file), and only for the duration of the push.
+        key_path = _write_ssh_key(os.path.dirname(os.path.abspath(workdir)), repo_config["ssh_key"])
+        env["GIT_SSH_COMMAND"] = _ssh_command(key_path)
 
-    proc = await asyncio.create_subprocess_exec(
-        "git", "push", url, f"HEAD:refs/heads/{branch}",
-        cwd=workdir,
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    _, stderr = await _communicate(proc, "git push", timeout=_NETWORK_TIMEOUT_SECONDS)
+    try:
+        proc = await _spawn_git(
+            "push", url, f"HEAD:refs/heads/{branch}",
+            cwd=workdir,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await _communicate(proc, "git push", timeout=_NETWORK_TIMEOUT_SECONDS)
+    finally:
+        if key_path:
+            _remove_quietly(key_path)
     if proc.returncode != 0:
         raise RuntimeError(f"git push failed: {_stderr_text(stderr)}")
 
@@ -311,8 +396,8 @@ async def untracked_files(workdir: str) -> list[str]:
     change. Confirmed live why that is needed (test, 2026-10-09) — see
     `intent_to_add` below.
     """
-    proc = await asyncio.create_subprocess_exec(
-        "git", "ls-files", "--others", "--exclude-standard",
+    proc = await _spawn_git(
+        "ls-files", "--others", "--exclude-standard",
         cwd=workdir,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -354,8 +439,8 @@ async def intent_to_add(workdir: str, files: list[str]) -> None:
     """
     if not files:
         return
-    proc = await asyncio.create_subprocess_exec(
-        "git", "add", "-N", "--", *files,
+    proc = await _spawn_git(
+        "add", "-N", "--", *files,
         cwd=workdir,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -372,8 +457,8 @@ async def changed_files(workdir: str) -> list[str]:
     (e.g. a throwaway test script, __pycache__) despite being asked to
     clean up after itself; those are untracked and this list won't include
     them, so publish_pr never has to trust a blanket `git add -A`."""
-    proc = await asyncio.create_subprocess_exec(
-        "git", "diff", "--name-only", "HEAD",
+    proc = await _spawn_git(
+        "diff", "--name-only", "HEAD",
         cwd=workdir,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

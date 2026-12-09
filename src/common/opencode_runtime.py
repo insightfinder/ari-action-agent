@@ -49,12 +49,13 @@ import asyncio
 import json
 import os
 import re
+import stat
 import time
 
 import structlog
 from opentelemetry.trace import SpanKind
 
-from . import skills, subprocess_watch, tracing
+from . import sandbox_user, skills, subprocess_watch, tracing
 from .settings import get_settings
 
 logger = structlog.get_logger()
@@ -523,13 +524,30 @@ def slow_call_log_excerpt(state_dir: str, max_lines: int = 15, everything: bool 
             if not name.endswith(".log"):
                 continue
             try:
-                with open(os.path.join(root, name), encoding="utf-8", errors="replace") as fh:
-                    for line in fh:
-                        if everything or _SLOW_LOG_PATTERN.search(line):
-                            hits.append(_SECRET_PATTERN.sub("[redacted]", line.strip())[:300])
+                fh = _open_regular_file(os.path.join(root, name))
             except OSError:
                 continue
+            with fh:
+                for line in fh:
+                    if everything or _SLOW_LOG_PATTERN.search(line):
+                        hits.append(_SECRET_PATTERN.sub("[redacted]", line.strip())[:300])
     return hits[-max_lines:]
+
+
+def _open_regular_file(path: str):
+    """Opens `path` for reading only if it is a regular file, never through
+    a symlink and never blocking on a FIFO. The state dir belongs to the
+    step's sandbox uid (common/sandbox_user.py), and this runs as root: a
+    `.log` that is a link to `/proc/<worker>/environ` would otherwise copy
+    the worker's secrets into its own log (II-25859)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        return os.fdopen(fd, encoding="utf-8", errors="replace")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def opencode_config_home(workspace: str) -> str:
@@ -634,6 +652,12 @@ async def run_opencode(
     # opencode.json the caller names (OPENCODE_CONFIG in `extra_env` for
     # oncall; the jenkins kind's in --dir), never from anything under
     # HOME/XDG_DATA_HOME.
+    # Under a sandbox lease (common/sandbox_user.py) opencode and everything
+    # it runs belong to an unprivileged uid that may have left symlinks or
+    # processes behind in an earlier call; root writes the state below only
+    # after those are gone, then hands it over.
+    sandboxed = sandbox_user.current() is not None
+    await sandbox_user.prepare_for_root(ctx.workspace)
     opencode_state_dir = os.path.join(ctx.workspace, ".opencode-state")
     os.makedirs(opencode_state_dir, exist_ok=True)
     skills.prepare(opencode_config_home(ctx.workspace))
@@ -644,9 +668,16 @@ async def run_opencode(
         "XDG_CACHE_HOME": os.path.join(opencode_state_dir, "cache"),
         "XDG_STATE_HOME": os.path.join(opencode_state_dir, "state"),
     }
+    if sandboxed:
+        # root's own HOME is unreadable to the sandbox uid.
+        base_env["HOME"] = os.path.join(opencode_state_dir, "home")
+        os.makedirs(base_env["HOME"], exist_ok=True)
+        sandbox_user.adopt(opencode_state_dir)
     env = {**base_env, **skills.opencode_env(), **(extra_env or {})}
     for name in drop_env:
         env.pop(name, None)
+    if sandboxed:
+        env = sandbox_user.child_env(env)
 
     start = time.monotonic()
     started_ns = time.time_ns()
@@ -655,6 +686,7 @@ async def run_opencode(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=env,
+        **sandbox_user.subprocess_kwargs(),
     )
     try:
         if idle_seconds:
@@ -676,6 +708,10 @@ async def run_opencode(
         record_spans(ctx, agent, [], started_ns, time.time_ns(), f"{type(exc).__name__}: {exc}",
                      continued_session=should_continue)
         raise
+    finally:
+        # Whatever the run started and left behind (a build daemon, a
+        # background shell) dies with it.
+        await sandbox_user.reap()
     wall_elapsed = time.monotonic() - start
     result = _parse_events(stdout)
     result["trace"] = _build_trace(result["raw_events"], wall_elapsed)

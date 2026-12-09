@@ -185,7 +185,7 @@ async def test_run_opencode_points_verify_at_the_shared_build_cache_home(monkeyp
     # again the next time a build tool needs one — and the per-tool
     # expectations live in their own cases below.
     @asynccontextmanager
-    async def fake_reserve_build_cache_home():
+    async def fake_reserve_build_cache_home(repo_url=""):
         yield "/fake/build-cache"
 
     monkeypatch.setattr(opencode_cli, "reserve_build_cache_home", fake_reserve_build_cache_home)
@@ -208,7 +208,7 @@ async def test_run_opencode_leaves_home_untouched_for_other_capabilities(monkeyp
     # own state is isolated separately, per-request, in
     # opencode_runtime.py). The build-cache reservation (with its own
     # eviction sweep + lock acquisition) must not even be entered for them.
-    def fail_if_called():
+    def fail_if_called(*args, **kwargs):
         raise AssertionError("reserve_build_cache_home must not be used outside verify")
 
     monkeypatch.setattr(opencode_cli, "reserve_build_cache_home", fail_if_called)
@@ -238,7 +238,7 @@ def _ctx(capability: str, repo_dir: str = "/nonexistent/repo") -> SimpleNamespac
 @pytest.mark.parametrize("capability", ["generate_change", "verify"])
 async def test_change_and_verify_runs_drop_the_service_secrets(monkeypatch, capability):
     @asynccontextmanager
-    async def fake_reserve_build_cache_home():
+    async def fake_reserve_build_cache_home(repo_url=""):
         yield "/fake/build-cache"
 
     monkeypatch.setattr(opencode_cli, "reserve_build_cache_home", fake_reserve_build_cache_home)
@@ -257,7 +257,7 @@ async def test_change_and_verify_runs_drop_the_service_secrets(monkeypatch, capa
 @pytest.mark.parametrize("capability", ["generate_change", "verify"])
 async def test_each_run_gets_a_config_outside_the_repo_that_is_removed_after(monkeypatch, tmp_path, capability):
     @asynccontextmanager
-    async def fake_reserve_build_cache_home():
+    async def fake_reserve_build_cache_home(repo_url=""):
         yield str(tmp_path / "build-cache")
 
     seen = {}

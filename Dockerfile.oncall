@@ -27,6 +27,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # setting it here, once, at image build time, rather than per-invocation.
 RUN git config --system --add safe.directory '*'
 
+# The unprivileged users repository code runs as (common/sandbox_user.py,
+# II-25859). The worker itself stays root: it needs CAP_SETUID/CAP_SETGID to
+# start a step's processes as one of these, and it is the only one that may
+# read the Temporal payload key, the repo-cache mirrors and other requests'
+# workspaces. One user per concurrently running step, each with a group of
+# its own; ssh (git push with a deploy key) refuses to run for a uid that has
+# no passwd entry, so these must be real users, not bare numbers.
+ENV SANDBOX_UID_RANGE=20000-20015
+RUN for uid in $(seq 20000 20015); do \
+        useradd --uid "$uid" --user-group --no-create-home --home-dir /nonexistent \
+            --shell /usr/sbin/nologin "ari-sandbox-$uid"; \
+    done
+
 # Without this, `mvn`/`javac` fall back to JVM ergonomics' default heap —
 # 25% of the container's visible memory (confirmed via `java
 # -XX:+PrintFlagsFinal`: 512MiB on a 2Gi pod) — which is too small for a

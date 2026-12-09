@@ -59,6 +59,7 @@ import subprocess
 import tempfile
 from contextlib import asynccontextmanager
 
+from common import sandbox_user
 from common.cache_gc import evict_lru_entries_if_low_on_space
 from common.redaction import redact_secrets
 from common.settings import get_settings
@@ -137,6 +138,11 @@ async def _locked_cache_dir(url: str):
     cache_root = get_settings().repo_cache_root
     key = _cache_key(url)
     os.makedirs(cache_root, exist_ok=True)
+    if sandbox_user.enabled():
+        # Every repository's mirror lives under this root. Only root (the
+        # worker) reads it; a step's sandbox uid gets its own clone, never
+        # the mirrors (II-25859).
+        os.chmod(cache_root, 0o700)
     lock_path = os.path.join(cache_root, key) + ".lock"
 
     async with _get_inprocess_lock(key):
@@ -215,4 +221,7 @@ async def ensure_cache_and_clone(repo_config: dict, ref: str | None, workspace: 
         if resolved_ref is None or not await git_branch_exists(cache_dir, resolved_ref):
             resolved_ref = await git_default_branch(cache_dir)
         cloned_path = await git_clone({"url": cache_dir, "ref": resolved_ref}, workspace)
-        return cloned_path, resolved_ref
+    # Cloned by root from the trusted mirror; from here on it is the
+    # step's sandbox uid that reads and runs it.
+    await asyncio.to_thread(sandbox_user.adopt, cloned_path)
+    return cloned_path, resolved_ref
