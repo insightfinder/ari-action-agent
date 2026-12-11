@@ -7602,3 +7602,11 @@ attach as for exec, and the line had no newline, so the fixture's `while read li
 good (later attaches got nothing; the pod was recreated). Fixed: stdin is closed only for an exec, never an attach (it is
 the container process's own stdin), and the operations format says a line ends with \n. Unit-tested
 (tests/test_k8s_client.py); not yet verified live.
+
+Worker debug logs (same day, user's request): the worker never configured structlog, so LOG_LEVEL
+(ariK8sAgent.logLevel) had no effect on it, and the agent had no debug logs. common/orchestration/worker.py now
+configures the level as app_factory does; k8s_agent/tools/client.py logs `kube_api` per request (method, path cut at
+/proxy/, dry_run, status, ms), `kube_stream` per exec/attach and `kube_portforward`, never bodies, commands, stdin or
+query strings (DEVELOPER_GUIDE "Debug logs of the k8s worker"). test-fluxcd ari-k8s sets logLevel debug. Verified: unit
+tests (tests/test_k8s_client.py), and the client against test through kubectl proxy printed kube_api lines (200, 404,
+pod log) at debug and none at info. Not verified: the deployed worker's output.
