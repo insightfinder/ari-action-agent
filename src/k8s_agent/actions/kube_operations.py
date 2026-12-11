@@ -101,6 +101,7 @@ _FORMAT = (
     '"options": {delete: "gracePeriodSeconds", "propagationPolicy", "preconditions"; deletecollection also "labelSelector", '
     '"fieldSelector"; apply: "force"; exec/attach: "timeoutSeconds"}, '
     '"container": "<exec/attach>", "command": ["<argv>", ...] (exec; no shell unless you name one), '
+    '"stdin": "<exec/attach: the text to send on its stdin, exactly as the request writes it>", '
     '"path": "<proxy: path on the target>", "method": "<proxy: GET by default>", "port": "<proxy, optional; portforward: the pod port>", '
     '"payload": "<portforward: the text to send>"}.\n'
     '   To copy a text file out of or into a container (kubectl cp), write {"verb": "cp", "namespace": "<ns>", "name": "<pod>", '
