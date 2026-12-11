@@ -7562,3 +7562,35 @@ clean, helm template renders with default values and with a test-style and a pro
 Known test-runner gap (pre-existing, also on origin/main): a bare `pytest` from the repo root fails two tests
 (test_a2a_agent_card code_analysis_fix skill, test_a2a_executor publish_result) that pass under `pytest tests`; not
 investigated. Not verified: anything on the test environment.
+
+
+**Live e2e on test, first full run (2026-12-11).** `scripts/k8s_agent_live_test.py --allow-writes` (no cluster scope) through
+kubectl proxy against the deployed test agent (chart 0.3.25, images 2612110612-test), fixtures.yaml and fixtures-flux.yaml
+applied with kubectl: 157 scenarios, 134 passed, 9 failed, 14 skipped (11 need --allow-cluster-scope, 2 need signed
+approvals, writes_switch needs cluster scope). Every approved write was read back and put back; no failed scenario
+changed a fixture. The nine, each rerun alone:
+- Agent fixes (this entry, unit-tested, not yet verified live: need a new image):
+  - attach: the generic operations format never named `stdin`, so the model wrote an attach with nothing to send
+    (seen in the proposal); `kube_operations._FORMAT` now lists it.
+  - read_diff: the diff read's operation did not list the patch types, and the model wrote `strategic-merge-patch` and
+    then `application/merge-patch+json`; the read prompt lists them and `operations.normalize` maps kubectl's long
+    names and the patch content types to merge / strategic / json / apply.
+  - health_probe_kills: the kubelet's event spam filter stops updating a repeating Killing event (on test a
+    startup-probe crash loop's event stopped at 6 of 9 kills, a few minutes in), so a container killed again and again
+    had no kill event inside its last run and was reported `not_recorded` (startup) or nothing (liveness, exit 0).
+    `kill_cause` now falls back to the newest kill of the same pod and container seen since the pod was created, for a
+    run that ended with a signal or with exit 0 after restarts, marked `kill_recorded_for: an_earlier_run` (interface
+    doc updated). The existing StatefulSet same-name test now sets the pod's creation time its comment describes.
+    On fresh fixtures the liveness case passed live before the fix; the startup case failed live with the event 10
+    minutes older than the last run.
+- Script fixes: late_delete_pod_orphaned expected "is a bare pod", a message src never had; the agent's refusal
+  ("no longer a pod of Deployment e2e-plain (now: no workload)") is now expected, and it passed rerun. masked_write_back
+  wrote "token set to exactly ...", which the generator's key=value check refuses before the mask check; the prompt is
+  now kubectl's --from-literal form, and it passed rerun with the masked-value refusal.
+- Model choices (claude-haiku-5-5), not changed: ambiguous guessed e2e-web once (cancelled) and passed rerun;
+  configmap_lifecycle's replace step was written as a generic update twice instead of create_configmap with replace;
+  read_top was answered by a catalog query sorted by memory (valid rows) instead of a top read, twice.
+- Timing: retry_done_by_someone_else needs kubectl's growth inside the 10 s retry wait; it took 11 s once (the agent's
+  retry wrote first) and 8 s on the rerun, which passed.
+Also verified: the new mcp-service API key authenticates (auth scenario). Not verified: cluster-scope scenarios, signed
+approvals, the three agent fixes live.

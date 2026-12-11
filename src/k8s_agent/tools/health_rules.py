@@ -93,6 +93,26 @@ def _during(seen, started, finished) -> bool:
     return (start - timedelta(seconds=_CLOCK_SLACK_SECONDS)) <= at <= (end + timedelta(seconds=_CLOCK_SLACK_SECONDS))
 
 
+def _not_before(seen, created) -> bool:
+    """Whether a kill seen at `seen` is of this pod, not of an earlier pod of the same name (a StatefulSet's
+    `web-0`): seen no earlier than the pod was created. Without the times to compare, it counts."""
+    try:
+        at = datetime.fromisoformat(str(seen))
+        made = datetime.fromisoformat(str(created))
+    except ValueError:
+        return True
+    return at >= made - timedelta(seconds=_CLOCK_SLACK_SECONDS)
+
+
+def _earlier_note(cause: dict, last: dict) -> dict:
+    if cause.get("kill_recorded_for") == "an_earlier_run":
+        cause["diagnosis"] += (
+            f" The kill on record is of an earlier run of this container: the kubelet stops recording an event that"
+            f" keeps repeating, so the last run (ended with exit code {last.get('exit_code')}) has none of its own."
+        )
+    return cause
+
+
 def kill_cause(pod: dict, container: dict, kills: list[dict] | None) -> dict | None:
     """What ended the container's last run, when the cluster recorded it: `killed_by` `oom` (the runtime's
     OOMKilled), `startup_probe` / `liveness_probe` (a kubelet probe-kill event for this container), or
@@ -116,6 +136,22 @@ def kill_cause(pod: dict, container: dict, kills: list[dict] | None) -> dict | N
         ),
         None,
     )
+    earlier = False
+    if kill is None and (last.get("exit_code") in _SIGNALLED or (last.get("exit_code") == 0 and container.get("restart_count"))):
+        # The kubelet stops recording repeats of an event after a few (its event spam filter): on test
+        # (2026-12-11) a startup-probe crash loop's Killing event stopped at 6 of 9 kills, a few minutes in, so the
+        # last run of a container that keeps being killed usually has no kill event of its own. The latest kill on
+        # record for this same pod and container is then the cause, said to be an earlier run's.
+        kill = next(
+            (
+                k
+                for k in kills or []
+                if (k.get("namespace"), k.get("pod"), k.get("container")) == (pod.get("namespace"), pod.get("name"), name)
+                and _not_before(k.get("last_seen"), pod.get("created_at"))
+            ),
+            None,
+        )
+        earlier = kill is not None
     if kill is None:
         if last.get("exit_code") not in _SIGNALLED:
             return None
@@ -139,6 +175,8 @@ def kill_cause(pod: dict, container: dict, kills: list[dict] | None) -> dict | N
         "probe": {"kind": kind, "allows_seconds": probe_allowance(probe) if probe else None,
                   **{k: v for k, v in probe.items() if k != "check_digest"}},
     }
+    if earlier:
+        cause["kill_recorded_for"] = "an_earlier_run"
     ran_text = f"after running {ran}s" if ran is not None else "(run time not recorded)"
     # Found in the ARI chat (2026-11-27): a reader took the run time before the kill for the time the start needs
     # ("it takes 18s to start, allow 20s"). The kill cut the start short, so only a lower bound is known.
@@ -163,7 +201,7 @@ def kill_cause(pod: dict, container: dict, kills: list[dict] | None) -> dict | N
             "more: raise startupProbe.failureThreshold (or periodSeconds) where the workload is defined (its chart "
             "values when Helm or Flux manages it)" + ask + "." + unknown_need
         )
-        return cause
+        return _earlier_note(cause, last)
     grace = int(pod.get("termination_grace_seconds") or 30)
     slack = int(probe.get("period_seconds") or 10) + int(probe.get("timeout_seconds") or 1) + grace
     during_start = bool(probe) and startup is None and ran is not None and ran <= probe_allowance(probe) + slack
@@ -182,7 +220,7 @@ def kill_cause(pod: dict, container: dict, kills: list[dict] | None) -> dict | N
             f"(hung, overloaded, or a check slower than timeoutSeconds); "
             f"{_timing('liveness', probe) if probe else 'livenessProbe timing unknown'}"
         )
-    return cause
+    return _earlier_note(cause, last)
 
 
 def _label(cause: dict | None, last: dict | None) -> str:

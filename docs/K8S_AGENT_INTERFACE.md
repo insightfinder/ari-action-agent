@@ -743,7 +743,10 @@ wrote it), and when they apply:
   bound of the time the container needs to start, not that time), `during_startup`, and `probe`:
   `{kind, allows_seconds, initial_delay_seconds, period_seconds, failure_threshold, timeout_seconds, handler}`, where
   `allows_seconds` = initialDelaySeconds + failureThreshold x periodSeconds and `handler` is the check's type
-  (`exec`, `httpGet`, `tcpSocket`, `grpc`), never the check itself.
+  (`exec`, `httpGet`, `tcpSocket`, `grpc`), never the check itself. `kill_recorded_for: "an_earlier_run"` when the
+  kill on record is of an earlier run of the same pod and container: the kubelet stops recording an event that keeps
+  repeating, so a container killed again and again often has no event for its last run (that run ended with a signal,
+  or with exit code 0 after earlier restarts). Without it, the kill on record is of the last run.
 - for an OOM kill: `last_run_seconds` and `suggestion`: `{field: "limits.memory", container, from, to, basis, note,
   request, pattern}`. `to` is 2 x the current limit rounded up to Mi; for a Deployment's pod also capped by the largest
   eligible node. `request` is the exact request that would get it proposed (Deployment pods only). No `to` when the

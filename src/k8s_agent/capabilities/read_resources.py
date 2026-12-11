@@ -101,7 +101,7 @@ async def run(ctx: StepContext) -> dict:
         '- {"verb": "wait", "kind": ..., "namespace": ..., "name": "<or labelSelector>", "for": "condition=Ready" | "condition=Available=False" | '
         '"jsonpath={.status.phase}=Running" | "delete" | "create" | "rollout", "timeoutSeconds": <at most 300>} '
         '({"verb": "rollout-status", ...} waits for a rollout).\n'
-        '- {"verb": "diff", "operation": {"verb": "create" | "update" | "patch" | "apply", "kind", "namespace", "name", "body", "patch_type"}} '
+        '- {"verb": "diff", "operation": {"verb": "create" | "update" | "patch" | "apply", "kind", "namespace", "name", "body", "patch_type": "merge" | "strategic" | "json" | "apply"}} '
         'for what a change would do (a dry run; nothing is changed).\n'
         '- {"verb": "top", "kind": "pods" | "nodes", "namespace": ..., "sortBy": "cpu" | "memory", "containers": true|false} for CPU and memory use.\n'
         '- {"verb": "rollout-history", "kind": "Deployment" | "StatefulSet" | "DaemonSet", "namespace": ..., "name": ..., "revision": <optional>}\n'

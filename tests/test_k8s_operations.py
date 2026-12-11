@@ -292,6 +292,18 @@ async def test_normalize_fills_what_the_api_would_infer(cluster):
 
 
 @pytest.mark.parametrize(
+    "written,canonical",
+    [("strategic-merge-patch", "strategic"), ("application/merge-patch+json", "merge"), ("JSON-Patch", "json"), ("application/apply-patch+yaml", "apply")],
+)
+@pytest.mark.asyncio
+async def test_kubectl_and_content_type_names_of_a_patch_type_are_accepted(cluster, written, canonical):
+    # Models write these for a patch (and in a diff read's operation); the live e2e saw the first two.
+    body = [{"op": "replace", "path": "/data/a", "value": "b"}] if canonical == "json" else {"data": {"a": "b"}}
+    op = await _normalized(cluster, {"verb": "patch", "kind": "ConfigMap", "namespace": "shop", "name": "a", "patch_type": written, "body": body})
+    assert op["patch_type"] == canonical
+
+
+@pytest.mark.parametrize(
     "op,why",
     [
         ({"verb": "frobnicate", "kind": "Pod", "namespace": "shop", "name": "p"}, "unknown verb"),

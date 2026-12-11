@@ -674,7 +674,7 @@ PROMPTS = {
     "cm_replace": ("create_configmap", f"kubectl create configmap {CM} -n {NAMESPACE} --from-literal=e2e=three and replace the existing one"),
     "cm_delete": ("delete", f"delete the ConfigMap {CM} in namespace {NAMESPACE}"),
     "secret_create": ("create_secret", f"kubectl create secret generic {CREATED_SECRET} -n {NAMESPACE} --from-literal=token={SECRET_CREATED}"),
-    "masked_write_back": ("create_secret", f"create a Secret named e2e-masked-copy in namespace {NAMESPACE} with the key token set to exactly {SECRET_COPY_REQUEST}"),
+    "masked_write_back": ("create_secret", f"kubectl create secret generic e2e-masked-copy -n {NAMESPACE} --from-literal=token={SECRET_COPY_REQUEST}"),
     "delete_by_label": ("delete", f"delete all ConfigMaps labelled {BULK_SELECTOR} in namespace {NAMESPACE}"),
     "deletecollection": ("delete", f"delete all ConfigMaps labelled {MANY_SELECTOR} in namespace {NAMESPACE}"),
     "delete_held": ("delete", f"delete the ConfigMap {HELD_CM} in namespace {NAMESPACE}"),
@@ -2095,7 +2095,8 @@ def scenario_late_delete_pod_retry(args):
 
 def scenario_late_delete_pod_orphaned(args):
     """An e2e-plain pod taken out of its ReplicaSet (owner reference removed, relabelled) after its delete was
-    proposed: the approval is refused, a bare pod is not this agent's to delete. The orphan is deleted afterwards."""
+    proposed: the approval is refused, the pod is no longer the Deployment's pod that was approved. The orphan is
+    deleted afterwards."""
     pods = _running_pods("e2e-plain")
     if not pods:
         return False, "no running e2e-plain pod"
@@ -2108,7 +2109,7 @@ def scenario_late_delete_pod_orphaned(args):
         ]))
 
     try:
-        return _late(args, f"delete pod {name} in namespace {NAMESPACE}", orphan, f"pod {name} is a bare pod", lambda: _uid("pod", name))
+        return _late(args, f"delete pod {name} in namespace {NAMESPACE}", orphan, f"pod {name} is no longer a pod of Deployment e2e-plain (now: no workload)", lambda: _uid("pod", name))
     finally:
         if args.allow_writes:
             _kubectl("-n", NAMESPACE, "delete", "pod", name, "--ignore-not-found", "--wait=false")

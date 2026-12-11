@@ -76,6 +76,13 @@ _ALIASES = {
     "deletecollection": "deletecollection",
 }
 PATCH_TYPES = {"merge": PATCH_MERGE, "strategic": PATCH_STRATEGIC, "json": PATCH_JSON, "apply": PATCH_APPLY}
+# Other names a model writes for them: kubectl's long names and the request content types.
+_PATCH_TYPE_ALIASES = {
+    "merge-patch": "merge", "application/merge-patch+json": "merge",
+    "strategic-merge": "strategic", "strategic-merge-patch": "strategic", "application/strategic-merge-patch+json": "strategic",
+    "json-patch": "json", "application/json-patch+json": "json",
+    "apply-patch": "apply", "server-side-apply": "apply", "application/apply-patch+yaml": "apply",
+}
 MAX_OPERATIONS = 20
 # How many objects a deletecollection's dry run names; past that the proposal says how many more there are.
 MAX_MATCHED = 500
@@ -422,6 +429,7 @@ async def normalize(kube, raw, index: int, earlier: list[dict]) -> dict:
     verb = str(raw.get("verb") or "").strip().lower().replace("-", "").replace("_", "")
     patch_type = raw.get("patch_type") if raw.get("patch_type") is not None else raw.get("patchType")
     patch_type = str(patch_type).strip().lower() if patch_type else None
+    patch_type = _PATCH_TYPE_ALIASES.get(patch_type, patch_type)
     if verb == "apply":
         verb, patch_type = "patch", "apply"
     verb = _ALIASES.get(verb, verb)
