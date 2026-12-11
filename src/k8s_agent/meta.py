@@ -120,7 +120,9 @@ command in a container (exec), attaching to one, or a request through the API se
 "find_workload" then "propose_change", also when the request is about no workload at all. "propose_change" works \
 out and checks the exact change and pauses for a person's approval; it decides itself whether the request is \
 explicit enough and refuses otherwise — do not try to pre-judge that. exec, attach and proxy are never reads: \
-they always go through "propose_change".
+they always go through "propose_change". So is a read of an API server path that is not an object and not \
+/version, /healthz, /livez, /readyz, /metrics, /openapi, /api, /apis or the service-account issuer's discovery \
+(control-plane logs /logs/..., /debug/..., /flagz, /statusz): it can hold sensitive data and is approved first.
 - **NEVER schedule "apply_approved_change".** It runs only after a person approves a proposal, through a \
 confirmation path that bypasses planning; a planned one refuses to run.
 - Include "check_health" alongside "propose_change" only when the request also asks about health.

@@ -8505,3 +8505,22 @@ configures the level as app_factory does; k8s_agent/tools/client.py logs `kube_a
 query strings (DEVELOPER_GUIDE "Debug logs of the k8s worker"). test-fluxcd ari-k8s sets logLevel debug. Verified: unit
 tests (tests/test_k8s_client.py), and the client against test through kubectl proxy printed kube_api lines (200, 404,
 pod log) at debug and none at info. Not verified: the deployed worker's output.
+
+Verified live on images 2612111124-test with logLevel debug (test-fluxcd f7938258): attach passed (the fixture echoed
+"attach-echo: e2e-attach-ok"; the attach ran to its 30 s limit as designed), and the worker printed kube_api /
+kube_stream lines for that task (GET pod, secret list for the scrub, attach stdin_bytes=14) with no body, command or stdin.
+
+Cluster-scope scenarios (same day, --allow-writes --allow-cluster-scope, kubectl proxy): 12 run, 10 passed (node cordon
+and taint applied and put back on one test node; drain proposed and cancelled because it would evict 10 pods outside
+ari-k8s-e2e; ClusterRole, PriorityClass, namespace, CRD delete, CSR approve/deny, TokenReview and
+LocalSubjectAccessReview applied; a cluster-admin binding was proposed as critical and never approved). Two failed:
+- flagz: the planner sent "read the API server's /flagz endpoint" to read_resources, which refuses non-resource paths
+  other than the safe ones, so the task completed with a refusal and no proposal. The planner guidance now routes such
+  paths (control-plane logs, /debug, /flagz, /statusz) to propose_change (src/k8s_agent/meta.py; unit-tested, not live).
+- writes_switch: flipping the switch ConfigMap restarted the API pod (503 during the Recreate rollout). The test
+  Deployments still carry `reloader.stakater.com/auto: "true"`, owned by the field manager "helm" from the 2026-10-21
+  install; the chart dropped it for secret.reloader.stakater.com/reload, but helm-controller's server-side apply does
+  not remove a field another manager owns (as with the stale keys in ari-k8s-secret). With it, reloader restarts the
+  pods on any mounted ConfigMap change, so the switch is not hot-reloaded. Needs the annotation removed by hand from
+  ari-k8s-api and ari-k8s-worker on test (stg/prod may carry the same leftover; not checked). The switch ConfigMap was
+  back at "true" after the run.
