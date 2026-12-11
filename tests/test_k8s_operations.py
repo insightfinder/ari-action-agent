@@ -1056,6 +1056,8 @@ def test_the_planner_still_resolves_first_and_reads_alone():
     assert [s.capability for s in steps] == ["read_resources"]
     guidance = k8s_meta.META.planner_domain_guidance
     assert "also when the request is about no workload at all" in guidance and "exec, attach and proxy are never reads" in guidance
+    # A non-resource path that is not safe to show unapproved goes to propose_change, not to a read that refuses it.
+    assert "/flagz" in guidance and "is approved first" in guidance
     assert "every operation the Kubernetes API offers" in k8s_meta.META.description and "only after a person approves" in k8s_meta.META.description
     assert set(k8s_meta.META.prompt_redacted_fields) == {"sealed_operations", "operations_digest", "sealed_action", "action_digest"}
 
