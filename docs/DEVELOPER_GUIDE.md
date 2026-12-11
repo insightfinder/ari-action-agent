@@ -708,6 +708,23 @@ is authenticated, one when the executor has read it and decided.
 Never in an event: keys, tokens, request bodies, prompts. Values a caller
 controls are cut to 200 characters and stripped of control characters.
 
+### Debug logs of the k8s worker
+
+The worker (and the API) read `LOG_LEVEL` (chart: `ariK8sAgent.logLevel`,
+default `info`). With `debug`, the k8s kind's worker logs every Kubernetes
+API call it makes, after it returns:
+
+- `kube_api`: `method`, `path` (a proxied path is cut at `/proxy/...`),
+  `dry_run`, `status` (`None` when no answer came), `ms`.
+- `kube_stream` (exec, attach): `mode`, `namespace`, `pod`, `container`,
+  `stdin_bytes`, `exit_code`, `timed_out`, `truncated`, `ms`.
+- `kube_portforward`: `namespace`, `pod`, `port`, `bytes_sent`,
+  `bytes_received`, `ended`, `ms`.
+
+Never in them: request or response bodies, an exec's command, stdin, query
+strings. Read them with the `request_id` of the `execute_step` line before
+them, e.g. `kubectl logs deploy/ari-k8s-worker | grep -E "execute_step|kube_"`.
+
 ### Rotating keys
 
 Every key setting takes several keys, and the files are re-read while

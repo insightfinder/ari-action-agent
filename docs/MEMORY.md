@@ -8489,3 +8489,19 @@ changed a fixture. The nine, each rerun alone:
   retry wrote first) and 8 s on the rerun, which passed.
 Also verified: the new mcp-service API key authenticates (auth scenario). Not verified: cluster-scope scenarios, signed
 approvals, the three agent fixes live.
+
+Follow-up the same day, images 2612111054-test (3c0f645): read_diff and health_probe_kills passed live (the slowstart
+fixtures had been crash-looping for over 40 minutes; both kills named, e2e-slowstart's from an earlier run). attach now
+carried its stdin and was approved, but nothing came back: the client closed stdin (channel 0) after writing it, for
+attach as for exec, and the line had no newline, so the fixture's `while read line` loop read end of input and ended for
+good (later attaches got nothing; the pod was recreated). Fixed: stdin is closed only for an exec, never an attach (it is
+the container process's own stdin), and the operations format says a line ends with \n. Unit-tested
+(tests/test_k8s_client.py); not yet verified live.
+
+Worker debug logs (same day, user's request): the worker never configured structlog, so LOG_LEVEL
+(ariK8sAgent.logLevel) had no effect on it, and the agent had no debug logs. common/orchestration/worker.py now
+configures the level as app_factory does; k8s_agent/tools/client.py logs `kube_api` per request (method, path cut at
+/proxy/, dry_run, status, ms), `kube_stream` per exec/attach and `kube_portforward`, never bodies, commands, stdin or
+query strings (DEVELOPER_GUIDE "Debug logs of the k8s worker"). test-fluxcd ari-k8s sets logLevel debug. Verified: unit
+tests (tests/test_k8s_client.py), and the client against test through kubectl proxy printed kube_api lines (200, 404,
+pod log) at debug and none at info. Not verified: the deployed worker's output.

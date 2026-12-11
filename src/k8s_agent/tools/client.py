@@ -57,6 +57,7 @@ import re
 import threading
 import time
 
+import structlog
 from kubernetes import client as k8s
 from kubernetes import config as k8s_config
 from kubernetes.client.exceptions import ApiException
@@ -69,6 +70,7 @@ from .catalog import Kind
 from .redact import REDACTED, bounded, names_secret_column, redact_obj, redact_text
 
 FIELD_MANAGER = "ari-k8s-agent"
+logger = structlog.get_logger()
 _TIMEOUT_SECONDS = float(os.getenv("K8S_API_TIMEOUT_SECONDS", "15"))
 _PAGE_SIZE = 500
 # Server-side printing: the API server answers a list as a Table (its own columns for the kind, a custom
@@ -469,6 +471,21 @@ def parse_feature_metrics(text: str) -> dict:
     return gates
 
 
+def _log_path(path: str) -> str:
+    """A request path as logged: up to the proxy subresource, not the proxied path after it (what the model asked
+    the target for, which can carry anything)."""
+    head, sep, _ = str(path).partition("/proxy/")
+    return head + ("/proxy/..." if sep else "")
+
+
+def _log_call(method, path, query, body, status, started) -> None:
+    """One Kubernetes API request at debug level (LOG_LEVEL=debug): what was called, not what was sent or
+    returned, so no object, value or Secret reaches the log."""
+    dry_run = ("dryRun", "All") in (query or []) or (isinstance(body, dict) and bool(body.get("dryRun")))
+    logger.debug("kube_api", method=method, path=_log_path(path), dry_run=dry_run, status=status,
+                 ms=round((time.monotonic() - started) * 1000))
+
+
 class Kube:
     """Async, dict-in/dict-out access to the Kubernetes API. See the module docstring for the two families of
     verbs; `kind` is a catalog kind name or a `catalog.Kind` (`discovery.resolve` builds one for any kind
@@ -484,6 +501,17 @@ class Kube:
 
     def _send(self, method: str, path: str, query: list | None = None, body=None, content_type: str | None = None,
               accept: str = "application/json", timeout: float | None = None) -> str:
+        started, status = time.monotonic(), None
+        try:
+            text, status = self._send_once(method, path, query, body, content_type, accept, timeout)
+            return text
+        except ApiException as exc:
+            status = exc.status
+            raise
+        finally:
+            _log_call(method, path, query, body, status, started)
+
+    def _send_once(self, method, path, query, body, content_type, accept, timeout) -> tuple:
         headers = {"Accept": accept}
         if body is not None:
             headers["Content-Type"] = content_type or "application/json"
@@ -500,7 +528,7 @@ class Kube:
         text = response.data.decode("utf-8", errors="replace") if response.data else ""
         if not 200 <= response.status <= 299:
             raise ApiException.from_response(http_resp=response, body=text, data=None)
-        return text
+        return text, response.status
 
     def _request(self, method: str, path: str, query: list | None = None, body=None, content_type: str | None = None,
                  accept: str = "application/json") -> dict:
@@ -688,6 +716,18 @@ class Kube:
         return json.loads(text)
 
     def _log_sync(self, namespace, pod, container, previous, tail_lines, limit_bytes, since_seconds, timestamps=False) -> str:
+        started, status = time.monotonic(), None
+        try:
+            text = self._read_log(namespace, pod, container, previous, tail_lines, limit_bytes, since_seconds, timestamps)
+            status = 200
+            return text
+        except ApiException as exc:
+            status = exc.status
+            raise
+        finally:
+            _log_call("GET", f"/api/v1/namespaces/{namespace}/pods/{pod}/log", None, None, status, started)
+
+    def _read_log(self, namespace, pod, container, previous, tail_lines, limit_bytes, since_seconds, timestamps) -> str:
         kwargs = {"tail_lines": tail_lines, "limit_bytes": limit_bytes, "_request_timeout": _TIMEOUT_SECONDS}
         if container:
             kwargs["container"] = container
@@ -722,7 +762,8 @@ class Kube:
             raise
         out: dict = {"stdout": "", "stderr": ""}
         size, truncated, timed_out, exit_code = 0, False, False, None
-        deadline = time.monotonic() + timeout_seconds
+        started = time.monotonic()
+        deadline = started + timeout_seconds
 
         def take() -> None:
             nonlocal size, truncated
@@ -737,11 +778,13 @@ class Kube:
         try:
             if stdin:
                 ws.write_stdin(stdin)
-                # End of input: a command that reads its stdin to the end (cat, sh) otherwise never finishes and
-                # is reported as timed out. Channel 0 is stdin; closing a channel needs the v5 protocol, which
-                # the helper only does when the server agreed to it.
+                # End of input for an exec: a command that reads its stdin to the end (cat, sh) otherwise never
+                # finishes and is reported as timed out. Channel 0 is stdin; closing a channel needs the v5
+                # protocol, which the helper only does when the server agreed to it. Never for an attach: that
+                # stdin belongs to the container's own process, which would read end of input and could stop
+                # reading for good (found on test: a shell loop reading lines ended, and later attaches got no echo).
                 close_stdin = getattr(ws, "close_channel", None)
-                if callable(close_stdin):
+                if mode == "exec" and callable(close_stdin):
                     close_stdin(0)
             while ws.is_open() and not truncated:
                 if time.monotonic() >= deadline:
@@ -758,6 +801,9 @@ class Kube:
         finally:
             ws.close()
             core.api_client.close()
+            # Never the command or the stdin itself: either can carry a credential (the approver saw both).
+            logger.debug("kube_stream", mode=mode, namespace=namespace, pod=pod, container=container, stdin_bytes=len(stdin or ""),
+                         exit_code=exit_code, timed_out=timed_out, truncated=truncated, ms=round((time.monotonic() - started) * 1000))
         return {**out, "exit_code": exit_code, "truncated": truncated, "timed_out": timed_out}
 
     def _proxy_sync(self, kind, name, namespace, path, method, query, body, max_bytes, port, scheme) -> dict:
@@ -1071,7 +1117,8 @@ class Kube:
             raise
         sock = forward.socket(port)
         received, sent, ended = b"", 0, "time"
-        deadline = time.monotonic() + timeout_seconds
+        started = time.monotonic()
+        deadline = started + timeout_seconds
         quiet_since = None
         try:
             if payload:
@@ -1109,6 +1156,8 @@ class Kube:
                 forward.close()
             finally:
                 core.api_client.close()
+                logger.debug("kube_portforward", namespace=namespace, pod=pod, port=port, bytes_sent=sent, bytes_received=len(received),
+                             ended=ended, ms=round((time.monotonic() - started) * 1000))
         return {"data": received, "bytes_sent": sent, "ended": ended, "error": forward.error(port)}
 
     async def port_forward(self, namespace: str, pod: str, port: int, payload: str | None = None, timeout_seconds=10,

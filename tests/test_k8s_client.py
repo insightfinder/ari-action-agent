@@ -6,6 +6,7 @@ patch content types, and how a non-2xx answer becomes an `ApiException` carrying
 `api_status`, the read retries, the KEDA-not-installed 404 and the RBAC-403-as-gap rule all depend on.
 """
 
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -457,6 +458,13 @@ async def test_exec_and_attach_run_over_a_bounded_stream(kube, monkeypatch):
     result = await kube_.attach("shop", "checkout-1", timeout_seconds=30)
     assert calls[-1][0] == "connect_get_namespaced_pod_attach" and "command" not in calls[-1][2]
     assert result["timed_out"] is True and hung.closed and hung.updates <= 2 and result["timeout_seconds"] == 30
+
+    # An attach's stdin is the container's own: written, never closed (the process would read end of input).
+    attached = _Stream([], never_ends=True)
+    streams.append(attached)
+    await kube_.attach("shop", "checkout-1", stdin="hello\n", timeout_seconds=30)
+    assert attached.stdin == ["hello\n"]
+    assert result["timed_out"] is True and hung.closed and hung.updates <= 2 and result["timeout_seconds"] == 30
     assert (await _capped(kube_, streams, 10_000))["timeout_seconds"] == client.MAX_STREAM_SECONDS
 
     with pytest.raises(ValueError):
@@ -662,3 +670,52 @@ async def test_namespace_secret_values_pages_within_a_bound():
     pages = iter([{"items": [{"data": {"a": enc(f"value-{i}")}}], "metadata": {"continue": "more"}} for i in range(50)])
     values = await _secrets_kube(lambda: next(pages)).namespace_secret_values("shop")
     assert values == [f"value-{i}" for i in range(client._NAMESPACE_SECRET_PAGES)]
+
+
+@contextlib.contextmanager
+def _debug_logs():
+    """What the worker logs with LOG_LEVEL=debug (another test may have left the level at info)."""
+    import structlog
+    from structlog.testing import capture_logs
+
+    before = structlog.get_config()
+    structlog.configure(wrapper_class=structlog.make_filtering_bound_logger("DEBUG"))
+    try:
+        with capture_logs() as logs:
+            yield logs
+    finally:
+        structlog.configure(**before)
+
+
+async def test_each_api_call_is_logged_at_debug_without_what_was_sent_or_returned(kube):
+    from kubernetes.client.exceptions import ApiException
+
+    kube_, t = kube
+    t.responses = [(200, {"metadata": {"name": "checkout"}}), (200, {}), (404, {"message": "not found"}), (200, b"ok token=abcdefgh12345678\n")]  # gitleaks:allow
+    service = catalog.custom("", "v1", "services", "Service", True)
+    with _debug_logs() as logs:
+        await kube_.get("Deployment", "checkout", "shop")
+        await kube_.create("ConfigMap", "shop", {"metadata": {"name": "c"}, "data": {"password": "hunter2-value"}}, dry_run=True)
+        with pytest.raises(ApiException):
+            await kube_.get("Deployment", "gone", "shop")
+        await kube_.proxy(service, "checkout", "shop", "/admin/reset", "post", {"token": "abcdefgh12345678"})  # gitleaks:allow
+    calls = [e for e in logs if e["event"] == "kube_api"]
+    assert all(e["log_level"] == "debug" for e in calls)
+    assert [(e["method"], e["path"], e["dry_run"], e["status"]) for e in calls] == [
+        ("GET", "/apis/apps/v1/namespaces/shop/deployments/checkout", False, 200),
+        ("POST", "/api/v1/namespaces/shop/configmaps", True, 200),
+        ("GET", "/apis/apps/v1/namespaces/shop/deployments/gone", False, 404),
+        # The proxied path and its query are what the request asked the target for: not logged.
+        ("POST", "/api/v1/namespaces/shop/services/checkout/proxy/...", False, 200),
+    ]
+    assert "hunter2-value" not in str(logs) and "abcdefgh12345678" not in str(logs) and "/admin/reset" not in str(logs)
+
+
+async def test_an_exec_is_logged_without_its_command_or_stdin(kube):
+    kube_, _ = kube
+    kube_._stream = lambda connect, *args, **kwargs: _Stream([("out", "done\n")], code=0)
+    with _debug_logs() as logs:
+        await kube_.exec("shop", "checkout-1", ["sh", "-c", "login --password=s3cret-pw"], stdin="s3cret-in\n")
+    [entry] = [e for e in logs if e["event"] == "kube_stream"]
+    assert (entry["mode"], entry["namespace"], entry["pod"], entry["stdin_bytes"], entry["exit_code"]) == ("exec", "shop", "checkout-1", 10, 0)
+    assert "s3cret" not in str(logs)
