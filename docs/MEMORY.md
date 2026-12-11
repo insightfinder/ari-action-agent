@@ -8444,3 +8444,17 @@ one). Chart: charts PR #123 merged into main (821db72), so oncallari 0.3.25 is t
 `pytest tests` on the merge 3851 passed, 137 skipped, 1 failed: tests/test_sandbox_user.py
 test_each_repository_gets_its_own_build_cache_home, which fails the same way on origin/test alone on macOS (not
 investigated). Not verified: the deploy and live e2e on test.
+
+**Deployed to test (2026-12-11).** test-fluxcd c71d0108: ari-k8s on oncallari 0.3.25 with its own Secret
+`ari-k8s-agent-keys` (AGENT_API_KEYS, K8S_AGENT_SEALING_KEY, TEMPORAL_PAYLOAD_ENCRYPTION_KEY; created by hand, not in
+git, new values), API keys mounted as a file, approvals.allowUnsigned true (until mcp-service signs approvals), audit
+log on, writes switch ConfigMap `ari-k8s-writes-switch`; ari-coordinator's k8s entry reads the key from that Secret.
+The shared ari-agent-api-key and the earlier per-kind encryption key are no longer used by ari-k8s (both had been in
+test-fluxcd's git history in plaintext). Findings: (1) image automation pushed the new images before the chart bump,
+so the new API refused to start (no approval keys) until the release moved to 0.3.25; (2) the release Secret
+ari-k8s-secret kept AGENT_API_KEYS and TEMPORAL_PAYLOAD_ENCRYPTION_KEY from the first install (server-side apply by
+the helm CLI owned them, helm-controller could not remove them), so the old shared key reached the API through
+envFrom and was accepted next to the new one (api_keys_reloaded keys=2; an external caller used it once). The two
+keys were removed by hand; after the reloader restart the API logs keys=1. Any release first installed with the helm
+CLI and later managed by Flux needs the same check after upgrading. Verified: pods Running, coordinator reports k8s
+available, agent card 200, unauthenticated call 401. Not verified: live e2e, a call from mcp-service with the new key.
