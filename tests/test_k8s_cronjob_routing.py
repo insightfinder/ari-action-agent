@@ -1,6 +1,6 @@
-"""CronJob resolution and health (read only), and the example requests refusals suggest. Write batch 2
-(`set_image`, `pause_rollout` / `resume_rollout`, `suspend_cronjob` / `resume_cronjob`) was removed on
-2026-11-26.
+"""CronJob resolution, health and the routing of a CronJob change, and the example requests refusals suggest.
+`suspend_cronjob`, `resume_cronjob` and `create_job_from_cronjob` are typed actions (their own tests are in
+test_k8s_typed_actions.py), and a CronJob change none of them covers takes the generic path.
 
 Uses the cluster of test_k8s_change_actions.py (checkout with its ReplicaSets, StatefulSet `db`, DaemonSet
 `agent`) and adds a CronJob `report` with one past run's pod.
@@ -64,7 +64,7 @@ def test_every_example_request_passes_its_own_gate():
     ns = live.NAMESPACE
     for name, prompt in [
         ("delete_pod", f"delete pod e2e-plain-abc12 in namespace {ns}"),
-        ("restart_rollout", f"restart the deployment e2e-plain in namespace {ns}"),
+        ("rollout_restart", f"restart the deployment e2e-plain in namespace {ns}"),
     ]:
         assert registry.get(name).accepts(prompt), prompt
 
@@ -95,15 +95,40 @@ async def test_check_health_of_a_cronjob_looks_at_its_runs_pods(cluster):
     assert any(f["kind"] == "CronJob" and f["reason"] == "Suspended" and f["severity"] == "info" for f in report["findings"])
 
 
-def test_a_cronjob_owns_its_scheduled_runs_only():
+def test_a_cronjob_owns_its_scheduled_runs_and_the_runs_this_agent_started():
+    # A manual run named by create_job_from_cronjob (`<cronjob>-manual-<5>`) is the CronJob's; one a person named is not.
     assert governance.is_cronjob_job("report-29410560", "report")
+    assert governance.is_cronjob_job("report-manual-x2k4q", "report")
     assert not governance.is_cronjob_job("report-v2-29410560", "report")
     assert not governance.is_cronjob_job("reporter-29410560", "report")
-    assert not governance.is_cronjob_job("report-manual-x2k4q", "report")
+    assert not governance.is_cronjob_job("report-manual-X2K4Q", "report")
+    assert not governance.is_cronjob_job("report-adhoc", "report")
+    long = "c" * 60
+    assert governance.is_cronjob_job("c" * 50 + "-manual-ab12c", long)
 
 
 @pytest.mark.asyncio
-async def test_a_change_to_a_cronjob_is_refused_without_asking_the_model(cluster):
-    llm = ScriptedLLM(_change(action="restart_rollout"))
-    result = await propose_change.run(_ctx("propose_change", "suspend cronjob report", results=_CRON, llm=llm))
-    assert "changes only Deployments" in result["refusal"]["reason"] and llm.prompts == [] and not cluster.patches
+async def test_a_cronjob_suspend_is_typed_and_another_change_goes_generic(cluster, monkeypatch):
+    """A suspend is the typed suspend_cronjob; a change no typed action covers (the schedule) is written out by the
+    model, checked and dry-run."""
+    import json
+
+    from k8s_agent.tools import kube_read, sealing
+
+    typed = await propose_change.run(_ctx("propose_change", "suspend cronjob report", results=_CRON, llm=ScriptedLLM(_change(action="suspend_cronjob"))))
+    assert typed["pending_action"]["action"] == "suspend_cronjob" and "sealed_operations" not in typed["pending_action"]
+
+    monkeypatch.setattr(kube_read, "get_client", lambda: cluster)
+    monkeypatch.setenv(sealing.KEY_ENV, "test-sealing-key-0123456789-abcdefghij")  # gitleaks:allow
+    cluster.patches.clear()
+    op = {"verb": "patch", "kind": "CronJob", "namespace": "shop", "name": "report", "body": {"spec": {"schedule": "0 3 * * *"}}}
+    llm = ScriptedLLM(_change(action="other"), "OPERATIONS_JSON: " + json.dumps({"operations": [op]}))
+    result = await propose_change.run(_ctx("propose_change", "move cronjob report to 3am", results=_CRON, llm=llm))
+    pa = result["pending_action"]
+    assert pa["action"] == "kube_operations" and pa["target"] == {"kind": "CronJob", "namespace": "shop", "name": "report"}
+    assert pa["dry_run"][0]["diff"]["changes"] == [{"path": "spec.schedule", "before": "0 2 * * *", "after": "0 3 * * *"}]
+    assert len(llm.prompts) == 2 and "CHANGE_JSON" in llm.prompts[0] and "OPERATIONS_JSON" in llm.prompts[1]
+    assert cluster.patches and all(p["dry_run"] for p in cluster.patches) and _obj(cluster, "CronJob", "report")["spec"]["schedule"] == "0 2 * * *"
+    # Nothing is proposed when the model writes no operations.
+    nothing = await propose_change.run(_ctx("propose_change", "move cronjob report to 3am", results=_CRON, llm=ScriptedLLM(_change(action="other"))))
+    assert "refusal" in nothing

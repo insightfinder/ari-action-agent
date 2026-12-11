@@ -9,17 +9,23 @@ returned instead of a guess — a wrong target becomes a wrong proposal.
 
 A Deployment resolves to `{"scope": "deployment", namespace, name}`, as it
 always has; a StatefulSet, DaemonSet or CronJob to `{"scope": "workload",
-"kind", namespace, name}` (II-25740). A node named verbatim (its full name or
+"kind", namespace, name}`. A node named verbatim (its full name or
 the part before the first dot, e.g. `ip-10-1-21-112`) resolves to
 `{"scope": "node", "kind": "Node", "name"}` only when the usual resolution
 finds no workload (or only the whole cluster): on-call prompts quote node names
-from findings while asking about a workload. A node is only ever looked at
-(check_health); this agent does not change nodes.
+from findings while asking about a workload. A node is looked at (check_health) and
+changed by the node actions (cordon, uncordon, drain) or a generic operation.
 
 A request to resize a disk (`policy.asks_disk_size_change`) that names a PVC verbatim resolves to
 `{"scope": "pvc", "kind": "PersistentVolumeClaim", namespace, name}` before anything else (2026-11-26): a chart
 often names its Deployment and its PVC alike. Only then; a health question about the same name stays with the
 workload.
+
+A request to reconcile, suspend or resume a Flux object (`policy.asks_flux_reconcile` and its siblings) that names
+it verbatim with the word for its kind next to the name ("helmrelease podinfo", "ks/apps", "the fleet git
+repository"), or with the word "flux", resolves to `{"scope": "flux", "kind", namespace, name}` next, by code
+alone: a chart's HelmRelease and Deployment are often named alike. Several matching objects come back as
+candidates. Any other request that names the same name resolves to the workload.
 """
 
 import json
@@ -28,7 +34,7 @@ import re
 from common.capabilities_base import StepContext
 from common.llm_json import extract
 
-from ..stepkit import finish, options
+from ..stepkit import finish, options, scrubbed_errors
 from ..tools import policy
 
 _SENTINEL = "RESOLUTION_JSON:"
@@ -78,7 +84,7 @@ def _pods_mentioned(prompt: str, workloads: list[dict]) -> list[dict]:
 
 
 def _label(w: dict) -> str:
-    """How a workload is shown to the model: `namespace/name` for a Deployment, as before, plus the kind for
+    """How a workload is shown to the model: `namespace/name` for a Deployment, plus the kind for
     the others."""
     text = f"{w['namespace']}/{w['name']}"
     return text if (w.get("kind") or "Deployment") == "Deployment" else f"{text} ({w['kind']})"
@@ -230,7 +236,7 @@ async def _pvc_resolution(ctx: StepContext, default_ns: str | None) -> dict | No
         return None
     try:
         pvcs = await ctx.tool("list_pvcs")(None)
-    except Exception:  # noqa: BLE001 — only decides whether a PVC is meant; workloads are resolved as before
+    except Exception:  # noqa: BLE001 — only decides whether a PVC is meant; workloads are resolved without it
         return None
     hits = _prefer_namespace(_pvcs_mentioned(ctx.prompt, pvcs), ctx.prompt, default_ns)
     # Judged without the PVC names and namespaces: `redis-data-redis-replicas-0` or namespace `memory-db` does not
@@ -259,11 +265,129 @@ async def _pvc_resolution(ctx: StepContext, default_ns: str | None) -> dict | No
     return None
 
 
+# Words that name each Flux kind, as people and the flux CLI write them ("helmrelease", "hr/podinfo", "source git").
+_FLUX_KIND_WORDS = {
+    "HelmRelease": r"helm\s*releases?",
+    "Kustomization": r"kustomizations?",
+    "GitRepository": r"git\s*repositor(?:y|ies)|gitrepos?|source\s+git",
+    "HelmRepository": r"helm\s*repositor(?:y|ies)|helmrepos?|source\s+helm",
+    "HelmChart": r"helm\s*charts?|source\s+chart",
+    "OCIRepository": r"oci\s*repositor(?:y|ies)|ocirepos?|source\s+oci",
+    "Bucket": r"buckets?|source\s+bucket",
+}
+_FLUX_WORDS = {kind: re.compile(rf"(?i)(?<![\w-])(?:{words})(?![\w-])") for kind, words in _FLUX_KIND_WORDS.items()}
+# The flux CLI's short names count only right before the name ("hr podinfo", "ks/apps"): "for 1 hr" is a duration.
+_FLUX_SHORT = {"HelmRelease": re.compile(r"(?i)(?<![\w-])hr(?:\s+|/)$"), "Kustomization": re.compile(r"(?i)(?<![\w-])ks(?:\s+|/)$")}
+# A workload kind right before the name says the name is that workload's ("deployment podinfo", "cronjob/report").
+_WORKLOAD_BEFORE = re.compile(
+    r"(?i)(?<![\w-])(?:deployments?|deploy|statefulsets?|sts|daemonsets?|ds|cronjobs?|cj|jobs?|pods?|po|nodes?)(?:\s+|/)$"
+)
+_FLUX_WORD = re.compile(r"(?i)(?<![\w-])flux(?![\w-])")
+# How far from the object's name the kind word may stand: "helmrelease podinfo", "the podinfo kustomization".
+_FLUX_KIND_REACH = 30
+
+
+def _flux_kind_at(text: str, start: int, end: int) -> str | None:
+    """The Flux kind named nearest to the name at text[start:end], before it or after it, within the reach; None
+    when a workload kind stands right before the name."""
+    before, after = text[max(0, start - _FLUX_KIND_REACH) : start], text[end : end + _FLUX_KIND_REACH]
+    if _WORKLOAD_BEFORE.search(before):
+        return None
+    for kind, pattern in _FLUX_SHORT.items():
+        if pattern.search(before):
+            return kind
+    best: tuple[int, str] | None = None
+    for kind, pattern in _FLUX_WORDS.items():
+        for m in pattern.finditer(before):
+            if best is None or len(before) - m.end() < best[0]:
+                best = (len(before) - m.end(), kind)
+        m = pattern.search(after)
+        # A tie goes to the word before the name ("hr podinfo ks apps": podinfo is the HelmRelease).
+        if m and (best is None or m.start() < best[0]):
+            best = (m.start(), kind)
+    return best[1] if best else None
+
+
+def _flux_mentioned(prompt: str, objects: list[dict]) -> tuple[list[dict], bool]:
+    """Flux objects named verbatim with the word for their kind next to the name, and False; with no such match and
+    the word "flux" in the request, every Flux object named verbatim (not right after a workload kind), and True."""
+    text = prompt.lower()
+    by_kind, named = [], []
+    for o in objects:
+        name = (o.get("name") or "").lower()
+        found = [m for m in re.finditer(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text)] if name else []
+        if any(not _WORKLOAD_BEFORE.search(text[max(0, m.start() - _FLUX_KIND_REACH) : m.start()]) for m in found):
+            named.append(o)
+        if any(_flux_kind_at(text, m.start(), m.end()) == o["kind"] for m in found):
+            by_kind.append(o)
+    if by_kind:
+        return by_kind, False
+    return (named, True) if _FLUX_WORD.search(text) else ([], False)
+
+
+async def _flux_resolution(ctx: StepContext, default_ns: str | None) -> dict | None:
+    """A request to reconcile, suspend or resume a Flux object that names it (with its kind, or with the word
+    "flux") is about that object, even when a workload has the same name (a chart's HelmRelease and Deployment)."""
+    short_word = re.search(r"(?i)(?<![\w-])(?:hr|ks)(?:\s+|/)", ctx.prompt)
+    if not (_FLUX_WORD.search(ctx.prompt) or short_word or any(p.search(ctx.prompt) for p in _FLUX_WORDS.values())):
+        return None
+    try:
+        objects = await ctx.tool("list_flux_objects")(None)
+    except Exception:  # noqa: BLE001 — only decides whether a Flux object is meant; workloads are resolved the usual way
+        return None
+    found, by_flux_word = _flux_mentioned(ctx.prompt, objects)
+    hits = _prefer_namespace(found, ctx.prompt, default_ns)
+    # Judged without the names: a HelmRelease called "sync-worker" does not make the request a reconcile.
+    bare = ctx.prompt
+    for h in hits:
+        bare = re.sub(rf"(?i)(?<![\w-]){re.escape(h['name'])}(?![\w-])", " ", bare)
+    if not hits or not (policy.asks_flux_reconcile(bare) or policy.asks_flux_suspend(bare) or policy.asks_flux_resume(bare)):
+        return None
+    if by_flux_word:
+        # Named without its kind: a workload of the same name may be what is meant.
+        names = {h["name"] for h in hits}
+        try:
+            workloads = [w for w in await ctx.tool("list_workloads")(None) if w["name"] in names]
+        except Exception:  # noqa: BLE001 — without the workloads, the name is not taken for a Flux object alone
+            return None
+        if workloads:
+            return finish(
+                {
+                    "resolution": None,
+                    "candidates": ([f"{h['namespace']}/{h['name']} ({h['kind']})" for h in hits] + [_label(w) for w in workloads])[:20],
+                    "reasoning": "the name is a Flux object's and a workload's; name the kind",
+                }
+            )
+    if len(hits) == 1:
+        hit = hits[0]
+        elsewhere = _elsewhere(ctx.prompt, hit["namespace"], f"{hit['kind']} {hit['name']}")
+        if elsewhere:
+            return elsewhere
+        return finish(
+            {
+                "resolution": {"scope": "flux", "kind": hit["kind"], "namespace": hit["namespace"], "name": hit["name"]},
+                "candidates": [],
+                "reasoning": "a request for a Flux action names this Flux object verbatim",
+            }
+        )
+    return finish(
+        {
+            "resolution": None,
+            "candidates": [f"{h['namespace']}/{h['name']} ({h['kind']})" for h in hits][:20],
+            "reasoning": "several Flux objects match; name the kind and the namespace",
+        }
+    )
+
+
+@scrubbed_errors
 async def run(ctx: StepContext) -> dict:
     default_ns = ctx.params.get("namespace") or options(ctx).get("namespace")
     pvc = await _pvc_resolution(ctx, default_ns)
     if pvc is not None:
         return pvc
+    flux = await _flux_resolution(ctx, default_ns)
+    if flux is not None:
+        return flux
     workloads = await ctx.tool("list_workloads")(None)
     by_label = {_label(w): w for w in workloads}
     namespaces = {w["namespace"] for w in workloads}

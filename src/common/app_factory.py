@@ -17,8 +17,11 @@ from a2a.server.tasks import (
 
 from common import tracing
 from common.a2a_server.agent_card import build_agent_card
-from common.a2a_server.auth import ApiKeyCallContextBuilder, ApiKeyMiddleware
-from common.a2a_server.executor import AriAgentExecutor
+from common.a2a_server.approval_token import ApprovalVerifier
+from common.a2a_server.audit import AuditLog
+from common.a2a_server.auth import ApiKeyCallContextBuilder, ApiKeyMiddleware, Authenticator
+from common.a2a_server.switch import WritesSwitch
+from common.a2a_server.executor import AriAgentExecutor, ConfigRequiredContextBuilder
 from common.a2a_server.reconciler import reconcile_unfinished_tasks
 from common.a2a_server.task_store import build_task_store
 from common.orchestration.temporal_client import data_converter_from_settings
@@ -52,15 +55,25 @@ def create_app() -> FastAPI:
         config_store=push_config_store,
     )
 
+    # Entry security (docs/DEVELOPER_GUIDE.md §11). With none of its settings set this is the
+    # x-api-key check alone. Built here, before anything is served, so a half-configured control
+    # (a JWT mode with no key, an approval key that is also a request key) stops the process
+    # from starting instead of failing open or failing every request.
+    audit = AuditLog(settings.agent_audit_log)
+    authenticator = Authenticator(settings, audit)
+    approvals = ApprovalVerifier(settings, authenticator.tokens.keys if authenticator.tokens else None)
+    writes = WritesSwitch(settings.agent_writes_enabled, settings.agent_writes_switch_file)
+
     request_handler = DefaultRequestHandler(
-        agent_executor=AriAgentExecutor(),
+        agent_executor=AriAgentExecutor(approvals=approvals, writes=writes, audit=audit, task_store=task_store),
         task_store=task_store,
         agent_card=agent_card,
         push_config_store=push_config_store,
         push_sender=push_sender,
+        request_context_builder=ConfigRequiredContextBuilder(),
     )
 
-    context_builder = ApiKeyCallContextBuilder()
+    context_builder = ApiKeyCallContextBuilder(authenticator)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -96,9 +109,14 @@ def create_app() -> FastAPI:
         jsonrpc_routes=jsonrpc_routes,
         rest_routes=rest_routes,
     )
-    # Every A2A operation needs a key; the agent card and /healthz do not. See auth.py for why this
-    # is a middleware and not only the context builder.
-    app.add_middleware(ApiKeyMiddleware, protected=[*jsonrpc_routes, *rest_routes])
+    # Every A2A operation needs a credential; the agent card and /healthz do not. See auth.py for
+    # why this is a middleware and not only the context builder.
+    app.add_middleware(
+        ApiKeyMiddleware,
+        protected=[*jsonrpc_routes, *rest_routes],
+        authenticator=authenticator,
+        jsonrpc=jsonrpc_routes,
+    )
 
     @app.get("/healthz")
     async def healthz():

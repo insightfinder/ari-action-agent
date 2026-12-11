@@ -1,0 +1,368 @@
+"""`delete`: delete objects of any kind the API server serves, by name or by label selector, namespaced or
+cluster-scoped, as `kubectl delete` does, with what each deletion takes with it said as risks.
+
+- Proposed only when the request itself asks for a delete (`accepts`) and states the kind and the objects (names,
+  a label selector, or every object of the kind), each checked against the words of the clause that asks for the
+  delete (another change in the same request does not lend it a name). Taking a part out of a named object ("remove
+  container sidecar from deployment checkout") changes that object and is not a delete. The kind is resolved through
+  API discovery, custom resources included.
+- A pod a Deployment, StatefulSet or DaemonSet owns goes to `delete_pod`, which verifies the replacement; any other
+  pod is deleted here (`high`: its controller recreates it, or nothing does).
+- Up to `operations.MAX_OPERATIONS` objects are deleted one by one, each with its uid as a precondition in the
+  DeleteOptions body; more objects under a selector are one delete-collection, whose matched set is re-checked
+  at approval. The propagation policy and grace period come from the request. Dry-run first (in the body).
+- Risks by kind: a Namespace lists what is deleted with it, by kind and count; a PVC or PV says its volume's
+  reclaim policy (with Delete the data goes too: `critical`); a CRD counts its custom resources (`critical`); a
+  node, RBAC objects, admission webhooks and policies, an APIService, a StorageClass and a PriorityClass are
+  `critical` with what they reach. Finalizers already on an object are named.
+- Verified by waiting until every target is gone; one held back is reported with its finalizers, and a namespace
+  with the conditions that say what keeps it Terminating.
+"""
+
+import re
+import time
+
+from ..tools import governance, operations, policy
+from ..tools.typed_objects import ADMISSION_KINDS
+from .planned import Refuse, default_namespace, stated
+from .request_level import RequestAction, stated_number, strings
+
+# Not a removal of something inside an object (a label, an annotation, a taint, an env var, a finalizer, a key, a
+# binding's subject): those change the object, they do not delete it.
+_PART_OF_AN_OBJECT = (
+    r"(?!\s+(?:the\s+|a\s+|an\s+|all\s+|its\s+)?(?:labels?|annotations?|taints?|env(?:ironment)?(?:\s+var(?:iable)?s?)?|"
+    r"finalizers?|keys?|fields?|entr(?:y|ies)|volumes?\s+mounts?|containers?\s+port)\b)"
+    r"(?![^.\n]{0,60}\bfrom\s+(?:the\s+)?(?:cluster)?role\s*bindings?\b)"
+    # "remove container sidecar from deployment checkout": a part taken out of a named object, which is changed, not
+    # deleted. "from namespace shop", "from the cluster" and "from node x" still say where the object to delete is.
+    r"(?![^.\n]{0,60}\bfrom\s+(?!(?:the\s+)?(?:namespace|ns|cluster|node)\b)(?:the\s+)?(?!the\b)[a-z][\w.-]*\s+(?!(?:namespace|ns|cluster)\b)[\w.-]+)"
+)
+_DELETE_WORDS = (re.compile(rf"(?i)(?P<verb>\b(?:delete|remove|destroy|purge)\b{_PART_OF_AN_OBJECT}|删除|删掉)"),)
+_ALL_WORDS = re.compile(r"(?i)(--all\b|\ball\b|\bevery\b|所有|全部)")
+# Where one change of a request ends and the next begins: a sentence end, or "and" / "then" before another change verb.
+_CHANGE_VERBS = (
+    r"restart|rollout|roll|scale|create|patch|label|annotate|set|apply|update|edit|undo|drain|cordon|uncordon|taint|expose|run|"
+    r"approve|deny|add|increase|decrease|raise|lower|change|resize|expand|suspend|resume|reconcile|pause|bump|upgrade|downgrade|"
+    r"move|replace|recreate|trigger|evict|delete|remove|destroy|purge|kill"
+)
+_CLAUSE_BREAK = re.compile(
+    rf"(?i)(?:[.!?](?=\s|$)|[;\n。；！？])+|,?\s+(?:and\s+then|and|then)\s+(?=(?:{_CHANGE_VERBS})\b)|，?(?:然后|并且|再)"
+)
+_PROPAGATION = {"foreground": "Foreground", "background": "Background", "orphan": "Orphan"}
+_SYSTEM_NAMESPACES = ("kube-system", "kube-public", "kube-node-lease", "default")
+_WORKLOAD_POD_OWNERS = ("ReplicaSet", "StatefulSet", "DaemonSet")
+
+
+def _stated_word(word: str, prompt: str) -> bool:
+    return re.search(rf"(?i)(?<![\w.-]){re.escape(word)}(?![\w-])", prompt or "") is not None
+
+
+def _ref(kind: str, obj: dict) -> str:
+    return f"{kind} {obj['namespace']}/{obj['name']}" if obj.get("namespace") else f"{kind} {obj['name']}"
+
+
+def _count_text(entries: list[dict]) -> str:
+    return ", ".join(f"{e['count']}{'+' if e.get('more') else ''} {e['kind']}" for e in entries)
+
+
+def kind_risks(kind: str, obj: dict) -> list[dict]:
+    """What deleting `obj` takes with it, from the facts `inspect_objects` read."""
+    f, ref = obj.get("facts") or {}, _ref(kind, obj)
+    if kind == "Namespace":
+        risks = [{"level": "critical", "message": f"Everything in namespace {obj['name']} is deleted with it: "
+                  + (_count_text(f.get("contents") or []) or "no objects were found in it") + "."}]
+        if f.get("unreadable"):
+            risks.append({"level": "high", "message": "These kinds in it could not be counted, and are deleted too: "
+                          + ", ".join(sorted({u["kind"] for u in f["unreadable"]})) + "."})
+        if obj["name"] in _SYSTEM_NAMESPACES:
+            risks.append({"level": "critical", "message": f"{obj['name']} is a namespace Kubernetes itself uses."})
+        return risks
+    if kind == "PersistentVolumeClaim":
+        policy_, volume = f.get("reclaim_policy"), f.get("volume")
+        if not volume:
+            risks = [{"level": "high", "message": f"{ref} is not bound to a volume ({f.get('phase')}); nothing it asked for is kept."}]
+        elif policy_ == "Delete":
+            risks = [{"level": "critical", "message": f"{ref} is bound to PersistentVolume {volume}, whose reclaimPolicy is Delete: the volume and all data on it are deleted."}]
+        elif policy_ == "Retain":
+            risks = [{"level": "high", "message": f"{ref} is bound to PersistentVolume {volume}, whose reclaimPolicy is Retain: the volume and its data are kept (Released), but no claim binds it again on its own."}]
+        else:
+            risks = [{"level": "critical", "message": f"{ref} is bound to PersistentVolume {volume}, whose reclaimPolicy could not be read ({policy_ or f.get('reclaim_policy_error')}): its data may be deleted."}]
+        if f.get("used_by") or f.get("used_by_more"):
+            mounted = ", ".join(f.get("used_by", [])[:10]) + (" and maybe more: not every pod could be read" if f.get("used_by_more") else "")
+            risks.append({"level": "high", "message": f"Pods mount it ({mounted}): it stays Terminating (kubernetes.io/pvc-protection) until they are gone, and they cannot start again while it is."})
+        return risks
+    if kind == "PersistentVolume":
+        risks = []
+        if f.get("claim"):
+            risks.append({"level": "critical", "message": f"{ref} is bound to claim {f['claim']}, which loses its volume."})
+        if f.get("reclaim_policy") == "Delete":
+            risks.append({"level": "critical", "message": f"{ref} has reclaimPolicy Delete: the storage behind it and all data on it are deleted."})
+        else:
+            risks.append({"level": "high", "message": f"{ref} has reclaimPolicy {f.get('reclaim_policy')}: the storage behind it is kept, but Kubernetes no longer knows it."})
+        return risks
+    if kind == "CustomResourceDefinition":
+        count = f"{f.get('resources')}{'+' if f.get('more') else ''}" if "resources" in f else "an unknown number of"
+        return [{"level": "critical", "message": f"Every {f.get('kind') or 'custom resource'} ({count}, in {f.get('namespaces', 0)} namespace(s)) is deleted with "
+                 f"it, and the {f.get('plural')}.{f.get('group')} API is no longer served."}]
+    if kind == "Node":
+        return [{"level": "critical", "message": f"Node {obj['name']} leaves the cluster: its {f.get('pods', 0)}{'+' if f.get('more') else ''} pod(s) "
+                 "lose their node and are deleted; its kubelet registers the node again if it still runs."}]
+    if kind in ("Role", "ClusterRole"):
+        bound = f.get("bound_by") or []
+        more = " (not every binding could be read: there may be more)" if f.get("bound_by_more") else ""
+        return [{"level": "critical", "message": f"Everyone {ref} is bound to loses its permissions: "
+                 + (", ".join(bound[:10]) + (f" and {len(bound) - 10} more" if len(bound) > 10 else "") if bound else "no binding refers to it now") + more + "."}]
+    if kind in ("RoleBinding", "ClusterRoleBinding"):
+        role, subjects = f.get("role_ref") or {}, f.get("subjects") or []
+        who = ", ".join(f"{s.get('kind')} {s.get('namespace') + '/' if s.get('namespace') else ''}{s.get('name')}" for s in subjects[:10]) or "no subject"
+        return [{"level": "critical", "message": f"{who} lose(s) {role.get('kind')} {role.get('name')} granted by {ref}."}]
+    if kind in ADMISSION_KINDS:
+        hooks = ", ".join(h["name"] for h in f.get("webhooks") or [] if h.get("name"))
+        return [{"level": "critical", "message": f"Requests to the cluster are no longer checked or changed by {ref}" + (f" (webhooks: {hooks})" if hooks else "") + "."}]
+    if kind == "APIService":
+        return [{"level": "critical", "message": f"{f.get('group')}/{f.get('version')} is no longer served (it is served by {f.get('service')}): every client of that API fails."}]
+    if kind == "StorageClass":
+        return [{"level": "critical", "message": f"{f.get('claims', 0)}{'+' if f.get('claims_more') else ''} PVC(s) use {ref}: their volumes keep working, but no new claim for it is provisioned"
+                 + (", and it is the default class: a claim that names none gets no volume" if f.get("default") else "") + "."}]
+    if kind == "PriorityClass":
+        return [{"level": "critical", "message": f"{f.get('pods', 0)}{'+' if f.get('pods_more') else ''} pod(s) use {ref}; a new pod that names it is refused"
+                 + (", and it is the global default" if f.get("global_default") else "") + "."}]
+    if kind in ("Kustomization", "HelmRelease") and "inventory" in f:
+        return _flux_risks(kind, obj, ref)
+    if kind == "Pod":
+        controller = obj.get("controller")
+        if controller:
+            return [{"level": "high", "message": f"{controller['kind']} {controller['name']} controls {ref} and recreates it."}]
+        return [{"level": "high", "message": f"No controller owns {ref}: nothing recreates it, it is gone for good."}]
+    return []
+
+
+def _flux_deletes(kind: str, facts: dict) -> bool:
+    """Whether deleting this Flux object makes its controller delete what it manages: a Kustomization as its
+    deletionPolicy says (MirrorPrune, the default, follows prune), a HelmRelease always (its release is uninstalled)."""
+    if kind == "HelmRelease":
+        return True
+    policy = facts.get("deletion_policy") or "MirrorPrune"
+    return policy in ("Delete", "WaitForTermination") or (policy == "MirrorPrune" and bool(facts.get("prune")))
+
+
+def manages_agent(kind: str, obj: dict) -> str | None:
+    """Why deleting this Kustomization or HelmRelease deletes the agent itself (its inventory holds the agent's
+    objects or namespace), or None."""
+    f = obj.get("facts") or {}
+    if kind not in ("Kustomization", "HelmRelease") or "inventory" not in f or not _flux_deletes(kind, f):
+        return None
+    from .flux import _self_entries
+
+    own, why = _self_entries({"kind": kind, "namespace": obj.get("namespace"), "inventory": f.get("inventory"), "target_namespace": f.get("target_namespace")})
+    return why if own else None
+
+
+def _flux_risks(kind: str, obj: dict, ref: str) -> list[dict]:
+    f = obj.get("facts") or {}
+    inventory = f.get("inventory")
+    managed = f"the {inventory['count']} object(s) in its inventory" if inventory else "the objects it applied (its status lists no inventory, so how many is not known)"
+    if not _flux_deletes(kind, f):
+        return [{"level": "medium", "message": f"{managed[0].upper()}{managed[1:]} stay (deletionPolicy {f.get('deletion_policy')}, prune {str(f.get('prune')).lower()}), "
+                 "but Flux no longer applies or corrects them."}]
+    how = "uninstall its Helm release, deleting" if kind == "HelmRelease" else f"garbage-collect (deletionPolicy {f.get('deletion_policy')}, prune {str(f.get('prune')).lower()})"
+    message = f"Deleting {ref} makes Flux {how} {managed} with it."
+    why = manages_agent(kind, obj)
+    if why:
+        message += f" That includes the agent itself: {why}."
+    return [{"level": "critical", "message": message}]
+
+
+async def flux_delete_risks(ctx, ops: list[dict]) -> tuple[list[dict], bool]:
+    """`(risks, touches the agent itself)` of the Kustomizations and HelmReleases a list of generic operations deletes:
+    what Flux deletes with each, as the typed delete says it. For the generic layer, whose own facts come from the verb
+    and kind alone."""
+    risks, own = [], False
+    for op in ops:
+        group = str((op.get("resource") or {}).get("group") or "")
+        if op["verb"] not in ("delete", "deletecollection") or op["kind"] not in ("Kustomization", "HelmRelease") or not group.endswith("toolkit.fluxcd.io"):
+            continue
+        which = {"names": [op["name"]]} if op["verb"] == "delete" and op.get("name") else (
+            {"labelSelector": (op.get("options") or {}).get("labelSelector")} if (op.get("options") or {}).get("labelSelector") else {"all": True})
+        found = await ctx.tool("inspect_objects")({"kind": op["kind"], "apiVersion": op.get("apiVersion"), "namespace": op.get("namespace"), **which})
+        for obj in found.get("objects") or []:
+            risks += kind_risks(op["kind"], obj)
+            own = own or bool(manages_agent(op["kind"], obj))
+    return risks, own
+
+
+class DeleteResource(RequestAction):
+    name = "delete"
+    request_family = "delete"
+    verbs = ("delete", "deletecollection")
+    # A gone object does not say who deleted it: an attempt that failed before sending is not retried.
+    retry_before_write = False
+    # A namespace with many objects takes minutes to go: the wait gets the step's whole verification window.
+    max_check_seconds = 660
+    prompt_line = (
+        "delete objects of any kind (kubectl delete): a namespace, a PVC, a CRD, a role, a custom resource, ... named, "
+        "chosen by a label selector, or every object of the kind."
+    )
+    extract_fields = (
+        '"kind": "<the kind exactly as written, e.g. namespace, pvc, deployment, widgets.example.io>", '
+        '"apiVersion": "<only when written>", "names": ["<each object name exactly as written>"], '
+        '"namespace": "<as written, or null>", "label_selector": "<as written, or null>", '
+        '"all": <true only when every object of the kind is asked for>, '
+        '"propagation": "Foreground" | "Background" | "Orphan" | null, "propagation_quote": "<verbatim words, or null>", '
+        '"grace_period_seconds": <int or null>, "grace_period_quote": "<verbatim words, or null>"'
+    )
+
+    def accepts(self, prompt):
+        return policy._asks(_DELETE_WORDS, prompt, reported=True)
+
+    def _clause(self, prompt: str) -> str:
+        """The part of the request that asks for the delete: each clause (a sentence, or a part joined to another
+        change by "and" / "then") whose own words pass the gate. The kind and the objects are read from it alone,
+        so a name the request gives for another change is never the one deleted."""
+        return "\n".join(part for part in _CLAUSE_BREAK.split(prompt or "") if part and self.accepts(part))
+
+    async def plan_request(self, ctx, target, params):
+        p, prompt = params, ctx.prompt or ""
+        clause = self._clause(prompt)
+        kind_word = str(p.get("kind") or "").strip()
+        if not kind_word or not _stated_word(kind_word, prompt):
+            raise Refuse("Which kind of object to delete is not stated in the request, so nothing was proposed. Name the kind and the objects, e.g. \"delete configmap app-config in namespace shop\".")
+        names, selector = strings(p.get("names")), str(p.get("label_selector") or "").strip()
+        every = p.get("all") is True and bool(_ALL_WORDS.search(clause))
+        unstated = [n for n in names if not stated(prompt, n)] + ([selector] if selector and selector not in prompt else [])
+        if unstated:
+            raise Refuse(f"These are not written in the request as they are: {', '.join(unstated)}. Nothing was proposed; name the objects exactly.")
+        elsewhere = ([kind_word] if not _stated_word(kind_word, clause) else []) + [n for n in names if not stated(clause, n)]
+        elsewhere += [selector] if selector and selector not in clause else []
+        if elsewhere:
+            raise Refuse(f"{', '.join(elsewhere)} is not written in the part of the request that asks for the delete, so nothing was proposed. "
+                         "Ask for the delete on its own, naming the kind and the objects.")
+        if sum(map(bool, (names, selector, every))) != 1:
+            raise Refuse(f"Which {kind_word} objects to delete is not clear: name them, give a label selector, or ask for all of them. Nothing was proposed.")
+        namespace = str(p.get("namespace") or "").strip()
+        if namespace and not stated(prompt, namespace):
+            raise Refuse(f"Namespace {namespace} is not written in the request. Nothing was proposed.")
+        namespace = namespace or default_namespace(ctx)
+        options = self._options(p, prompt)
+
+        # An API version only as the request writes it: the model's guess could pick another group's kind of that name.
+        api_version = p.get("apiVersion") if isinstance(p.get("apiVersion"), str) and stated(prompt, p["apiVersion"]) else None
+        found = await ctx.tool("inspect_objects")({"kind": kind_word, "apiVersion": api_version, "namespace": namespace,
+                                                   "names": names or None, "labelSelector": selector or None, "all": every})
+        kind = found.get("kind") or {}
+        if found.get("error") and not kind:
+            raise Refuse(f"Nothing was proposed: {found['error']}.")
+        if "delete" not in kind.get("verbs", ["delete"]):
+            raise Refuse(f"The API server does not serve delete for {kind['name']}. Nothing was proposed.")
+        if found.get("error"):
+            raise Refuse(f"{kind['name']} is namespaced and the request names no namespace (and none is set by default). Nothing was proposed.")
+        where = f" in namespace {namespace}" if kind["namespaced"] else ""
+        if found["missing"]:
+            raise Refuse(f"{kind['name']} {', '.join(found['missing'])} does not exist{where}, so there is nothing to delete. Nothing was proposed.")
+        objects = found["objects"]
+        if not objects:
+            raise Refuse(f"No {kind['name']}{where} matches {('selector ' + selector) if selector else 'the request'}, so there is nothing to delete. Nothing was proposed.")
+        if found["incomplete"]:
+            raise Refuse(f"More than {operations.MAX_COLLECTION} {kind['name']} objects match, more than one approval can be checked against. Narrow the selector. Nothing was proposed.")
+        deleting = [o for o in objects if o["deleting"]]
+        if deleting:
+            held = "; ".join(_ref(kind["name"], o) + (f" (held by finalizer(s) {', '.join(o['finalizers'])})" if o["finalizers"] else "") for o in deleting)
+            raise Refuse(f"Already being deleted, so another delete changes nothing: {held}. A finalizer goes once the controller that added it finishes its cleanup. Nothing was proposed.")
+        if names and len(objects) > operations.MAX_OPERATIONS:
+            raise Refuse(f"One proposal deletes at most {operations.MAX_OPERATIONS} named objects; name fewer, or choose them by a label selector. Nothing was proposed.")
+        if kind["name"] == "Pod" and not kind["group"] and len(objects) == 1:
+            routed = await self._workload_pod(ctx, objects[0])
+            if routed is not None:
+                return {"result": routed}
+
+        return {
+            "operations": self._operations(kind, objects, selector, every, options, namespace),
+            "fields": {k: options.get(k) for k in ("propagation", "grace_period_seconds") if options.get(k) is not None},
+            **self._facts(kind, objects, options, selector, every, where),
+        }
+
+    def _options(self, p: dict, prompt: str) -> dict:
+        options = {}
+        wanted = str(p.get("propagation") or "").strip()
+        if wanted:
+            quote = str(p.get("propagation_quote") or "")
+            policy_ = _PROPAGATION.get(wanted.lower())
+            if not policy_ or not quote or quote.lower() not in prompt.lower() or wanted.lower() not in quote.lower():
+                raise Refuse(f"The propagation policy {wanted!r} is not stated in the request as Foreground, Background or Orphan. Nothing was proposed.")
+            options["propagation"] = policy_
+        if p.get("grace_period_seconds") is not None:
+            quote = str(p.get("grace_period_quote") or "")
+            seconds = stated_number(quote, p.get("grace_period_seconds"))
+            if seconds is None or not quote or quote not in prompt:
+                raise Refuse("The grace period is not stated in the request as a number of seconds. Nothing was proposed.")
+            options["grace_period_seconds"] = seconds
+        return options
+
+    async def _workload_pod(self, ctx, obj: dict) -> dict | None:
+        """`delete_pod`'s proposal for a pod a Deployment, StatefulSet or DaemonSet owns, else None."""
+        if (obj.get("controller") or {}).get("kind") not in _WORKLOAD_POD_OWNERS:
+            return None
+        pod = await ctx.tool("get_pod")(obj["namespace"], obj["name"])
+        owner = governance.workload_of(pod) if pod else None
+        if not owner:
+            return None
+        if owner[0] == "Deployment" and not (await governance.confirmed_deployment_of(ctx, pod))[0]:
+            return None
+        from ..capabilities import propose_change
+
+        return await propose_change.propose_pod_delete(ctx, obj["namespace"], obj["name"])
+
+    def _operations(self, kind: dict, objects: list[dict], selector: str, every: bool, options: dict, namespace: str | None) -> list[dict]:
+        base = {"apiVersion": kind["apiVersion"], "kind": kind["name"]}
+        delete_options = {k: v for k, v in (("propagationPolicy", options.get("propagation")), ("gracePeriodSeconds", options.get("grace_period_seconds"))) if v is not None}
+        # A collection only for a selector or "all", whose matched set is re-checked at approval; named objects one by one.
+        if len(objects) <= operations.MAX_OPERATIONS or not (selector or every):
+            return [
+                {**base, "verb": "delete", "name": o["name"], **({"namespace": o["namespace"]} if o.get("namespace") else {}),
+                 "options": {**delete_options, "preconditions": {"uid": o["uid"]}}}
+                for o in objects
+            ]
+        collection = {**base, "verb": "deletecollection", "options": {**delete_options, **({"labelSelector": selector} if selector else {})}}
+        return [{**collection, "namespace": namespace} if kind["namespaced"] else collection]
+
+    def _facts(self, kind: dict, objects: list[dict], options: dict, selector: str, every: bool, where: str) -> dict:
+        name = kind["name"]
+        risks = [r for o in objects for r in kind_risks(name, o)]
+        notes = []
+        held = [f"{_ref(name, o)}: {', '.join(o['finalizers'])}" for o in objects if o["finalizers"]]
+        if held:
+            notes.append("Finalizers keep these until the controllers that added them finish their cleanup: " + "; ".join(held[:10]) + ".")
+        if options.get("propagation") == "Orphan":
+            notes.append("Propagation Orphan: what these objects own (a Deployment's ReplicaSets and pods, a Job's pods) is left running, with no owner.")
+        elif options.get("propagation") == "Foreground":
+            notes.append("Propagation Foreground: each object stays (Terminating) until everything it owns is deleted.")
+        if len(objects) > operations.MAX_OPERATIONS:
+            notes.append(f"{len(objects)} objects match, so they are deleted as one collection; the approval holds only if the same objects match then.")
+        listed = ", ".join(o["name"] for o in objects[:20]) + (f" and {len(objects) - 20} more" if len(objects) > 20 else "")
+        what = f"{name} {listed}{where}" if not (selector or every) else f"{len(objects)} {name}{where} ({('selector ' + selector) if selector else 'all'}: {listed})"
+        single = objects[0] if len(objects) == 1 else {}
+        return {
+            "action_name": f"Delete {what}",
+            "before": {"objects": [{"name": o["name"], "namespace": o.get("namespace"), "uid": o["uid"]} for o in objects[:60]]},
+            "after": {"objects": "deleted"},
+            "risks": risks,
+            "notes": notes,
+            "touches_secrets": name == "Secret" and not kind["group"],
+            "touches_agent_itself": any(manages_agent(name, o) for o in objects),
+            "gitops": {"labels": single.get("labels") or {}, "annotations": single.get("annotations") or {},
+                       "nothing_to_persist": "Nothing to persist in Git from here: if Git keeps these objects, remove them there too, or the next reconcile creates them again."},
+        }
+
+    def in_place(self, ops, observed):
+        # A delete leaves no field owner to read: gone, terminating or made again under a new uid counts as in place.
+        return all(
+            (now.get("count") == 0) if "count" in now else (not now.get("exists") or now.get("deleting") or now.get("uid") != _approved_uid(op))
+            for op, now in zip(ops, observed)
+        )
+
+    async def check(self, ctx, sealed, verification, deadline):
+        return await ctx.tool("wait_deleted")(sealed["operations"], max(0.0, deadline - time.monotonic()), sealed.get("snapshot"))
+
+
+def _approved_uid(op: dict) -> str | None:
+    return ((op.get("options") or {}).get("preconditions") or {}).get("uid")

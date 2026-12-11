@@ -386,6 +386,22 @@ def _matches_selector(labels: dict, selector: str | None) -> bool:
     return True
 
 
+def _pointer(obj, path: str | None):
+    """The value at a JSON pointer, or None when there is none."""
+    node = obj
+    for part in [p.replace("~1", "/").replace("~0", "~") for p in str(path or "").split("/")[1:]]:
+        if isinstance(node, list):
+            try:
+                node = node[int(part)]
+            except (ValueError, IndexError):
+                return None
+        elif isinstance(node, dict):
+            node = node.get(part)
+        else:
+            return None
+    return node
+
+
 def _matches_fields(obj: dict, selector: str | None) -> bool:
     if not selector:
         return True
@@ -430,6 +446,35 @@ class FakeClient:
         # Kinds whose list answers 403 (not granted) or 404 (not served by this cluster).
         self.forbidden: set[str] = set()
         self.not_served: set[str] = set()
+        # The generic verbs: what was sent, what exec/proxy answer, and failures to inject, keyed
+        # by (verb, kind, name) and raised once.
+        self.creates: list[dict] = []
+        self.updates: list[dict] = []
+        self.collection_deletes: list[dict] = []
+        self.execs: list[dict] = []
+        self.exec_results: list[dict] = []
+        self.proxies: list[dict] = []
+        self.proxy_body = "ok"
+        self.secret_reads: list[tuple] = []
+        self.fail_on: dict = {}
+        self.extra_resources: list[dict] = []
+        self.unreadable_secrets: set[str] = set()
+        self.no_dry_run_groups: set[str] = set()
+        self.no_openapi: set[str] = set()
+        self.openapi_calls: list[str] = []
+        self.discovery_calls = 0
+        # When set, a real Job create is followed at once by the Job completing (the typed create_job_from_cronjob).
+        self.auto_complete_jobs = False
+        # (kind, name) of objects a finalizer holds: a real delete marks them Terminating instead of removing them.
+        self.held: set = set()
+        # When set, a real patch that writes a Flux object's reconcile request is handled at once by its "controller":
+        # {(kind, name) or "*": {"ready": "True" | "False" | "Unknown", "message": ...} or None (not handled)}.
+        self.flux_controller: dict | None = None
+        # The two answers of an API server that depend on the value already stored. When set, a write that would
+        # change the data of an object with `immutable: true` answers 422; an unforced apply to a (kind, name) in
+        # `apply_conflicts` answers 409 when it would change a value (another manager owns the fields).
+        self.immutable_enforced = False
+        self.apply_conflicts: set = set()
 
     def _roll_out(self, dep: dict) -> None:
         spec = dep["spec"]
@@ -458,6 +503,47 @@ class FakeClient:
             for status in pod["status"].get("containerStatuses") or []:
                 status["ready"] = True
                 status["state"] = {"running": {}}
+
+    def _roll_out_workload(self, obj: dict, kind: str) -> None:
+        """A StatefulSet's or DaemonSet's controller catches up with its spec at once: every pod updated and ready."""
+        status = obj.setdefault("status", {})
+        status["observedGeneration"] = obj["metadata"].get("generation")
+        if kind == "StatefulSet":
+            n = (obj.get("spec") or {}).get("replicas", 1)
+            revision = f"rev-{obj['metadata'].get('generation')}"
+            status.update(replicas=n, readyReplicas=n, availableReplicas=n, updatedReplicas=n, currentRevision=revision, updateRevision=revision)
+        else:
+            n = status.get("desiredNumberScheduled", 0)
+            status.update(updatedNumberScheduled=n, numberReady=n, numberAvailable=n, currentNumberScheduled=n)
+        template = {c["name"]: c for c in obj["spec"]["template"]["spec"]["containers"]}
+        for pod in self.objects.get("Pod", []):
+            if (pod["metadata"].get("ownerReferences") or [{}])[0].get("name") != obj["metadata"]["name"]:
+                continue
+            for container in pod["spec"]["containers"]:
+                if container["name"] in template:
+                    container["resources"] = copy.deepcopy(template[container["name"]].get("resources") or {})
+
+    def _json_patch(self, kind, name, namespace, body, content_type, dry_run):
+        """A JSON patch (RFC 6902) as the API server applies it: a failed `test` step rejects the whole patch (422)."""
+        from k8s_agent.tools.operations import apply_json_patch
+
+        obj = self._find(kind, name, namespace)
+        if obj is None:
+            raise _not_found(kind, name)
+        self.patches.append({"kind": kind, "name": name, "namespace": namespace, "body": body, "dry_run": dry_run, "content_type": content_type})
+        for step in body:
+            if step.get("op") == "test" and _pointer(obj, step.get("path")) != step.get("value"):
+                raise api_error(422, f"the server rejected our request: test operation for path {step.get('path')!r} failed", "Invalid")
+        merged = apply_json_patch(obj, body)
+        if merged is None:
+            raise api_error(422, "the server rejected our request due to an error in our request", "Invalid")
+        if not dry_run:
+            merged["metadata"]["generation"] = (obj["metadata"].get("generation") or 0) + 1
+            obj.clear()
+            obj.update(merged)
+            if self.auto_rollout and kind == "Deployment":
+                self._roll_out(obj)
+        return copy.deepcopy(merged)
 
     def _find(self, kind, name, namespace):
         for obj in self.objects.get(kind, []):
@@ -492,8 +578,10 @@ class FakeClient:
     async def patch(self, kind, name, namespace, body, content_type, dry_run, subresource=None, field_manager="ari-k8s-agent"):
         """As the API server: `field_manager` (the agent's own unless a test writes as someone else) takes over
         each field this patch changes in `metadata.managedFields`; a field it leaves as it was keeps its owner."""
+        if isinstance(body, list):
+            return self._json_patch(kind, name, namespace, body, content_type, dry_run)
         target_kind = kind
-        # Recorded as before the generic client: a scale-subresource patch is kind "Scale".
+        # A scale-subresource patch is recorded as kind "Scale".
         kind = "Scale" if subresource == "scale" else kind
         obj = self._find(target_kind, name, namespace)
         if obj is None:
@@ -511,6 +599,8 @@ class FakeClient:
             obj.update(merged)
             if self.auto_rollout and target_kind == "Deployment":
                 self._roll_out(obj)
+            if self.auto_rollout and target_kind in ("StatefulSet", "DaemonSet"):
+                self._roll_out_workload(obj, target_kind)
             if self.auto_resize and target_kind == "Pod" and subresource == "resize":
                 self._resize(obj, body)
             if self.auto_expand and target_kind == "PersistentVolumeClaim":
@@ -575,6 +665,329 @@ class FakeClient:
         if isinstance(entry, dict):  # {"previous": ..., "current": ...}
             return entry.get("previous" if previous else "current", "")
         return entry
+
+    # ------------------------------------------------------------ generic, sanitized verbs
+    #
+    # The same store, addressed by `catalog.Kind` (from discovery) or kind name; every answer passes through the
+    # real `client.clean`, so masking and scrubbing are tested end to end.
+
+    def _fail(self, verb, kind, name):
+        exc = self.fail_on.pop((verb, kind, name), None)
+        if exc is not None:
+            raise exc
+
+    def _namespace_exists(self, kind, namespace):
+        if namespace and "Namespace" in self.objects and not self._find("Namespace", namespace, None):
+            raise api_error(404, f'namespaces "{namespace}" not found', "NotFound")
+
+    async def api_resources(self):
+        self.discovery_calls += 1
+        return [dict(r) for r in API_RESOURCES + self.extra_resources]
+
+    async def get_clean(self, kind, name, namespace=None, subresource=None, scrub=()):
+        from k8s_agent.tools import client
+
+        kind = _kind_name(kind)
+        client.object_subresource(subresource)
+        if kind in self.forbidden:
+            raise api_error(403, f"{kind} is forbidden", "Forbidden")
+        obj = self._find(kind, name, namespace)
+        if obj is None:
+            raise _not_found(kind, name)
+        return client.clean(kind, copy.deepcopy(obj), scrub)
+
+    async def list_clean(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=500, scrub=()):
+        from k8s_agent.tools import client
+
+        name = _kind_name(kind)
+        items = await self.list(name, namespace, label_selector, field_selector, max_items=10**6)
+        out = client.Listing(items[:max_items])
+        out.incomplete = len(items) > max_items
+        return client.clean(name, out, scrub)
+
+    async def watch(self, kind, namespace=None, name=None, label_selector=None, field_selector=None, resource_version=None, timeout_seconds=10, max_events=50):
+        items = await self.list_clean(kind, namespace, label_selector, field_selector)
+        events = [{"type": "ADDED", "object": o} for o in items if not name or o["metadata"]["name"] == name]
+        return {"events": events[: max_events or 50], "truncated": False, "timeout_seconds": timeout_seconds or 10}
+
+    async def create(self, kind, namespace, body, dry_run, subresource=None, name=None, field_manager=None, scrub=()):
+        from k8s_agent.tools import client
+
+        kind = _kind_name(kind)
+        client.object_subresource(subresource)
+        self.creates.append({"kind": kind, "namespace": namespace, "name": name, "subresource": subresource, "body": copy.deepcopy(body), "dry_run": dry_run})
+        self._fail("create", kind, name or (body.get("metadata") or {}).get("name"))
+        if subresource:
+            parent = self._find(kind, name, namespace)
+            if parent is None:
+                raise _not_found(kind, name)
+            if subresource == "eviction":
+                wanted = ((body.get("deleteOptions") or {}).get("preconditions") or {}).get("uid")
+                if wanted and wanted != parent["metadata"].get("uid"):
+                    raise api_error(409, "Precondition failed: UID in precondition", "Conflict")
+                if not dry_run:
+                    self.objects[kind].remove(parent)
+                return {"kind": "Status", "status": "Success"}
+            if subresource == "token":
+                return client.clean("TokenRequest", {"kind": "TokenRequest", "status": {"token": f"sa-token-{CANARY}", "expirationTimestamp": iso(-60)}}, scrub)
+            return {"kind": "Status", "status": "Success"}
+        self._namespace_exists(kind, namespace)
+        obj = copy.deepcopy(body)
+        meta = obj.setdefault("metadata", {})
+        if not meta.get("name"):
+            meta["name"] = f"{meta.get('generateName', '')}x7k2p"
+        if self._find(kind, meta["name"], namespace):
+            raise api_error(409, f'{kind} "{meta["name"]}" already exists', "AlreadyExists")
+        meta["uid"] = f"uid-{kind.lower()}-{meta['name']}-new"
+        if "spec" in obj:
+            meta["generation"] = 1
+        if kind == "Secret" and "stringData" in obj:
+            import base64
+
+            data = obj.setdefault("data", {})
+            for key, value in obj.pop("stringData").items():
+                data[key] = base64.b64encode(str(value).encode()).decode()
+        if not dry_run:
+            if self.auto_complete_jobs and kind == "Job":
+                obj["status"] = {"startTime": iso(0), "completionTime": iso(0), "succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]}
+            self.objects.setdefault(kind, []).append(copy.deepcopy(obj))
+        return client.clean(kind, obj, scrub)
+
+    async def update(self, kind, name, namespace, body, dry_run, subresource=None, field_manager=None, scrub=()):
+        from k8s_agent.tools import client
+
+        kind = _kind_name(kind)
+        client.object_subresource(subresource)
+        self.updates.append({"kind": kind, "namespace": namespace, "name": name, "subresource": subresource, "body": copy.deepcopy(body), "dry_run": dry_run})
+        self._fail("update", kind, name)
+        obj = self._find(kind, name, namespace)
+        if obj is None:
+            raise _not_found(kind, name)
+        uid = (body.get("metadata") or {}).get("uid")
+        if uid and uid != obj["metadata"].get("uid"):
+            raise api_error(409, f"Precondition failed: UID in precondition: {uid}", "Conflict")
+        new = copy.deepcopy(body)
+        new["metadata"] = {**{k: v for k, v in obj["metadata"].items() if k in ("uid", "generation", "creationTimestamp")}, **new.get("metadata", {})}
+        if "generation" in obj["metadata"] and new.get("spec") != obj.get("spec"):
+            new["metadata"]["generation"] = obj["metadata"]["generation"] + 1
+        if "status" in obj and subresource != "status":
+            new["status"] = copy.deepcopy(obj["status"])
+        if not dry_run:
+            obj.clear()
+            obj.update(copy.deepcopy(new))
+            if self.auto_rollout and kind == "Deployment":
+                self._roll_out(obj)
+        return client.clean(kind, new, scrub)
+
+    async def patch_clean(self, kind, name, namespace, body, content_type, dry_run, subresource=None, field_manager=None, force=None, scrub=()):
+        from k8s_agent.tools import client
+
+        kind = _kind_name(kind)
+        client.object_subresource(subresource)
+        self.patches.append({"kind": kind, "name": name, "namespace": namespace, "body": copy.deepcopy(body), "dry_run": dry_run,
+                             "content_type": content_type, "subresource": subresource, "force": force, "field_manager": field_manager})
+        self._fail("patch", kind, name)
+        obj = self._find(kind, name, namespace)
+        if obj is None:
+            if "apply-patch" not in content_type:
+                raise _not_found(kind, name)
+            return await self.create(kind, namespace, body, dry_run, scrub=scrub)
+        if "json-patch" in content_type:
+            merged = copy.deepcopy(obj)
+            for step in body:
+                keys = [k.replace("~1", "/").replace("~0", "~") for k in step["path"].split("/")[1:]]
+                parent = merged
+                for key in keys[:-1]:
+                    parent = parent[int(key)] if isinstance(parent, list) else parent.setdefault(key, {})
+                last = keys[-1]
+                if step["op"] == "test":
+                    if (parent[int(last)] if isinstance(parent, list) else parent.get(last)) != step.get("value"):
+                        raise api_error(409 if step["path"] == "/metadata/uid" else 422, f"the JSON patch test of {step['path']} failed", "Invalid")
+                elif step["op"] == "remove":
+                    parent.pop(int(last) if isinstance(parent, list) else last)
+                elif isinstance(parent, list):
+                    parent.insert(int(last), step["value"]) if step["op"] == "add" and last != "-" else (parent.append(step["value"]) if last == "-" else parent.__setitem__(int(last), step["value"]))
+                else:
+                    parent[last] = copy.deepcopy(step["value"])
+        else:
+            uid = (body.get("metadata") or {}).get("uid")
+            if uid and uid != obj["metadata"].get("uid"):
+                raise api_error(422, f'{kind} "{name}" is invalid: metadata.uid: Invalid value: "{uid}": field is immutable', "Invalid")
+            merged = _deep_merge(obj, body, strategic="strategic" in content_type)
+            _drop_nulls(merged)
+        if kind == "Secret" and "stringData" in merged:
+            import base64
+
+            for key, value in merged.pop("stringData").items():
+                merged.setdefault("data", {})[key] = base64.b64encode(str(value).encode()).decode()
+        if "generation" in obj["metadata"] and merged.get("spec") != obj.get("spec"):
+            merged["metadata"]["generation"] = obj["metadata"]["generation"] + 1
+        changed = any(merged.get(k) != obj.get(k) for k in ("data", "binaryData"))
+        if self.immutable_enforced and obj.get("immutable") is True and changed:
+            raise api_error(422, f'{kind} "{name}" is invalid: data: Forbidden: field is immutable when `immutable` is set', "Invalid")
+        if "apply-patch" in content_type and force is not True and (kind, name) in self.apply_conflicts and changed:
+            raise api_error(409, 'Apply failed with 1 conflict: conflict with "helm" using v1: .data', "Conflict")
+        if not dry_run:
+            obj.clear()
+            obj.update(copy.deepcopy(merged))
+            if self.auto_rollout and kind == "Deployment":
+                self._roll_out(obj)
+            if self.flux_controller is not None and kind in FLUX_KIND_NAMES:
+                self._handle_flux_request(kind, obj)
+            if self.auto_rollout and kind == "StatefulSet":
+                replicas = obj["spec"].get("replicas", 1)
+                obj["status"].update(observedGeneration=obj["metadata"]["generation"], replicas=replicas, readyReplicas=replicas, updatedReplicas=replicas)
+        if subresource == "scale":
+            return {"kind": "Scale", "metadata": {"name": name, "namespace": namespace}, "spec": {"replicas": merged["spec"].get("replicas")}}
+        return client.clean(kind, merged, scrub)
+
+    def _handle_flux_request(self, kind: str, obj: dict) -> None:
+        """What a Flux controller does with a reconcile request: records it handled, for the current generation,
+        with the Ready condition configured for this object (`flux_controller`)."""
+        token = (obj["metadata"].get("annotations") or {}).get("reconcile.fluxcd.io/requestedAt")
+        outcome = self.flux_controller.get((kind, obj["metadata"]["name"]), self.flux_controller.get("*", {"ready": "True"}))
+        if not token or outcome is None or obj.get("spec", {}).get("suspend"):
+            return
+        generation = obj["metadata"].get("generation") or 1
+        status = obj.setdefault("status", {})
+        status.update(lastHandledReconcileAt=token, observedGeneration=generation)
+        status["conditions"] = [flux_condition("Ready", outcome["ready"], outcome.get("message", "Applied revision"), generation)]
+
+    async def delete_clean(self, kind, name, namespace, dry_run, options=None, scrub=()):
+        from k8s_agent.tools import client
+
+        kind = _kind_name(kind)
+        self._fail("delete", kind, name)
+        obj = self._find(kind, name, namespace)
+        if obj is None:
+            raise _not_found(kind, name)
+        preconditions = (options or {}).get("preconditions")
+        if preconditions and preconditions.get("uid") and preconditions["uid"] != obj["metadata"].get("uid"):
+            raise api_error(409, f"Precondition failed: UID in precondition: {preconditions['uid']}, UID in object meta: {obj['metadata'].get('uid')}", "Conflict")
+        self.deletes.append({"kind": kind, "name": name, "namespace": namespace, "dry_run": dry_run, "preconditions": preconditions, "options": copy.deepcopy(options or {})})
+        if not dry_run and (kind, name) in self.held:
+            obj["metadata"]["deletionTimestamp"] = iso(0)
+        elif not dry_run:
+            self.objects[kind].remove(obj)
+        return client.clean(kind, {**copy.deepcopy(obj), "metadata": {**obj["metadata"], "deletionTimestamp": iso(0)}}, scrub)
+
+    async def delete_collection(self, kind, namespace, dry_run, label_selector=None, field_selector=None, options=None, scrub=()):
+        from k8s_agent.tools import client
+
+        kind = _kind_name(kind)
+        self._fail("deletecollection", kind, None)
+        matched = [
+            o for o in self.objects.get(kind, [])
+            if (not namespace or o["metadata"].get("namespace") == namespace)
+            and _matches_selector(o["metadata"].get("labels") or {}, label_selector) and _matches_fields(o, field_selector)
+        ]
+        self.collection_deletes.append({"kind": kind, "namespace": namespace, "dry_run": dry_run, "label_selector": label_selector,
+                                        "field_selector": field_selector, "options": copy.deepcopy(options or {})})
+        if not dry_run:
+            for o in matched:
+                self.objects[kind].remove(o)
+        return client.clean(kind, {"kind": f"{kind}List", "metadata": {}, "items": copy.deepcopy(matched)}, scrub)
+
+    async def pod_logs(self, namespace, pod, container=None, previous=False, tail_lines=200, limit_bytes=64000, since_seconds=None, timestamps=False, scrub=()):
+        from k8s_agent.tools import client
+
+        self.log_calls.append({"pod": pod, "container": container, "previous": previous, "tail_lines": tail_lines, "since_seconds": since_seconds})
+        entry = self.logs.get(pod, "")
+        if isinstance(entry, dict):
+            entry = entry.get("previous" if previous else "current", "")
+        return client.clean_text(entry, scrub)
+
+    async def exec(self, namespace, pod, command, container=None, stdin=None, timeout_seconds=30, max_output_bytes=64000, scrub=()):
+        from k8s_agent.tools import client
+
+        self.execs.append({"mode": "exec", "namespace": namespace, "pod": pod, "command": list(command), "container": container, "stdin": stdin})
+        self._fail("exec", "Pod", pod)
+        if self._find("Pod", pod, namespace) is None:
+            raise _not_found("Pod", pod)
+        raw = self.exec_results.pop(0) if self.exec_results else {"stdout": "", "stderr": "", "exit_code": 0}
+        return {"exit_code": raw.get("exit_code", 0), "truncated": False, "timed_out": bool(raw.get("timed_out")), "timeout_seconds": timeout_seconds or 30,
+                "stdout": client.clean_text(raw.get("stdout", ""), scrub), "stderr": client.clean_text(raw.get("stderr", ""), scrub)}
+
+    async def attach(self, namespace, pod, container=None, stdin=None, timeout_seconds=30, max_output_bytes=64000, scrub=()):
+        out = await self.exec(namespace, pod, ["<attach>"], container, stdin, timeout_seconds, max_output_bytes, scrub)
+        self.execs[-1]["mode"] = "attach"
+        return out
+
+    async def proxy(self, kind, name, namespace=None, path=None, method="GET", query=None, body=None, port=None, scheme=None, max_bytes=64000, scrub=()):
+        from k8s_agent.tools import client
+
+        self.proxies.append({"kind": _kind_name(kind), "name": name, "namespace": namespace, "path": path, "method": method, "query": query, "port": port, "body": body})
+        return {"body": client.clean_text(self.proxy_body, scrub, log=False), "truncated": False}
+
+    async def raw_get(self, path, query=None, max_bytes=64000):
+        from k8s_agent.tools import client
+
+        client.raw_path(path)
+        if path.strip("/") == "version":
+            return {"json": await self.server_version(), "truncated": False}
+        return {"text": client.clean_text(f"# metrics\napiserver_requests 1\ntoken={CANARY}\n", log=False), "truncated": False}
+
+    async def pod_secret_values(self, namespace, pod):
+        from k8s_agent.tools import client
+
+        obj = self._find("Pod", pod, namespace)
+        values, complete = [], True
+        for name, keys in client.pod_secret_refs((obj or {}).get("spec") or {}).items():
+            if name in self.unreadable_secrets:
+                complete = False
+                continue
+            secret = self._find("Secret", name, namespace)
+            values += client.secret_texts((secret or {}).get("data") or {}, keys)
+        if obj is None:
+            # A pod that is gone could have read any Secret of its namespace: all of them must be readable.
+            complete = not any(s["metadata"].get("namespace") == namespace and s["metadata"]["name"] in self.unreadable_secrets for s in self.objects.get("Secret", []))
+        return list(dict.fromkeys(values + await self.namespace_secret_values(namespace))), complete
+
+    async def namespace_secret_values(self, namespace):
+        from k8s_agent.tools import client
+
+        values = []
+        for secret in self.objects.get("Secret", []):
+            if secret["metadata"].get("namespace") == namespace and secret["metadata"]["name"] not in self.unreadable_secrets:
+                values += client.namespace_secret_texts(secret)
+        return values
+
+    async def openapi_document(self, group_version):
+        """An OpenAPI v3 document that declares dryRun on every write of the group's resources, unless the group is
+        in `no_dry_run_groups` (an aggregated API that does not implement it) or `no_openapi` (unreadable)."""
+        group = group_version.split("/")[1] if group_version.startswith("apis/") else ""
+        if group in self.no_openapi:
+            raise ValueError(f"the API server publishes no OpenAPI document for {group_version}")
+        self.openapi_calls.append(group_version)
+        params = [] if group in self.no_dry_run_groups else [{"name": "dryRun", "in": "query"}]
+        paths = {}
+        for r in API_RESOURCES + self.extra_resources:
+            if r["group"] != group:
+                continue
+            base = f"/{group_version}" + ("/namespaces/{namespace}" if r["namespaced"] else "") + f"/{r['plural']}"
+            paths[base] = {"post": {"parameters": params}, "delete": {"parameters": params}}
+            paths[base + "/{name}"] = {"put": {"parameters": params}, "patch": {"parameters": params}, "delete": {"parameters": params}}
+        return {"paths": paths}
+
+    async def csr_request(self, name):
+        import base64
+
+        obj = self._find("CertificateSigningRequest", name, None)
+        if obj is None:
+            raise _not_found("CertificateSigningRequest", name)
+        return base64.b64decode(obj["spec"]["request"]).decode("utf-8")
+
+    async def secret_value(self, namespace, name, key):
+        import base64
+
+        self.secret_reads.append((namespace, name, key))
+        obj = self._find("Secret", name, namespace)
+        if obj is None:
+            raise _not_found("Secret", name)
+        if key not in (obj.get("data") or {}):
+            raise KeyError(f"Secret {namespace}/{name} has no key {key!r}")
+        return base64.b64decode(obj["data"][key]).decode()
+
 
 
 def replicaset(deployment="checkout", revision=1, image="registry.example/checkout:1.1", template_hash="5c8d7f6b4", namespace="shop", replicas=0):
@@ -739,3 +1152,94 @@ def pvc(name, namespace="shop", size="10Gi", requested=None, storage_class="gp3"
 
 def storageclass(name="gp3", expansion=True, provisioner="ebs.csi.aws.com"):
     return {"kind": "StorageClass", "metadata": {"name": name, "annotations": {}}, "provisioner": provisioner, "allowVolumeExpansion": expansion}
+
+
+def _kind_name(kind) -> str:
+    return kind if isinstance(kind, str) else kind.name
+
+
+def _drop_nulls(obj) -> None:
+    """A merge patch's null removes the key."""
+    if isinstance(obj, dict):
+        for key in [k for k, v in obj.items() if v is None]:
+            del obj[key]
+        for value in obj.values():
+            _drop_nulls(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            _drop_nulls(value)
+
+
+_ALL_VERBS = ["create", "delete", "deletecollection", "get", "list", "patch", "update", "watch"]
+
+
+def api_resource(group, version, plural, kind, namespaced=True, subresources=(), short_names=(), verbs=None, preferred=True):
+    """One discovery entry, in the shape `Kube.api_resources` returns."""
+    return {
+        "group": group, "version": version, "preferred": preferred, "plural": plural, "kind": kind, "singular": kind.lower(),
+        "short_names": list(short_names), "namespaced": namespaced, "verbs": list(verbs or _ALL_VERBS),
+        "subresources": {s: ["get", "patch", "update"] if s in ("status", "scale", "resize", "approval") else ["create", "get"] for s in subresources},
+    }
+
+
+API_RESOURCES = [
+    api_resource("", "v1", "pods", "Pod", subresources=("log", "exec", "attach", "proxy", "eviction", "binding", "status", "resize", "ephemeralcontainers"), short_names=("po",)),
+    api_resource("", "v1", "services", "Service", subresources=("proxy", "status"), short_names=("svc",)),
+    api_resource("", "v1", "nodes", "Node", namespaced=False, subresources=("proxy", "status"), short_names=("no",)),
+    api_resource("", "v1", "namespaces", "Namespace", namespaced=False, subresources=("status", "finalize"), short_names=("ns",)),
+    api_resource("", "v1", "configmaps", "ConfigMap", short_names=("cm",)),
+    api_resource("", "v1", "secrets", "Secret"),
+    api_resource("", "v1", "serviceaccounts", "ServiceAccount", subresources=("token",), short_names=("sa",)),
+    api_resource("", "v1", "persistentvolumeclaims", "PersistentVolumeClaim", subresources=("status",), short_names=("pvc",)),
+    api_resource("", "v1", "persistentvolumes", "PersistentVolume", namespaced=False, short_names=("pv",)),
+    api_resource("", "v1", "events", "Event", short_names=("ev",)),
+    api_resource("events.k8s.io", "v1", "events", "Event", short_names=("ev",)),
+    api_resource("apps", "v1", "deployments", "Deployment", subresources=("scale", "status"), short_names=("deploy",)),
+    api_resource("apps", "v1", "statefulsets", "StatefulSet", subresources=("scale", "status"), short_names=("sts",)),
+    api_resource("apps", "v1", "daemonsets", "DaemonSet", subresources=("status",), short_names=("ds",)),
+    api_resource("apps", "v1", "replicasets", "ReplicaSet", subresources=("scale", "status"), short_names=("rs",)),
+    api_resource("batch", "v1", "cronjobs", "CronJob", subresources=("status",), short_names=("cj",)),
+    api_resource("batch", "v1", "jobs", "Job", subresources=("status",)),
+    api_resource("rbac.authorization.k8s.io", "v1", "roles", "Role"),
+    api_resource("rbac.authorization.k8s.io", "v1", "rolebindings", "RoleBinding"),
+    api_resource("rbac.authorization.k8s.io", "v1", "clusterroles", "ClusterRole", namespaced=False),
+    api_resource("rbac.authorization.k8s.io", "v1", "clusterrolebindings", "ClusterRoleBinding", namespaced=False),
+    api_resource("apiextensions.k8s.io", "v1", "customresourcedefinitions", "CustomResourceDefinition", namespaced=False, subresources=("status",), short_names=("crd", "crds")),
+    api_resource("certificates.k8s.io", "v1", "certificatesigningrequests", "CertificateSigningRequest", namespaced=False, subresources=("approval", "status"), short_names=("csr",)),
+    api_resource("autoscaling", "v2", "horizontalpodautoscalers", "HorizontalPodAutoscaler", subresources=("status",), short_names=("hpa",)),
+    api_resource("autoscaling", "v1", "horizontalpodautoscalers", "HorizontalPodAutoscaler", subresources=("status",), short_names=("hpa",), preferred=False),
+    api_resource("keda.sh", "v1alpha1", "scaledobjects", "ScaledObject", subresources=("status",), short_names=("so",)),
+    api_resource("cert-manager.io", "v1", "certificates", "Certificate", subresources=("status",), short_names=("cert",)),
+    api_resource("metrics.k8s.io", "v1beta1", "pods", "PodMetrics", verbs=["get", "list"]),
+]
+
+
+# ---------------------------------------------------------------- Flux objects at the versions a cluster serves
+
+
+FLUX_KIND_NAMES = ("HelmRelease", "Kustomization", "GitRepository", "HelmRepository", "HelmChart", "OCIRepository", "Bucket")
+FLUX_API_RESOURCES = [
+    api_resource("helm.toolkit.fluxcd.io", "v2", "helmreleases", "HelmRelease", subresources=("status",), short_names=("hr",)),
+    api_resource("kustomize.toolkit.fluxcd.io", "v1", "kustomizations", "Kustomization", subresources=("status",), short_names=("ks",)),
+    api_resource("source.toolkit.fluxcd.io", "v1", "gitrepositories", "GitRepository", subresources=("status",), short_names=("gitrepo",)),
+    api_resource("source.toolkit.fluxcd.io", "v1", "helmrepositories", "HelmRepository", subresources=("status",), short_names=("helmrepo",)),
+    api_resource("source.toolkit.fluxcd.io", "v1", "helmcharts", "HelmChart", subresources=("status",), short_names=("hc",)),
+    api_resource("source.toolkit.fluxcd.io", "v1", "ocirepositories", "OCIRepository", subresources=("status",), short_names=("ocirepo",)),
+    api_resource("source.toolkit.fluxcd.io", "v1", "buckets", "Bucket", subresources=("status",)),
+]
+
+
+def flux_condition(type_, status, message="", observed_generation=1):
+    return {"type": type_, "status": status, "reason": {"True": "ReconciliationSucceeded", "False": "ReconciliationFailed"}.get(status, "Progressing"),
+            "message": message, "observedGeneration": observed_generation, "lastTransitionTime": iso(5)}
+
+
+def flux_object(kind, name, namespace="flux-apps", spec=None, status=None, labels=None):
+    """A Flux object with a uid, generation 1 and a status as its controller leaves it after a successful reconcile."""
+    return {
+        "metadata": {"name": name, "namespace": namespace, "uid": f"uid-{kind.lower()}-{name}", "generation": 1,
+                     "labels": dict(labels or {}), "annotations": {}},
+        "spec": dict(spec or {}),
+        "status": {"observedGeneration": 1, "lastHandledReconcileAt": "2026-12-01T00:00:00Z",
+                   "conditions": [flux_condition("Ready", "True", "Applied revision: main@sha1:1111")], **(status or {})},
+    }

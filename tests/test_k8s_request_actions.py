@@ -1,0 +1,1263 @@
+"""The request-level typed actions: `delete` (any kind), the `create_*` generators and `certificate_approve` /
+`certificate_deny`, routed by `actions/request_level.py` when no workload-level typed action takes the request.
+
+Each: the route (a gate-passing request reaches the spec, negations and reported speech do not, "other" goes generic),
+a proposal with its guardrail metadata and per-kind risks, every refusal, real drift refused at approval, apply and
+verification on the fake cluster, write errors and retries, and a planted canary (fx.CANARY, in a Secret, a pod's
+args and a token the fake issues) that appears in no proposal, result, prompt or error.
+"""
+
+import asyncio
+import base64
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("kubernetes")
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import k8s_fixtures as fx  # noqa: E402
+from test_k8s_capabilities import ScriptedLLM, _change, _ctx, _resolved  # noqa: E402
+
+from common.capabilities_base import StepRefused  # noqa: E402
+from k8s_agent.actions import certificate, kube_operations, request_level  # noqa: E402
+from k8s_agent.capabilities import apply_approved_change, propose_change  # noqa: E402
+from k8s_agent.tools import kube_read, operations, read, rollout, sealing, typed_objects, write  # noqa: E402
+
+KEY = "test-sealing-key-0123456789-abcdefghij"  # gitleaks:allow
+NOTHING = {"find_workload": {"resolution": None, "candidates": []}}
+LITERAL = "Lit3ral-Pa55-x9"
+
+
+def _ns(name, finalizers=None):
+    meta = {"name": name, "uid": f"uid-ns-{name}"}
+    obj = {"kind": "Namespace", "metadata": meta, "spec": {"finalizers": ["kubernetes"]}, "status": {"phase": "Active"}}
+    if finalizers:
+        meta["finalizers"] = finalizers
+    return obj
+
+
+def _cm(name, namespace="shop", labels=None, data=None):
+    return {"kind": "ConfigMap", "metadata": {"name": name, "namespace": namespace, "uid": f"uid-cm-{name}", "labels": labels or {}}, "data": data or {"mode": "a"}}
+
+
+def _secret(name, values, namespace="shop"):
+    data = {k: base64.b64encode(v.encode()).decode() for k, v in values.items()}
+    return {"kind": "Secret", "type": "Opaque", "metadata": {"name": name, "namespace": namespace, "uid": f"uid-secret-{name}"}, "data": data}
+
+
+def _csr(name, cn, orgs=(), signer="kubernetes.io/kube-apiserver-client", conditions=None, username="jane"):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn), *(x509.NameAttribute(NameOID.ORGANIZATION_NAME, o) for o in orgs)])
+    pem = x509.CertificateSigningRequestBuilder().subject_name(subject).sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+    return {
+        "kind": "CertificateSigningRequest",
+        "metadata": {"name": name, "uid": f"uid-csr-{name}"},
+        "spec": {"request": base64.b64encode(pem).decode(), "signerName": signer, "usages": ["client auth"], "username": username, "groups": ["system:authenticated"]},
+        "status": {"conditions": conditions or []},
+    }
+
+
+def _crb(name, role, groups=()):
+    return {"kind": "ClusterRoleBinding", "metadata": {"name": name, "uid": f"uid-crb-{name}"},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": role},
+            "subjects": [{"kind": "Group", "apiGroup": "rbac.authorization.k8s.io", "name": g} for g in groups]}
+
+
+EXTRA = [
+    fx.api_resource("example.io", "v1", "widgets", "Widget"),
+    fx.api_resource("storage.k8s.io", "v1", "storageclasses", "StorageClass", namespaced=False, short_names=("sc",)),
+    fx.api_resource("scheduling.k8s.io", "v1", "priorityclasses", "PriorityClass", namespaced=False, short_names=("pc",)),
+    fx.api_resource("", "v1", "resourcequotas", "ResourceQuota", short_names=("quota",)),
+    fx.api_resource("policy", "v1", "poddisruptionbudgets", "PodDisruptionBudget", short_names=("pdb",)),
+    fx.api_resource("networking.k8s.io", "v1", "ingresses", "Ingress", short_names=("ing",)),
+    fx.api_resource("admissionregistration.k8s.io", "v1", "validatingwebhookconfigurations", "ValidatingWebhookConfiguration", namespaced=False),
+]
+
+
+@pytest.fixture
+def cluster(monkeypatch):
+    bare = fx.pod("debug")
+    bare["metadata"].pop("ownerReferences", None)
+    pv = {"kind": "PersistentVolume", "metadata": {"name": "pv-1", "uid": "uid-pv-1"},
+          "spec": {"persistentVolumeReclaimPolicy": "Delete", "claimRef": {"namespace": "shop", "name": "data"}, "capacity": {"storage": "10Gi"}},
+          "status": {"phase": "Bound"}}
+    claim = fx.pvc("data")
+    claim["spec"]["volumeName"] = "pv-1"
+    crd = {"kind": "CustomResourceDefinition", "metadata": {"name": "widgets.example.io", "uid": "uid-crd-widgets"},
+           "spec": {"group": "example.io", "scope": "Namespaced", "names": {"kind": "Widget", "plural": "widgets"},
+                    "versions": [{"name": "v1", "served": True, "storage": True}]}}
+    fake = fx.FakeClient(
+        {
+            "Namespace": [_ns("shop"), _ns("team-a"), _ns("ari")],
+            "Deployment": [fx.deployment("checkout")],
+            "ReplicaSet": [fx.replicaset("checkout", 3, template_hash=fx.TEMPLATE_HASH, replicas=2)],
+            "Pod": [fx.pod("checkout-1"), fx.pod("checkout-2"), bare, fx.job_pod("report-1-abcde", "report-1"), fx.pod("team-a-1", namespace="team-a")],
+            "ConfigMap": [_cm("app-config"), _cm("flags-1", labels={"app": "x"}), _cm("flags-2", labels={"app": "x"}), _cm("team-cm", namespace="team-a")],
+            "Secret": [_secret("db-creds", {"password": fx.CANARY}), _secret("team-secret", {"k": fx.CANARY}, namespace="team-a")],
+            "ServiceAccount": [{"kind": "ServiceAccount", "metadata": {"name": "builder", "namespace": "shop", "uid": "uid-sa-builder"}}],
+            "PersistentVolumeClaim": [claim],
+            "PersistentVolume": [pv],
+            "CustomResourceDefinition": [crd],
+            "Widget": [{"kind": "Widget", "metadata": {"name": f"w{i}", "namespace": ns, "uid": f"uid-w{i}"}} for i, ns in enumerate(("shop", "shop", "team-a"))],
+            "ClusterRole": [{"kind": "ClusterRole", "metadata": {"name": "wide", "uid": "uid-cr-wide"}, "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]},
+                            {"kind": "ClusterRole", "metadata": {"name": "view", "uid": "uid-cr-view"}, "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]}],
+            "ClusterRoleBinding": [_crb("admins", "cluster-admin", ["ops-admins"]), _crb("wide-binding", "wide", ["devs"])],
+            "RoleBinding": [],
+            "Role": [],
+            "CertificateSigningRequest": [_csr("csr-plain", "jane"), _csr("csr-masters", "eve", ["system:masters"]),
+                                          _csr("csr-ops", "bob", ["ops-admins"]), _csr("csr-system", "system:kube-scheduler"),
+                                          _csr("csr-done", "amy", conditions=[{"type": "Approved", "status": "True"}])],
+        },
+    )
+    fake.extra_resources = list(EXTRA)
+    fake.auto_rollout = True
+    for pod in fake.objects["Pod"]:
+        pod["spec"]["containers"][0].setdefault("args", ["--token", fx.CANARY])
+        for owner in pod["metadata"].get("ownerReferences") or []:
+            owner["controller"] = True
+    for module in (read, write, kube_read, typed_objects):
+        monkeypatch.setattr(module, "get_client", lambda: fake)
+    monkeypatch.setattr(rollout, "POLL_SECONDS", 0)
+    monkeypatch.setattr(rollout, "STABILITY_SECONDS", 0)
+    monkeypatch.setattr(typed_objects, "POLL_SECONDS", 0)
+    monkeypatch.setattr(certificate, "ISSUE_WAIT_SECONDS", 0)
+    monkeypatch.setenv(sealing.KEY_ENV, KEY)
+    monkeypatch.setenv(operations.SELF_NAMESPACE_ENV, "ari")
+    monkeypatch.setenv(operations.SELF_NAMES_ENV, "ari-k8s-agent")
+    return fake
+
+
+def _no_canary(*things):
+    for thing in things:
+        text = json.dumps(thing, default=str)
+        assert fx.CANARY not in text and base64.b64encode(fx.CANARY.encode()).decode() not in text, "a planted secret value leaked"
+
+
+async def _propose(prompt, *responses, results=NOTHING, options=None):
+    llm = ScriptedLLM(*responses)
+    result = await propose_change.run(_ctx("propose_change", prompt, results=results, llm=llm, options=options))
+    _no_canary(result, *llm.prompts)
+    return result, llm
+
+
+async def _pending(prompt, action, results=NOTHING, **params):
+    result, llm = await _propose(prompt, _change(action=action, params=params), results=results)
+    assert "pending_action" in result, result
+    return fx.a2a_round_trip(result["pending_action"]), llm
+
+
+async def _apply(pa, attempt=1):
+    result = await asyncio.wait_for(
+        apply_approved_change.run(_ctx("apply_approved_change", "ok", params=pa, confirmed=True, attempt=attempt)), timeout=30
+    )
+    _no_canary(result)
+    return result["action_result"]
+
+
+async def _refused_at_apply(pa, match, attempt=1):
+    with pytest.raises(StepRefused, match=match) as caught:
+        await asyncio.wait_for(apply_approved_change.run(_ctx("apply_approved_change", "ok", params=pa, confirmed=True, attempt=attempt)), timeout=30)
+    _no_canary(str(caught.value))
+
+
+def _real(records):
+    return [r for r in records if not r["dry_run"]]
+
+
+def _has(cluster, kind, name):
+    return any(o["metadata"]["name"] == name for o in cluster.objects.get(kind, []))
+
+
+def _obj(cluster, kind, name):
+    return next(o for o in cluster.objects.get(kind, []) if o["metadata"]["name"] == name)
+
+
+def _guardrail(pa, categories, reversible, tier=None, secrets=False):
+    assert pa["kubernetes_change"] is True and pa["categories"] == categories and pa["reversible"] is reversible
+    assert pa["touches_secrets"] is secrets and isinstance(pa["touches_agent_itself"], bool)
+    assert pa["targets"] and all({"apiVersion", "kind", "namespace", "name"} <= set(t) for t in pa["targets"])
+    assert pa["operations_display"] and pa["dry_run"] and pa["created_at"]
+    if tier:
+        assert pa["risk_tier"] == tier, pa["risks"]
+
+
+def _risk(pa, level, text):
+    assert any(r["level"] == level and text in r["message"] for r in pa["risks"]), pa["risks"]
+
+
+# ---------------------------------------------------------------- the route
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_asks_for_a_delete_reaches_the_typed_spec(cluster):
+    pa, llm = await _pending("delete configmap app-config in namespace shop", "delete", kind="configmap", names=["app-config"], namespace="shop")
+    assert pa["action"] == "delete" and len(llm.prompts) == 1 and "- delete:" in llm.prompts[0] and "- create_" not in llm.prompts[0]
+    _guardrail(pa, ["delete:ConfigMap"], False, tier="high")
+    assert pa["targets"] == [{"apiVersion": "v1", "kind": "ConfigMap", "namespace": "shop", "name": "app-config"}]
+
+
+@pytest.mark.parametrize("prompt", [
+    "remove label app from pod checkout-1 in namespace shop",
+    "remove env var FOO from deployment web",
+    "remove the taint dedicated from node node-a",
+    "remove user alice from rolebinding viewers in shop",
+])
+def test_a_removal_inside_an_object_is_not_a_delete(prompt):
+    assert "delete" not in [s.name for s in request_level.offered(prompt)]
+
+
+@pytest.mark.parametrize("prompt", [
+    "don't delete configmap app-config",
+    "why did the operator delete configmap app-config?",
+    "please do not create namespace team-b",
+    "never approve csr csr-plain",
+])
+@pytest.mark.asyncio
+async def test_negations_and_reported_speech_do_not_reach_the_typed_specs(cluster, prompt):
+    assert request_level.offered(prompt) == []
+    result, llm = await _propose(prompt, 'OPERATIONS_JSON: {"none": true}')
+    assert "refusal" in result and len(llm.prompts) == 1 and "CHANGE_JSON" not in llm.prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_other_sends_the_request_the_generic_way(cluster):
+    op = {"verb": "patch", "kind": "ConfigMap", "namespace": "shop", "name": "app-config", "body": {"data": {"mode": "b"}}}
+    result, llm = await _propose("delete the mode key of configmap app-config", _change(action="other"), "OPERATIONS_JSON: " + json.dumps({"operations": [op]}))
+    assert result["pending_action"]["action"] == "kube_operations" and len(llm.prompts) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_workload_resolved_pod_delete_still_goes_to_delete_pod(cluster):
+    result, llm = await _propose("delete pod checkout-1", _change(action="delete_pod", pod="checkout-1"), results=_resolved("checkout"))
+    assert result["pending_action"]["action"] == "delete_pod" and len(llm.prompts) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_request_level_delete_of_a_workloads_pod_goes_to_delete_pod(cluster):
+    pa, _ = await _pending("delete pod checkout-1 in namespace shop", "delete", kind="pod", names=["checkout-1"], namespace="shop")
+    assert pa["action"] == "delete_pod" and pa["workload"] == "checkout" and pa["pod_uid"]
+
+
+@pytest.mark.asyncio
+async def test_the_extraction_offers_only_the_specs_whose_gate_passes(cluster):
+    _, llm = await _propose("create a service account builder2 in namespace shop", _change(action="none"), 'OPERATIONS_JSON: {"none": true}')
+    offered = [line.split(":")[0][2:] for line in llm.prompts[0].splitlines() if line.startswith("- ")]
+    assert offered == ["create_serviceaccount", "create_service", "other", "none"]
+
+
+# ---------------------------------------------------------------- delete
+
+
+@pytest.mark.asyncio
+async def test_a_namespace_delete_lists_what_goes_with_it_and_waits_until_it_is_gone(cluster):
+    pa, _ = await _pending("delete namespace team-a", "delete", kind="namespace", names=["team-a"])
+    _guardrail(pa, ["delete:Namespace"], False, tier="critical", secrets=False)
+    _risk(pa, "critical", "Everything in namespace team-a is deleted with it: 1 ConfigMap, 1 Pod, 1 Secret, 1 Widget")
+    [dry] = cluster.deletes
+    assert dry["dry_run"] and dry["options"]["preconditions"] == {"uid": "uid-ns-team-a"}
+    cluster.deletes.clear()
+    done = await _apply(pa)
+    [real] = _real(cluster.deletes)
+    assert real["kind"] == "Namespace" and real["options"]["preconditions"] == {"uid": "uid-ns-team-a"}
+    assert done["status"] == "succeeded" and not _has(cluster, "Namespace", "team-a")
+
+
+@pytest.mark.asyncio
+async def test_a_namespace_held_by_a_finalizer_is_reported_with_it(cluster):
+    _obj(cluster, "Namespace", "team-a")["metadata"]["finalizers"] = ["example.io/cleanup"]
+    pa, _ = await _pending("delete namespace team-a", "delete", kind="namespace", names=["team-a"])
+    cluster.held.add(("Namespace", "team-a"))
+    sealed = kube_operations.opened(pa)
+    ops = sealed["operations"]
+    await write.execute_operations(ops, sealed["snapshot"])
+    outcome = await typed_objects.wait_deleted(ops, 0.05)
+    assert outcome["status"] == "in_progress" and "example.io/cleanup" in outcome["detail"]
+    [left] = outcome["left"]
+    assert left["state"] == "terminating" and left["namespace_finalizers"] == ["kubernetes"]
+    # Asked again while it is Terminating: refused as ineffective, with what holds it.
+    result, _ = await _propose("delete namespace team-a", _change(action="delete", params={"kind": "namespace", "names": ["team-a"]}))
+    assert "Already being deleted" in result["refusal"]["reason"] and "example.io/cleanup" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_pvc_whose_volume_is_deleted_with_it_is_critical(cluster):
+    pa, _ = await _pending("delete pvc data in namespace shop", "delete", kind="pvc", names=["data"], namespace="shop")
+    _risk(pa, "critical", "PersistentVolume pv-1, whose reclaimPolicy is Delete: the volume and all data on it are deleted")
+    _obj(cluster, "PersistentVolume", "pv-1")["spec"]["persistentVolumeReclaimPolicy"] = "Retain"
+    pa, _ = await _pending("delete pvc data in namespace shop", "delete", kind="pvc", names=["data"], namespace="shop")
+    _risk(pa, "high", "reclaimPolicy is Retain: the volume and its data are kept")
+    assert not any("reclaimPolicy is Delete" in r["message"] for r in pa["risks"])
+
+
+@pytest.mark.asyncio
+async def test_a_pv_bound_to_a_claim_is_critical(cluster):
+    pa, _ = await _pending("delete pv pv-1", "delete", kind="pv", names=["pv-1"])
+    _guardrail(pa, ["delete:PersistentVolume"], False, tier="critical")
+    _risk(pa, "critical", "bound to claim shop/data")
+    assert pa["targets"][0]["namespace"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_crd_delete_counts_its_custom_resources(cluster):
+    pa, _ = await _pending("delete crd widgets.example.io", "delete", kind="crd", names=["widgets.example.io"])
+    _risk(pa, "critical", "Every Widget (3, in 2 namespace(s)) is deleted with it")
+
+
+@pytest.mark.asyncio
+async def test_rbac_deletes_are_critical_with_who_loses_what(cluster):
+    pa, _ = await _pending("delete clusterrole wide", "delete", kind="clusterrole", names=["wide"])
+    _risk(pa, "critical", "ClusterRoleBinding wide-binding")
+    pa, _ = await _pending("delete clusterrolebinding admins", "delete", kind="clusterrolebinding", names=["admins"])
+    _risk(pa, "critical", "Group ops-admins lose(s) ClusterRole cluster-admin")
+
+
+@pytest.mark.asyncio
+async def test_pods_without_a_workload_are_deleted_here_as_high(cluster):
+    pa, _ = await _pending("delete pod debug in namespace shop", "delete", kind="pod", names=["debug"], namespace="shop")
+    assert pa["action"] == "delete"
+    _risk(pa, "high", "nothing recreates it")
+    pa, _ = await _pending("delete pod report-1-abcde in namespace shop", "delete", kind="pod", names=["report-1-abcde"], namespace="shop")
+    _risk(pa, "high", "Job report-1 controls Pod shop/report-1-abcde and recreates it")
+
+
+@pytest.mark.asyncio
+async def test_a_selector_delete_names_each_object_and_a_large_one_is_a_collection(cluster, monkeypatch):
+    pa, _ = await _pending("delete configmaps app=x in namespace shop", "delete", kind="configmaps", label_selector="app=x", namespace="shop")
+    assert [t["name"] for t in pa["targets"]] == ["flags-1", "flags-2"] and pa["verbs"] == ["delete"]
+    done = await _apply(pa)
+    assert done["status"] == "succeeded" and not _has(cluster, "ConfigMap", "flags-1") and not _has(cluster, "ConfigMap", "flags-2")
+    monkeypatch.setattr(operations, "MAX_OPERATIONS", 1)
+    cluster.objects["ConfigMap"] += [_cm("bulk-1", labels={"app": "y"}), _cm("bulk-2", labels={"app": "y"})]
+    pa, _ = await _pending("delete configmaps app=y in namespace shop", "delete", kind="configmaps", label_selector="app=y", namespace="shop")
+    assert pa["categories"] == ["deletecollection:ConfigMap"] and any("deleted as one collection" in n for n in pa["notes"])
+    cluster.objects["ConfigMap"].append(_cm("bulk-3", labels={"app": "y"}))
+    await _refused_at_apply(pa, "the selector of the ConfigMap delete now also matches bulk-3")
+
+
+@pytest.mark.asyncio
+async def test_propagation_and_grace_period_come_from_the_request_in_the_body(cluster):
+    prompt = "delete configmap app-config in namespace shop with propagation orphan and a grace period of 5 seconds"
+    pa, _ = await _pending(prompt, "delete", kind="configmap", names=["app-config"], namespace="shop", propagation="Orphan",
+                           propagation_quote="propagation orphan", grace_period_seconds=5, grace_period_quote="grace period of 5 seconds")
+    [dry] = cluster.deletes
+    assert dry["options"] == {"propagationPolicy": "Orphan", "gracePeriodSeconds": 5, "preconditions": {"uid": "uid-cm-app-config"}}
+    assert any("Orphan" in n for n in pa["notes"])
+    cluster.deletes.clear()
+    await _apply(pa)
+    [real] = _real(cluster.deletes)
+    assert real["options"]["propagationPolicy"] == "Orphan" and real["options"]["gracePeriodSeconds"] == 5
+
+
+def test_delete_options_go_in_the_body_with_dry_run_never_in_the_query():
+    from k8s_agent.tools.client import Kube
+
+    body = Kube._delete_body(True, {"propagationPolicy": "Foreground", "gracePeriodSeconds": 0, "preconditions": {"uid": "u"}})
+    assert body["dryRun"] == ["All"] and body["propagationPolicy"] == "Foreground" and body["preconditions"] == {"uid": "u"}
+
+
+@pytest.mark.parametrize("prompt,params,reason", [
+    ("delete app-config", {"kind": "configmap", "names": ["app-config"]}, "Which kind of object"),
+    ("delete configmap app-config", {"kind": "configmap", "names": ["app-confi"]}, "not written in the request"),
+    ("delete configmap ghost in namespace shop", {"kind": "configmap", "names": ["ghost"], "namespace": "shop"}, "does not exist"),
+    ("delete configmaps app=none in namespace shop", {"kind": "configmaps", "label_selector": "app=none", "namespace": "shop"}, "No ConfigMap"),
+    ("delete gizmo g1 in namespace shop", {"kind": "gizmo", "names": ["g1"], "namespace": "shop"}, "serves no resource"),
+    ("delete configmap app-config", {"kind": "configmap", "names": ["app-config"]}, "names no namespace"),
+    ("delete configmap app-config in namespace shop", {"kind": "configmap", "names": ["app-config"], "namespace": "shop", "propagation": "Orphan",
+                                                       "propagation_quote": "orphan"}, "propagation policy"),
+    ("delete configmap app-config in namespace shop", {"kind": "configmap", "namespace": "shop"}, "not clear"),
+])
+@pytest.mark.asyncio
+async def test_a_delete_that_is_not_stated_or_has_nothing_to_delete_is_refused(cluster, prompt, params, reason):
+    result, _ = await _propose(prompt, _change(action="delete", params=params))
+    assert reason in result["refusal"]["reason"], result
+    assert not cluster.deletes
+
+
+@pytest.mark.asyncio
+async def test_a_target_made_again_or_already_gone_is_drift(cluster):
+    pa, _ = await _pending("delete configmap app-config in namespace shop", "delete", kind="configmap", names=["app-config"], namespace="shop")
+    _obj(cluster, "ConfigMap", "app-config")["metadata"]["uid"] = "uid-new"
+    await _refused_at_apply(pa, "deleted and created again")
+    cluster.objects["ConfigMap"] = [c for c in cluster.objects["ConfigMap"] if c["metadata"]["name"] != "app-config"]
+    # Gone before this agent sent anything: someone else's delete, never reported as this agent's.
+    await _refused_at_apply(pa, "someone else|no longer exists")
+    assert not _real(cluster.deletes)
+
+
+@pytest.mark.asyncio
+async def test_a_delete_whose_write_fails_is_not_retried_and_a_retry_after_its_own_write_verifies(cluster):
+    pa, _ = await _pending("delete configmap app-config in namespace shop", "delete", kind="configmap", names=["app-config"], namespace="shop")
+    cluster.fail_on[("delete", "ConfigMap", "app-config")] = fx.api_error(503, "etcd unavailable", "ServiceUnavailable")
+    await _refused_at_apply(pa, "not retried|still as it was")
+    assert _has(cluster, "ConfigMap", "app-config")
+    # A lost worker after the delete landed: the retry finds it gone and verifies instead of deleting again. A gone
+    # object does not say who deleted it, so the retry does not claim it as this agent's.
+    cluster.objects["ConfigMap"] = [c for c in cluster.objects["ConfigMap"] if c["metadata"]["name"] != "app-config"]
+    again = await _apply(pa, attempt=2)
+    assert again["status"] == "partially_applied" and "someone else did" in again["verification"]["detail"] and not _real(cluster.deletes)
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_secret_touches_secrets_and_never_shows_it(cluster):
+    pa, _ = await _pending("delete secret db-creds in namespace shop", "delete", kind="secret", names=["db-creds"], namespace="shop")
+    _guardrail(pa, ["delete:Secret"], False, secrets=True)
+    done = await _apply(pa)
+    assert done["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_a_delete_in_the_agents_own_namespace_touches_the_agent_itself(cluster):
+    cluster.objects["ConfigMap"].append(_cm("ari-k8s-agent", namespace="ari"))
+    pa, _ = await _pending("delete configmap ari-k8s-agent in namespace ari", "delete", kind="configmap", names=["ari-k8s-agent"], namespace="ari")
+    assert pa["touches_agent_itself"] is True and pa["risk_tier"] == "critical"
+
+
+# ---------------------------------------------------------------- generators
+
+
+@pytest.mark.asyncio
+async def test_a_secret_from_literal_values_is_sealed_masked_and_created(cluster):
+    prompt = f"kubectl create secret generic api-creds --from-literal=password={LITERAL} -n shop"
+    pa, llm = await _pending(prompt, "create_secret", name="api-creds", namespace="shop", secret_type="generic",
+                             data=[{"key": "password", "value": LITERAL}])
+    _guardrail(pa, ["create:Secret"], True, secrets=True)
+    assert pa["sealed_operations"].startswith("v1.") and "operations" not in pa
+    shown = json.dumps(pa)
+    assert LITERAL not in shown and base64.b64encode(LITERAL.encode()).decode() not in shown and "[SET len<16]" in shown
+    done = await _apply(pa)
+    assert LITERAL not in json.dumps(done) and done["status"] == "succeeded"
+    created = _obj(cluster, "Secret", "api-creds")
+    assert base64.b64decode(created["data"]["password"]).decode() == LITERAL
+
+
+@pytest.mark.asyncio
+async def test_a_secret_from_another_secrets_key_is_read_only_when_it_runs(cluster):
+    prompt = "create secret generic copy in namespace shop with key password from secret db-creds key password"
+    pa, _ = await _pending(prompt, "create_secret", name="copy", namespace="shop", secret_type="generic",
+                           data=[{"key": "password", "from_secret": {"name": "db-creds", "key": "password"}}])
+    assert cluster.secret_reads == [] and "$secretRef" in json.dumps(pa["operations_display"])
+    done = await _apply(pa)
+    assert cluster.secret_reads == [("shop", "db-creds", "password")] and done["status"] == "succeeded"
+    assert base64.b64decode(_obj(cluster, "Secret", "copy")["data"]["password"]).decode() == fx.CANARY
+
+
+@pytest.mark.asyncio
+async def test_tls_and_docker_registry_secrets_are_built_as_kubectl_builds_them(cluster):
+    prompt = "create secret docker-registry regcred --docker-server=registry.example --docker-username=bot --docker-password=" + LITERAL + " -n shop"
+    pa, _ = await _pending(prompt, "create_secret", name="regcred", namespace="shop", secret_type="docker-registry", docker_server="registry.example",
+                           docker_username="bot", docker_password=LITERAL)
+    await _apply(pa)
+    created = _obj(cluster, "Secret", "regcred")
+    config = json.loads(base64.b64decode(created["data"][".dockerconfigjson"]))
+    assert created["type"] == "kubernetes.io/dockerconfigjson" and config["auths"]["registry.example"]["password"] == LITERAL
+    result, _ = await _propose("create secret tls site -n shop with tls.crt from secret db-creds key password",
+                               _change(action="create_secret", params={"name": "site", "namespace": "shop", "secret_type": "tls",
+                                                                        "data": [{"key": "tls.crt", "from_secret": {"name": "db-creds", "key": "password"}}]}))
+    assert "tls.key" in result["refusal"]["reason"]
+
+
+@pytest.mark.parametrize("value", ["[MASKED len<16 hmac=deadbeef]", "[REDACTED]"])
+@pytest.mark.asyncio
+async def test_a_mask_marker_written_back_is_refused(cluster, value):
+    result, _ = await _propose(f"create secret generic back -n shop --from-literal=password={value}",
+                               _change(action="create_secret", params={"name": "back", "namespace": "shop", "data": [{"key": "password", "value": value}]}))
+    assert "masked or redacted" in result["refusal"]["reason"] and not _real(cluster.creates)
+
+
+@pytest.mark.asyncio
+async def test_a_value_not_written_in_the_request_is_refused_without_echoing_it(cluster):
+    result, _ = await _propose("create secret generic api -n shop --from-literal=password=one",
+                               _change(action="create_secret", params={"name": "api", "namespace": "shop", "data": [{"key": "password", "value": "invented-value"}]}))
+    assert "not written in the request" in result["refusal"]["reason"] and "invented-value" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_an_existing_object_is_refused_unless_the_request_asks_to_replace_it(cluster):
+    result, _ = await _propose("create configmap app-config -n shop --from-literal=mode=b",
+                               _change(action="create_configmap", params={"name": "app-config", "namespace": "shop", "data": [{"key": "mode", "value": "b"}]}))
+    assert "already exists" in result["refusal"]["reason"]
+    pa, _ = await _pending("create configmap app-config -n shop with mode=b and replace the existing one", "create_configmap", name="app-config", namespace="shop",
+                           data=[{"key": "mode", "value": "b"}])
+    _guardrail(pa, ["update:ConfigMap"], False, tier="high")
+    _risk(pa, "high", "replaced whole")
+    done = await _apply(pa)
+    assert done["status"] == "succeeded" and _obj(cluster, "ConfigMap", "app-config")["data"] == {"mode": "b"}
+
+
+@pytest.mark.asyncio
+async def test_an_object_created_by_someone_else_meanwhile_refuses_the_approval(cluster):
+    pa, _ = await _pending("create namespace team-b", "create_namespace", name="team-b")
+    _guardrail(pa, ["create:Namespace"], True)
+    cluster.objects["Namespace"].append(_ns("team-b"))
+    await _refused_at_apply(pa, "exists now")
+
+
+@pytest.mark.asyncio
+async def test_namespace_serviceaccount_and_configmap_are_created_and_verified(cluster):
+    for prompt, action, params, kind in [
+        ("create namespace team-b", "create_namespace", {"name": "team-b"}, "Namespace"),
+        ("create serviceaccount deployer -n shop", "create_serviceaccount", {"name": "deployer", "namespace": "shop"}, "ServiceAccount"),
+        ("create configmap flags -n shop --from-literal=beta=on", "create_configmap", {"name": "flags", "namespace": "shop", "data": [{"key": "beta", "value": "on"}]}, "ConfigMap"),
+    ]:
+        pa, _ = await _pending(prompt, action, **params)
+        done = await _apply(pa)
+        assert done["status"] == "succeeded" and _has(cluster, kind, params["name"]), done
+        # A lost worker after its own create: the retry verifies the object instead of creating it again, and does
+        # not claim it (an object does not say who created it).
+        again = await _apply(pa, attempt=2)
+        assert again["status"] == "partially_applied" and "someone else did" in again["verification"]["detail"]
+
+
+@pytest.mark.asyncio
+async def test_without_the_sealing_key_a_generator_is_refused(cluster, monkeypatch):
+    monkeypatch.delenv(sealing.KEY_ENV)
+    result, _ = await _propose("create namespace team-b", _change(action="create_namespace", params={"name": "team-b"}))
+    assert result["refusal"]["sealing_key_missing"] is True
+
+
+@pytest.mark.parametrize("prompt,params,level,text", [
+    ("create clusterrole god --verb=* --resource=*", {"name": "god", "verbs": ["*"], "resources": ["*"]}, "critical", "wildcard"),
+    ("create clusterrole binder --verb=bind,get --resource=clusterroles", {"name": "binder", "verbs": ["bind", "get"], "resources": ["clusterroles"]}, "critical", "bind"),
+    ("create clusterrole reader --verb=get,list --resource=secrets", {"name": "reader", "verbs": ["get", "list"], "resources": ["secrets"]}, "high", "read Secrets"),
+])
+@pytest.mark.asyncio
+async def test_rbac_roles_that_grant_wildcards_or_escalation_are_critical(cluster, prompt, params, level, text):
+    pa, _ = await _pending(prompt, "create_clusterrole", **params)
+    _risk(pa, level, text)
+    assert pa["categories"] == ["create:ClusterRole"]
+
+
+@pytest.mark.asyncio
+async def test_a_role_resolves_each_resources_api_group(cluster):
+    pa, _ = await _pending("create role deployer --verb=get,patch --resource=deployments,pods/log -n shop", "create_role", name="deployer",
+                           namespace="shop", verbs=["get", "patch"], resources=["deployments", "pods/log"])
+    rules = pa["operations_display"][0]["body"]["rules"]
+    assert {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get", "patch"]} in rules
+    assert {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get", "patch"]} in rules
+
+
+@pytest.mark.parametrize("prompt,params,text", [
+    ("create clusterrolebinding root --clusterrole=cluster-admin --user=jane", {"name": "root", "clusterrole": "cluster-admin", "users": ["jane"]}, "cluster-admin"),
+    ("create clusterrolebinding open --clusterrole=view --group=system:authenticated", {"name": "open", "clusterrole": "view", "groups": ["system:authenticated"]}, "everyone"),
+    ("create clusterrolebinding devs2 --clusterrole=wide --group=devs", {"name": "devs2", "clusterrole": "wide", "groups": ["devs"]}, "wildcard"),
+])
+@pytest.mark.asyncio
+async def test_bindings_to_cluster_admin_to_everyone_or_to_a_wildcard_role_are_critical(cluster, prompt, params, text):
+    pa, _ = await _pending(prompt, "create_clusterrolebinding", **params)
+    _risk(pa, "critical", text)
+
+
+@pytest.mark.asyncio
+async def test_a_rolebinding_to_a_missing_role_says_it_grants_nothing_yet(cluster):
+    pa, _ = await _pending("create rolebinding ci --role=builder --serviceaccount=shop:builder -n shop", "create_rolebinding", name="ci", namespace="shop",
+                           role="builder", serviceaccounts=["shop:builder"])
+    assert any("grants nothing until it does" in n for n in pa["notes"])
+    assert pa["operations_display"][0]["body"]["subjects"] == [{"kind": "ServiceAccount", "namespace": "shop", "name": "builder"}]
+
+
+@pytest.mark.asyncio
+async def test_quota_priorityclass_pdb_service_ingress_cronjob_and_job_are_built_from_the_request(cluster):
+    cases = [
+        ("create quota team --hard=pods=10,requests.cpu=4 -n shop", "create_quota",
+         {"name": "team", "namespace": "shop", "hard": [{"resource": "pods", "value": "10"}, {"resource": "requests.cpu", "value": "4"}]}, "medium", "go past these limits"),
+        ("create priorityclass urgent --value=1000 --global-default", "create_priorityclass", {"name": "urgent", "value": 1000, "global_default": True}, "high", "global default"),
+        ("create pdb web --selector=app=web --min-available=1 -n shop", "create_poddisruptionbudget",
+         {"name": "web", "namespace": "shop", "selector": "app=web", "min_available": "1"}, "medium", "Evictions"),
+        ("create service loadbalancer web --tcp=80:8080 -n shop", "create_service", {"name": "web", "namespace": "shop", "service_type": "loadbalancer", "tcp": ["80:8080"]},
+         "high", "outside the cluster"),
+        ('create ingress web --rule="shop.example.com/*=web:80" -n shop', "create_ingress", {"name": "web", "namespace": "shop", "rules": ["shop.example.com/*=web:80"]},
+         "high", "shop.example.com/ -> web"),
+        ('create cronjob nightly --image=busybox:1.36 --schedule="0 2 * * *" -n shop -- date', "create_cronjob",
+         {"name": "nightly", "namespace": "shop", "image": ["busybox:1.36"], "schedule": "0 2 * * *", "command": ["date"]}, "medium", "0 2 * * *"),
+        ("create job once --image=busybox:1.36 -n shop -- date", "create_job", {"name": "once", "namespace": "shop", "image": ["busybox:1.36"], "command": ["date"]}, "medium", "runs as soon"),
+    ]
+    for prompt, action, params, level, text in cases:
+        pa, _ = await _pending(prompt, action, **params)
+        _risk(pa, level, text)
+        done = await _apply(pa)
+        assert done["status"] == "succeeded", (action, done)
+    assert _obj(cluster, "ResourceQuota", "team")["spec"]["hard"] == {"pods": "10", "requests.cpu": "4"}
+    assert _obj(cluster, "Service", "web")["spec"]["ports"][0] == {"name": "80-8080", "port": 80, "targetPort": 8080, "protocol": "TCP"}
+    ingress = _obj(cluster, "Ingress", "web")["spec"]["rules"][0]
+    assert ingress["host"] == "shop.example.com" and ingress["http"]["paths"][0]["pathType"] == "Prefix"
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_is_created_and_its_rollout_verified(cluster):
+    pa, _ = await _pending("create deployment web --image=registry.example/web:2 --replicas=2 -n shop", "create_deployment", name="web", namespace="shop",
+                           image=["registry.example/web:2"], replicas=2)
+    create = cluster.create
+
+    async def create_and_roll_out(kind, namespace, body, dry_run, *args, **kwargs):
+        answer = await create(kind, namespace, body, dry_run, *args, **kwargs)
+        if not dry_run and fx._kind_name(kind) == "Deployment":
+            cluster._roll_out(_obj(cluster, "Deployment", body["metadata"]["name"]))
+        return answer
+
+    cluster.create = create_and_roll_out
+    body = pa["operations_display"][0]["body"]
+    assert body["spec"]["replicas"] == 2 and body["spec"]["template"]["spec"]["containers"] == [{"name": "web", "image": "registry.example/web:2"}]
+    done = await _apply(pa)
+    assert done["status"] == "succeeded" and _obj(cluster, "Deployment", "web")["status"]["readyReplicas"] == 2, done
+
+
+@pytest.mark.asyncio
+async def test_a_job_from_a_cronjob_is_not_a_generator(cluster):
+    assert [s.name for s in request_level.offered("kubectl create job manual --from=cronjob/report")] == []
+
+
+@pytest.mark.asyncio
+async def test_a_token_is_never_dry_run_and_never_shown(cluster):
+    pa, _ = await _pending("create a token for serviceaccount builder -n shop with duration 1h", "create_token", name="builder", namespace="shop", duration="1h")
+    assert not cluster.creates, "a dry run of a token request issues a real token"
+    _guardrail(pa, ["create:ServiceAccount/token"], False, tier="high", secrets=True)
+    assert any("Not dry-run" in n for n in pa["notes"]) and pa["operations_display"][0]["body"]["spec"] == {"expirationSeconds": 3600}
+    done = await _apply(pa)
+    [sent] = cluster.creates
+    assert sent["subresource"] == "token" and not sent["dry_run"]
+    assert done["status"] == "applied_unverified" and "[MASKED" in json.dumps(done["operations"])
+    # A retried step cannot tell whether a token was already issued: nothing is sent again, and the result says
+    # the earlier attempt may have issued it.
+    again = await _apply(pa, attempt=2)
+    assert again["status"] == "partially_applied" and "whether they were sent cannot be read from the cluster" in again["verification"]["detail"]
+    assert [o["outcome"] for o in again["operations"]] == ["unknown"] and len(cluster.creates) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_token_for_a_serviceaccount_that_does_not_exist_is_refused(cluster):
+    result, _ = await _propose("create a token for serviceaccount ghost -n shop", _change(action="create_token", params={"name": "ghost", "namespace": "shop"}))
+    assert "does not exist" in result["refusal"]["reason"]
+
+
+# ---------------------------------------------------------------- certificates
+
+
+@pytest.mark.asyncio
+async def test_approving_a_plain_client_certificate_is_high_and_shows_who_asked(cluster):
+    pa, _ = await _pending("approve csr csr-plain", "certificate_approve", names=["csr-plain"])
+    _guardrail(pa, ["patch:CertificateSigningRequest/approval"], False, tier="high", secrets=True)
+    [shown] = pa["before"]["requests"]
+    assert shown["requester"] == "jane" and shown["signer"] == "kubernetes.io/kube-apiserver-client" and shown["usages"] == ["client auth"]
+    assert shown["subject"].startswith("CN=jane; O=-")
+    done = await _apply(pa)
+    assert done["status"] == "succeeded"
+    conditions = _obj(cluster, "CertificateSigningRequest", "csr-plain")["status"]["conditions"]
+    assert [c["type"] for c in conditions] == ["Approved"]
+
+
+@pytest.mark.parametrize("name,text", [
+    ("csr-masters", "system:masters"),
+    ("csr-ops", "ops-admins"),
+    ("csr-system", "system:kube-scheduler"),
+])
+@pytest.mark.asyncio
+async def test_approving_a_client_certificate_for_a_privileged_identity_is_critical(cluster, name, text):
+    pa, _ = await _pending(f"approve csr {name}", "certificate_approve", names=[name])
+    _risk(pa, "critical", text)
+
+
+@pytest.mark.asyncio
+async def test_a_decided_request_is_refused_and_a_deny_is_final(cluster):
+    result, _ = await _propose("approve csr csr-done", _change(action="certificate_approve", params={"names": ["csr-done"]}))
+    assert "csr-done is Approved" in result["refusal"]["reason"]
+    pa, _ = await _pending("kubectl certificate deny csr-plain", "certificate_deny", names=["csr-plain"])
+    _guardrail(pa, ["patch:CertificateSigningRequest/approval"], False)
+    done = await _apply(pa)
+    assert done["status"] == "succeeded" and _obj(cluster, "CertificateSigningRequest", "csr-plain")["status"]["conditions"][0]["type"] == "Denied"
+
+
+@pytest.mark.asyncio
+async def test_a_request_decided_by_someone_else_after_the_proposal_refuses_the_approval(cluster):
+    pa, _ = await _pending("approve csr csr-plain", "certificate_approve", names=["csr-plain"])
+    _obj(cluster, "CertificateSigningRequest", "csr-plain")["status"]["conditions"] = [{"type": "Denied", "status": "True"}]
+    await _refused_at_apply(pa, "approved, denied or failed by someone else")
+
+
+@pytest.mark.asyncio
+async def test_a_certificate_request_not_named_in_the_request_is_refused(cluster):
+    result, _ = await _propose("approve the pending csr", _change(action="certificate_approve", params={"names": ["csr-plain"]}))
+    assert "not named in the request" in result["refusal"]["reason"]
+
+
+# ---------------------------------------------------------------- what comes back with the confirmation
+
+
+@pytest.mark.parametrize("tamper,match", [
+    (lambda pa: pa.update(operations=[{"verb": "delete", "apiVersion": "v1", "kind": "ConfigMap", "namespace": "shop", "name": "flags-1"}]), None),
+    (lambda pa: pa.update(targets=[{"apiVersion": "v1", "kind": "ConfigMap", "namespace": "shop", "name": "flags-1"}]), "targets shown"),
+    (lambda pa: pa.pop("sealed_operations"), "no sealed operations"),
+    (lambda pa: pa.pop("operations_digest"), "no sealed operations"),
+    (lambda pa: pa.update(id="another-id"), "not sealed by this worker for this proposal"),
+])
+@pytest.mark.asyncio
+async def test_a_confirmation_whose_operations_were_changed_on_the_way_is_refused(cluster, tamper, match):
+    pa, _ = await _pending("delete configmap app-config in namespace shop", "delete", kind="configmap", names=["app-config"], namespace="shop")
+    tamper(pa)
+    if match is None:
+        # Plain operations beside the seal are never read: what runs is the sealed delete of app-config.
+        done = await _apply(pa)
+        assert [d["name"] for d in _real(cluster.deletes)] == ["app-config"] and _has(cluster, "ConfigMap", "flags-1"), done
+        return
+    await _refused_at_apply(pa, match)
+    assert not _real(cluster.deletes) and _has(cluster, "ConfigMap", "app-config")
+
+
+@pytest.mark.asyncio
+async def test_another_proposals_seal_is_refused(cluster):
+    first, _ = await _pending("delete configmap app-config in namespace shop", "delete", kind="configmap", names=["app-config"], namespace="shop")
+    second, _ = await _pending("delete configmap flags-1 in namespace shop", "delete", kind="configmap", names=["flags-1"], namespace="shop")
+    first.update(sealed_operations=second["sealed_operations"], operations_digest=second["operations_digest"])
+    await _refused_at_apply(first, "not sealed by this worker for this proposal")
+    assert not _real(cluster.deletes)
+
+
+@pytest.mark.asyncio
+async def test_a_delete_that_lands_for_some_targets_only_is_partially_applied(cluster):
+    pa, _ = await _pending("delete configmaps app=x in namespace shop", "delete", kind="configmaps", label_selector="app=x", namespace="shop")
+    cluster.fail_on[("delete", "ConfigMap", "flags-2")] = fx.api_error(403, "forbidden", "Forbidden")
+    done = await _apply(pa)
+    assert done["status"] == "partially_applied" and "flags-2" in done["verification"]["detail"], done
+    assert done["applied"] == {"done": 1, "failed": 1, "unknown": 0, "not_run": 0}
+    assert not _has(cluster, "ConfigMap", "flags-1") and _has(cluster, "ConfigMap", "flags-2")
+
+
+@pytest.mark.asyncio
+async def test_a_create_the_api_refuses_at_apply_changes_nothing_and_is_not_retried(cluster):
+    pa, _ = await _pending("create namespace team-b", "create_namespace", name="team-b")
+    cluster.fail_on[("create", "Namespace", "team-b")] = fx.api_error(403, "forbidden by policy", "Forbidden")
+    await _refused_at_apply(pa, "not retried|still as it was")
+    assert not _has(cluster, "Namespace", "team-b")
+
+
+@pytest.mark.asyncio
+async def test_an_apply_after_the_approval_window_is_refused(cluster, monkeypatch):
+    pa, _ = await _pending("create namespace team-b", "create_namespace", name="team-b")
+    monkeypatch.setattr(apply_approved_change, "DEFAULT_PROPOSAL_MAX_AGE_HOURS", 1e-9)
+    await _refused_at_apply(pa, "an approval stays valid")
+    assert not _has(cluster, "Namespace", "team-b")
+
+
+
+@pytest.mark.asyncio
+async def test_a_created_at_changed_on_the_way_is_refused(cluster):
+    pa, _ = await _pending("delete configmap app-config in namespace shop", "delete", kind="configmap", names=["app-config"], namespace="shop")
+    pa["created_at"] = "2099-01-01T00:00:00+00:00"
+    await _refused_at_apply(pa, "created_at is not the one it was sealed with")
+    assert not _real(cluster.deletes)
+
+
+@pytest.mark.asyncio
+async def test_more_named_objects_than_one_proposal_deletes_are_refused_never_widened(cluster, monkeypatch):
+    monkeypatch.setattr(operations, "MAX_OPERATIONS", 1)
+    result, _ = await _propose("delete configmap flags-1 flags-2 in namespace shop",
+                               _change(action="delete", params={"kind": "configmap", "names": ["flags-1", "flags-2"], "namespace": "shop"}))
+    assert "at most 1 named objects" in result["refusal"]["reason"] and not cluster.deletes and not cluster.collection_deletes
+
+
+@pytest.mark.asyncio
+async def test_a_request_level_delete_after_the_typed_extraction_declined_reaches_delete(cluster):
+    llm = ScriptedLLM(_change(action="other"), _change(action="delete", params={"kind": "deployment", "names": ["checkout"], "namespace": "shop"}))
+    result = await propose_change.run(_ctx("propose_change", "delete deployment checkout in namespace shop", results=_resolved("checkout"), llm=llm))
+    assert result["pending_action"]["action"] == "delete" and result["pending_action"]["categories"] == ["delete:Deployment"]
+    # The second call offers delete but not delete_pod, which the model already declined for this Deployment.
+    assert "- delete:" in llm.prompts[1] and "- delete_pod:" not in llm.prompts[1]
+
+
+@pytest.mark.parametrize("prompt,params,reason", [
+    ("delete all in namespace shop", {"kind": "configmaps", "all": True, "namespace": "shop"}, "Which kind of object"),
+    ("delete configmaps in namespace shop", {"kind": "configmaps", "all": True, "namespace": "shop"}, "not clear"),
+    ("delete configmap app-config in namespace shop now", {"kind": "configmap", "names": ["app-config"], "namespace": "shop", "grace_period_seconds": 0,
+                                                           "grace_period_quote": "now"}, "grace period"),
+    ("delete podmetrics checkout-1 in namespace shop", {"kind": "podmetrics", "names": ["checkout-1"], "namespace": "shop"}, "does not serve delete"),
+])
+@pytest.mark.asyncio
+async def test_more_delete_refusals(cluster, prompt, params, reason):
+    result, _ = await _propose(prompt, _change(action="delete", params=params))
+    assert reason in result["refusal"]["reason"], result
+
+
+@pytest.mark.parametrize("prompt,action,params,reason", [
+    ("create configmap -n shop", "create_configmap", {"name": "flags", "namespace": "shop"}, "name of the ConfigMap"),
+    ("create configmap flags -n elsewhere", "create_configmap", {"name": "flags", "namespace": "other"}, "Namespace other"),
+    ("create configmap flags", "create_configmap", {"name": "flags"}, "names none"),
+    ("create configmap flags -n shop --from-literal=a=b", "create_configmap", {"name": "flags", "namespace": "shop", "data": [{"key": "a", "value": "c"}]}, "not written"),
+    ("create secret opaque api -n shop", "create_secret", {"name": "api", "namespace": "shop", "secret_type": "opaque"}, "Secret type"),
+    ("create secret generic api -n shop --from-literal=password=x", "create_secret", {"name": "api", "namespace": "shop", "data": [{"key": "pwd", "value": "x"}]}, "Key pwd"),
+    ("create secret docker-registry reg -n shop --docker-server=r.example", "create_secret",
+     {"name": "reg", "namespace": "shop", "secret_type": "docker-registry", "docker_server": "r.example"}, "docker-registry Secret needs"),
+    ("create secret generic api -n shop with password from secret db-creds", "create_secret",
+     {"name": "api", "namespace": "shop", "data": [{"key": "password", "from_secret": {"name": "db-creds", "key": "pass"}}]}, "is read from is not named"),
+    ("create role r -n shop --verb=get", "create_role", {"name": "r", "namespace": "shop", "verbs": ["get"]}, "needs verbs and resources"),
+    ("create role r -n shop --verb=fly --resource=pods", "create_role", {"name": "r", "namespace": "shop", "verbs": ["fly"], "resources": ["pods"]}, "not RBAC verbs"),
+    ("create role r -n shop --verb=get --resource=gizmos", "create_role", {"name": "r", "namespace": "shop", "verbs": ["get"], "resources": ["gizmos"]}, "serves no resource"),
+    ("create rolebinding b -n shop --role=r", "create_rolebinding", {"name": "b", "namespace": "shop", "role": "r"}, "at least one user"),
+    ("create rolebinding b -n shop --role=r --serviceaccount=ci", "create_rolebinding", {"name": "b", "namespace": "shop", "role": "r", "serviceaccounts": ["ci"]}, "namespace:name"),
+    ("create quota q -n shop", "create_quota", {"name": "q", "namespace": "shop"}, "at least one hard limit"),
+    ("create priorityclass p", "create_priorityclass", {"name": "p", "value": 5}, "value written"),
+    ("create priorityclass p --value=5 --preemption-policy=Sometimes", "create_priorityclass", {"name": "p", "value": 5, "preemption_policy": "Sometimes"}, "preemption policy"),
+    ("create pdb p -n shop --selector=app!=web --min-available=1", "create_poddisruptionbudget",
+     {"name": "p", "namespace": "shop", "selector": "app!=web", "min_available": "1"}, "equality label selector"),
+    ("create deployment d -n shop --image=web", "create_deployment", {"name": "d", "namespace": "shop", "image": ["web:2"]}, "full image reference"),
+    ("create deployment d -n shop --image=web:2 --replicas=3", "create_deployment", {"name": "d", "namespace": "shop", "image": ["web:2"], "replicas": 4}, "replicas or the port"),
+    ("create service svc -n shop --tcp=80", "create_service", {"name": "svc", "namespace": "shop", "service_type": "clusterip", "tcp": ["80"]}, "Service type"),
+    ("create service clusterip svc -n shop", "create_service", {"name": "svc", "namespace": "shop", "service_type": "clusterip"}, "needs its ports"),
+    ("create service externalname svc -n shop", "create_service", {"name": "svc", "namespace": "shop", "service_type": "externalname"}, "external name"),
+    ("create service clusterip svc -n shop --tcp=80 --node-port=30080", "create_service",
+     {"name": "svc", "namespace": "shop", "service_type": "clusterip", "tcp": ["80"], "node_port": 30080}, "node port"),
+    ("create ingress i -n shop --rule=badrule", "create_ingress", {"name": "i", "namespace": "shop", "rules": ["badrule"]}, "host/path=service:port"),
+    ("create ingress i -n shop", "create_ingress", {"name": "i", "namespace": "shop"}, "needs a rule"),
+    ("create cronjob c -n shop --image=busybox:1.36", "create_cronjob", {"name": "c", "namespace": "shop", "image": ["busybox:1.36"]}, "schedule"),
+    ("create job j -n shop --image=busybox:1.36 -- date", "create_job", {"name": "j", "namespace": "shop", "image": ["busybox:1.36"], "command": ["rm", "-rf"]}, "word for word"),
+    ("create a token for serviceaccount builder -n shop for a while", "create_token", {"name": "builder", "namespace": "shop", "duration": "a while"}, "duration"),
+    ("create a token for serviceaccount builder -n shop", "create_token", {"name": "builder", "namespace": "shop", "audiences": ["vault"]}, "audience"),
+])
+@pytest.mark.asyncio
+async def test_every_generator_refusal(cluster, prompt, action, params, reason):
+    result, _ = await _propose(prompt, _change(action=action, params=params))
+    assert reason in result["refusal"]["reason"], result
+    assert not _real(cluster.creates)
+
+
+@pytest.mark.parametrize("prompt,action,params,reason", [
+    ("approve csr ghost", "certificate_approve", {"names": ["ghost"]}, "does not exist"),
+    ("approve csr csr-plain", "certificate_approve", {"names": ["csr-plain"], "reason": "trust me"}, "reason is not written"),
+])
+@pytest.mark.asyncio
+async def test_more_certificate_refusals(cluster, prompt, action, params, reason):
+    result, _ = await _propose(prompt, _change(action=action, params=params))
+    assert reason in result["refusal"]["reason"], result
+
+
+@pytest.mark.asyncio
+async def test_approving_a_denied_request_is_refused(cluster):
+    _obj(cluster, "CertificateSigningRequest", "csr-plain")["status"]["conditions"] = [{"type": "Denied", "status": "True"}]
+    result, _ = await _propose("approve csr csr-plain", _change(action="certificate_approve", params={"names": ["csr-plain"]}))
+    assert "A denied request cannot be approved" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_created_object_not_found_afterwards_is_applied_unverified(cluster):
+    pa, _ = await _pending("create namespace team-b", "create_namespace", name="team-b")
+    create = cluster.create
+
+    async def create_then_lose(kind, namespace, body, dry_run, *args, **kwargs):
+        answer = await create(kind, namespace, body, dry_run, *args, **kwargs)
+        if not dry_run:
+            cluster.objects["Namespace"] = [n for n in cluster.objects["Namespace"] if n["metadata"]["name"] != "team-b"]
+        return answer
+
+    cluster.create = create_then_lose
+    done = await _apply(pa)
+    assert done["status"] == "applied_unverified" and "Namespace team-b" in done["verification"]["detail"]
+
+
+@pytest.mark.asyncio
+async def test_an_approval_whose_condition_is_not_there_afterwards_is_applied_unverified(cluster):
+    pa, _ = await _pending("approve csr csr-plain", "certificate_approve", names=["csr-plain"])
+    patch = cluster.patch_clean
+
+    async def patch_without_effect(kind, name, namespace, body, content_type, dry_run, subresource=None, *args, **kwargs):
+        return await patch(kind, name, namespace, body, content_type, True, subresource, *args, **kwargs)
+
+    cluster.patch_clean = patch_without_effect
+    done = await _apply(pa)
+    assert done["status"] == "applied_unverified" and "No Approved condition on: csr-plain" in done["verification"]["detail"]
+
+
+@pytest.mark.asyncio
+async def test_a_terminating_object_is_reported_with_fenced_conditions(cluster):
+    namespace = _obj(cluster, "Namespace", "team-a")
+    namespace["status"]["conditions"] = [{"type": "NamespaceContentRemaining", "status": "True", "message": "Some resources are remaining: widgets.example.io has 1"}]
+    pa, _ = await _pending("delete namespace team-a", "delete", kind="namespace", names=["team-a"])
+    cluster.held.add(("Namespace", "team-a"))
+    sealed = kube_operations.opened(pa)
+    ops = sealed["operations"]
+    await write.execute_operations(ops, sealed["snapshot"])
+    outcome = await typed_objects.wait_deleted(ops, 0)
+    [condition] = outcome["left"][0]["conditions"]
+    assert condition["type"] == "NamespaceContentRemaining" and condition["message"].startswith("<<<UNTRUSTED CLUSTER MESSAGE")
+
+
+
+def _generic(op):
+    return "OPERATIONS_JSON: " + json.dumps({"operations": [op]})
+
+
+_RB_ADMIN = {"verb": "create", "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "namespace": "shop", "name": "ops-admin",
+             "body": {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": {"name": "ops-admin", "namespace": "shop"},
+                      "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "cluster-admin"},
+                      "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "mallory"}]}}
+_ROLE_WILD = {"verb": "create", "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "namespace": "shop", "name": "anything",
+              "body": {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": {"name": "anything", "namespace": "shop"},
+                       "rules": [{"apiGroups": [""], "resources": ["*"], "verbs": ["get"]}]}}
+_ROLE_ESCALATE = {**_ROLE_WILD, "name": "escalator", "body": {**_ROLE_WILD["body"], "metadata": {"name": "escalator", "namespace": "shop"},
+                                                            "rules": [{"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["roles"], "verbs": ["escalate"]}]}}
+_RB_ANON = {**_RB_ADMIN, "name": "anon", "body": {**_RB_ADMIN["body"], "metadata": {"name": "anon", "namespace": "shop"},
+                                                 "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "view"},
+                                                 "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "system:anonymous"}]}}
+
+
+@pytest.mark.parametrize("prompt,op,text", [
+    ("apply a RoleBinding named ops-admin in namespace shop that gives user mallory the cluster-admin ClusterRole", _RB_ADMIN, "cluster-admin"),
+    ("apply a Role named anything in namespace shop that may get every core resource", _ROLE_WILD, "wildcard"),
+    ("apply a Role named escalator in namespace shop that may escalate roles", _ROLE_ESCALATE, "escalate"),
+    ("apply a RoleBinding named anon in namespace shop that gives anonymous users the view ClusterRole", _RB_ANON, "system:anonymous"),
+])
+@pytest.mark.asyncio
+async def test_generic_rbac_writes_are_rated_as_the_typed_generators_rate_them(cluster, prompt, op, text):
+    assert request_level.offered(prompt) == []
+    result, _ = await _propose(prompt, _generic(op))
+    pa = result["pending_action"]
+    assert pa["action"] == "kube_operations"
+    _guardrail(pa, [f"create:{op['kind']}"], True, tier="critical")
+    _risk(pa, "critical", text)
+
+
+@pytest.mark.asyncio
+async def test_approving_a_client_certificate_for_a_user_bound_to_cluster_admin_is_critical(cluster):
+    cluster.objects["ClusterRoleBinding"].append({"kind": "ClusterRoleBinding", "metadata": {"name": "root", "uid": "uid-crb-root"},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "cluster-admin"},
+        "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "root-admin"}]})
+    cluster.objects["CertificateSigningRequest"].append(_csr("csr-root", "root-admin"))
+    pa, _ = await _pending("approve csr csr-root", "certificate_approve", names=["csr-root"])
+    assert pa["risk_tier"] == "critical"
+    _risk(pa, "critical", "root-admin")
+
+
+
+@pytest.mark.parametrize("prompt,delete", [
+    ("remove container sidecar from deployment checkout in namespace shop", False),
+    ("delete the volume data from statefulset db", False),
+    ("remove port 8080 from service web in namespace shop", False),
+    ("delete configmap app-config from namespace shop", True),
+    ("remove pod debug from the cluster", True),
+    ("delete pod debug from ns shop", True),
+    ("delete configmap app-config from shop namespace", True),
+    ("delete configmap app-config from the prod cluster", True),
+])
+def test_removing_something_from_a_named_object_is_not_a_delete_of_it(prompt, delete):
+    assert ("delete" in [s.name for s in request_level.offered(prompt)]) is delete
+
+
+@pytest.mark.parametrize("prompt,params", [
+    # The kind and name belong to another change of the same request.
+    ("delete pod debug in namespace shop and restart deployment checkout", {"kind": "deployment", "names": ["checkout"], "namespace": "shop"}),
+    ("delete pod debug in namespace shop. Then scale deployment checkout to 3", {"kind": "deployment", "names": ["checkout"], "namespace": "shop"}),
+])
+@pytest.mark.asyncio
+async def test_a_delete_takes_its_kind_and_names_from_its_own_clause(cluster, prompt, params):
+    result, _ = await _propose(prompt, _change(action="delete", params=params))
+    assert "the part of the request that asks for the delete" in result["refusal"]["reason"], result
+    assert not cluster.deletes
+
+
+@pytest.mark.asyncio
+async def test_a_removal_from_a_resolved_deployment_never_becomes_its_delete(cluster):
+    prompt = "remove container sidecar from deployment checkout in namespace shop"
+    result, llm = await _propose(prompt, _change(action="other"),
+                                 _change(action="delete", params={"kind": "deployment", "names": ["checkout"], "namespace": "shop"}),
+                                 results=_resolved("checkout"))
+    assert "pending_action" not in result or result["pending_action"]["categories"] != ["delete:Deployment"]
+    assert not cluster.deletes
+
+
+
+@pytest.mark.asyncio
+async def test_a_delete_whose_first_attempt_failed_before_sending_never_claims_someone_elses_delete(cluster, monkeypatch):
+    pa, _ = await _pending("delete configmap app-config in namespace shop", "delete", kind="configmap", names=["app-config"], namespace="shop")
+    real = kube_read.observe_operations
+    calls = {"n": 0}
+
+    async def flaky(ops):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("reading the target failed: HTTP 503")
+        return await real(ops)
+
+    monkeypatch.setattr(kube_read, "observe_operations", flaky)
+    # Not retried: a retry that found the ConfigMap gone could not tell this agent's delete from someone else's.
+    await _refused_at_apply(pa, "before its first operation was sent")
+    assert _has(cluster, "ConfigMap", "app-config")
+    # Someone else deletes it; a retry (a lost worker) that finds it gone does not claim the delete as its own.
+    cluster.objects["ConfigMap"] = [c for c in cluster.objects["ConfigMap"] if c["metadata"]["name"] != "app-config"]
+    again = await _apply(pa, attempt=2)
+    assert "already_at_target" not in again["applied"] and again["status"] == "partially_applied"
+    assert again["operations"][0]["outcome"] == "unknown" and again["operations"][0]["now"]["exists"] is False
+    assert "someone else did" in again["verification"]["detail"] and not _real(cluster.deletes)
+
+
+@pytest.mark.asyncio
+async def test_a_retried_approval_counts_only_its_own_condition_as_applied(cluster):
+    pa, _ = await _pending("approve csr csr-plain", "certificate_approve", names=["csr-plain"])
+    done = await _apply(pa)
+    assert done["status"] == "succeeded"
+    # A lost worker after its own approval: the condition it wrote (its reason and time) says it was this proposal.
+    again = await _apply(pa, attempt=2)
+    assert again["applied"]["already_at_target"] is True and again["status"] == "succeeded"
+    # Approved by someone else instead: never claimed.
+    pa, _ = await _pending("approve csr csr-ops", "certificate_approve", names=["csr-ops"])
+    _obj(cluster, "CertificateSigningRequest", "csr-ops")["status"]["conditions"] = [{"type": "Approved", "status": "True", "reason": "KubectlApprove"}]
+    again = await _apply(pa, attempt=2)
+    assert "already_at_target" not in again["applied"] and again["status"] == "partially_applied"
+    assert "someone else" in again["verification"]["detail"]
+
+
+
+@pytest.mark.asyncio
+async def test_set_selector_sees_every_pod_of_a_large_namespace_and_refuses_past_the_cap(cluster, monkeypatch):
+    cluster.objects["Service"] = [{"kind": "Service", "metadata": {"name": "web", "namespace": "shop", "uid": "uid-svc-web"},
+                                   "spec": {"type": "ClusterIP", "selector": {"app": "old"}, "ports": [{"port": 80}]}}]
+    cluster.objects["Pod"] += [fx.pod(f"filler-{i:03d}", app="filler") for i in range(210)]
+    cluster.objects["Pod"] += [fx.pod("web-new-1", app="web-v2"), fx.pod("web-new-2", app="web-v2")]
+    prompt = "set selector of service web in namespace shop to app=web-v2"
+    answer = _change(action="set_selector", params={"kind": "service", "name": "web", "namespace": "shop", "selector": [{"key": "app", "value": "web-v2"}]})
+    result, _ = await _propose(prompt, answer)
+    pa = result["pending_action"]
+    assert pa["after"]["pods"] == ["web-new-1", "web-new-2"] and pa["check"]["pods"] == 2
+    # Past what one listing holds, nothing is guessed from a part of it.
+    monkeypatch.setattr(typed_objects, "MAX_MATCHED", 100)
+    result, _ = await _propose(prompt, answer)
+    assert "More than 100 Pod objects" in result["refusal"]["reason"], result
+
+
+
+@pytest.mark.asyncio
+async def test_a_collection_delete_whose_objects_a_controller_replaces_is_gone_not_left(cluster, monkeypatch):
+    monkeypatch.setattr(operations, "MAX_OPERATIONS", 1)
+    cluster.objects["ConfigMap"] += [_cm("bulk-1", labels={"app": "y"}), _cm("bulk-2", labels={"app": "y"})]
+    pa, _ = await _pending("delete configmaps app=y in namespace shop", "delete", kind="configmaps", label_selector="app=y", namespace="shop")
+    assert pa["categories"] == ["deletecollection:ConfigMap"]
+    original = cluster.delete_collection
+
+    async def delete_and_replace(kind, namespace, dry_run, *args, **kwargs):
+        answer = await original(kind, namespace, dry_run, *args, **kwargs)
+        if not dry_run:
+            # A controller makes new ones at once: same labels, new uids. The approved objects are gone.
+            cluster.objects["ConfigMap"] += [{**_cm(f"bulk-{i}", labels={"app": "y"}), "metadata": {**_cm(f"bulk-{i}", labels={"app": "y"})["metadata"], "uid": f"uid-new-{i}"}}
+                                             for i in (1, 2)]
+        return answer
+
+    monkeypatch.setattr(cluster, "delete_collection", delete_and_replace)
+    done = await _apply(pa)
+    assert done["status"] == "succeeded", done
+
+
+
+def _kustomization(cluster, prune=True, deletion_policy=None, entries=("ari_ari-k8s-agent_apps_Deployment", "_ari__Namespace")):
+    cluster.extra_resources.append(fx.api_resource("kustomize.toolkit.fluxcd.io", "v1", "kustomizations", "Kustomization", short_names=("ks",)))
+    spec = {"prune": prune, "interval": "10m", "path": "./platform", "sourceRef": {"kind": "GitRepository", "name": "repo"}}
+    if deletion_policy:
+        spec["deletionPolicy"] = deletion_policy
+    cluster.objects["Kustomization"] = [{"apiVersion": "kustomize.toolkit.fluxcd.io/v1", "kind": "Kustomization",
+        "metadata": {"name": "platform", "namespace": "flux-system", "uid": "uid-ks-platform", "generation": 1}, "spec": spec,
+        "status": {"inventory": {"entries": [{"id": e, "v": "v1"} for e in entries]}}}]
+    cluster.objects["Namespace"].append(_ns("flux-system"))
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_kustomization_that_prunes_the_agent_touches_the_agent_and_says_what_goes(cluster):
+    _kustomization(cluster)
+    pa, _ = await _pending("delete kustomization platform in namespace flux-system", "delete", kind="kustomization", names=["platform"], namespace="flux-system")
+    assert pa["touches_agent_itself"] is True and pa["risk_tier"] == "critical", pa["risks"]
+    _risk(pa, "critical", "2 object(s) in its inventory")
+    _risk(pa, "critical", "the agent")
+    # The same delete written as a generic operation is rated the same.
+    op = {"verb": "delete", "apiVersion": "kustomize.toolkit.fluxcd.io/v1", "kind": "Kustomization", "namespace": "flux-system", "name": "platform"}
+    prompt = "get rid of the platform kustomization in flux-system"
+    assert request_level.offered(prompt) == []
+    result, _ = await _propose(prompt, "OPERATIONS_JSON: " + json.dumps({"operations": [op]}))
+    pa = result["pending_action"]
+    assert pa["action"] == "kube_operations" and pa["touches_agent_itself"] is True and pa["risk_tier"] == "critical"
+    _risk(pa, "critical", "the agent")
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_kustomization_that_orphans_its_objects_does_not_say_they_go(cluster):
+    _kustomization(cluster, prune=False, entries=("shop_web_apps_Deployment",))
+    pa, _ = await _pending("delete kustomization platform in namespace flux-system", "delete", kind="kustomization", names=["platform"], namespace="flux-system")
+    assert pa["touches_agent_itself"] is False
+    _risk(pa, "medium", "stay")
+
+
+@pytest.mark.asyncio
+async def test_counts_past_the_list_cap_say_so(cluster, monkeypatch):
+    monkeypatch.setattr(typed_objects, "MAX_COUNTED", 1)
+    cluster.objects["PersistentVolumeClaim"] += [fx.pvc("a"), fx.pvc("b")]
+    for claim in cluster.objects["PersistentVolumeClaim"]:
+        claim["spec"]["storageClassName"] = "fast"
+    cluster.objects["StorageClass"] = [{"kind": "StorageClass", "metadata": {"name": "fast", "uid": "uid-sc-fast"}, "provisioner": "x"}]
+    pa, _ = await _pending("delete storageclass fast", "delete", kind="storageclass", names=["fast"])
+    _risk(pa, "critical", "1+ PVC(s) use")
+
+
+@pytest.mark.asyncio
+async def test_a_crds_resources_are_counted_at_a_served_version(cluster):
+    crd = _obj(cluster, "CustomResourceDefinition", "widgets.example.io")
+    # The storage version is no longer served: counting at it would fail.
+    crd["spec"]["versions"] = [{"name": "v1alpha1", "served": False, "storage": True}, {"name": "v1", "served": True, "storage": False}]
+    original = cluster.list_clean
+
+    async def list_clean(kind, *args, **kwargs):
+        if getattr(kind, "version", None) == "v1alpha1":
+            raise fx.api_error(404, "the server could not find the requested resource", "NotFound")
+        return await original(kind, *args, **kwargs)
+
+    cluster.list_clean = list_clean
+    found = await typed_objects.inspect_objects({"kind": "CustomResourceDefinition", "names": ["widgets.example.io"]})
+    facts = found["objects"][0]["facts"]
+    assert facts.get("resources") == 3 and "resources_error" not in facts, facts
+
+
+
+@pytest.mark.parametrize("prompt,action,params,reason", [
+    # Each value is written in the request, but beside another field than the one it lands on.
+    (f"kubectl create secret generic db --from-literal=username=admin --from-literal=password={LITERAL} -n shop", "create_secret",
+     {"name": "db", "namespace": "shop", "secret_type": "generic", "data": [{"key": "username", "value": LITERAL}, {"key": "password", "value": "admin"}]},
+     "not written beside its key"),
+    ("create configmap flags --from-literal=mode=fast --from-literal=level=debug -n shop", "create_configmap",
+     {"name": "flags", "namespace": "shop", "data": [{"key": "mode", "value": "debug"}, {"key": "level", "value": "fast"}]}, "not written beside its key"),
+    ("create quota team --hard=pods=10,requests.cpu=4 -n shop", "create_quota",
+     {"name": "team", "namespace": "shop", "hard": [{"resource": "pods", "value": "4"}, {"resource": "requests.cpu", "value": "10"}]}, "not written beside"),
+    ("create deployment web --image=registry.example/web:2 --replicas=2 --port=8080 -n shop", "create_deployment",
+     {"name": "web", "namespace": "shop", "image": ["registry.example/web:2"], "replicas": 8080, "port": 2}, "replicas or the port"),
+    (f"create secret docker-registry reg --docker-server=registry.example --docker-username=bot --docker-password={LITERAL} -n shop", "create_secret",
+     {"name": "reg", "namespace": "shop", "secret_type": "docker-registry", "docker_server": "registry.example", "docker_username": LITERAL, "docker_password": "bot"},
+     "docker-registry Secret needs"),
+])
+@pytest.mark.asyncio
+async def test_a_value_written_beside_another_field_is_refused(cluster, prompt, action, params, reason):
+    result, _ = await _propose(prompt, _change(action=action, params=params))
+    assert reason in result.get("refusal", {}).get("reason", ""), result
+    assert LITERAL not in json.dumps(result) and not _real(cluster.creates)
+
+
+@pytest.mark.asyncio
+async def test_values_in_prose_beside_their_fields_are_accepted(cluster):
+    pa, _ = await _pending("create configmap flags in namespace shop with mode fast and level: debug", "create_configmap", name="flags", namespace="shop",
+                           data=[{"key": "mode", "value": "fast"}, {"key": "level", "value": "debug"}])
+    assert pa["operations_display"][0]["body"]["data"] == {"mode": "fast", "level": "debug"}
+    pa, _ = await _pending("create deployment web with image registry.example/web:2 and 3 replicas on port 8080 in namespace shop", "create_deployment",
+                           name="web", namespace="shop", image=["registry.example/web:2"], replicas=3, port=8080)
+    spec = pa["operations_display"][0]["body"]["spec"]
+    assert spec["replicas"] == 3 and spec["template"]["spec"]["containers"][0]["ports"] == [{"containerPort": 8080}]
+
+
+
+@pytest.mark.parametrize("prompt,action,params,reason", [
+    ("create rolebinding b -n shop --role=pod-reader --user=jane", "create_rolebinding",
+     {"name": "b", "namespace": "shop", "clusterrole": "pod-reader", "users": ["jane"]}, "beside role"),
+    ("create rolebinding b -n shop --role=pod-reader --user=jane", "create_rolebinding",
+     {"name": "b", "namespace": "shop", "role": "pod-reader", "groups": ["jane"]}, "beside user"),
+    ("create pdb web --selector=app=web --min-available=1 -n shop", "create_poddisruptionbudget",
+     {"name": "web", "namespace": "shop", "selector": "app=web", "max_unavailable": "1"}, "beside the other bound"),
+])
+@pytest.mark.asyncio
+async def test_a_name_or_bound_the_request_gives_another_field_is_refused(cluster, prompt, action, params, reason):
+    result, _ = await _propose(prompt, _change(action=action, params=params))
+    assert reason in result.get("refusal", {}).get("reason", ""), result
+
+
+
+@pytest.mark.asyncio
+async def test_a_delete_api_version_the_request_does_not_write_is_not_used(cluster):
+    seen = []
+    original = typed_objects.inspect_objects
+
+    async def spy(request):
+        seen.append(request.get("apiVersion"))
+        return await original(request)
+
+    import k8s_agent.tools.typed_objects as module
+    module.inspect_objects, saved = spy, module.inspect_objects
+    try:
+        await _propose("delete configmap app-config in namespace shop",
+                       _change(action="delete", params={"kind": "configmap", "names": ["app-config"], "namespace": "shop", "apiVersion": "example.io/v1"}))
+    finally:
+        module.inspect_objects = saved
+    assert seen and seen[0] is None
+
+
+
+@pytest.mark.asyncio
+async def test_a_selector_delete_of_kustomizations_listed_without_api_version_still_says_what_goes(cluster):
+    _kustomization(cluster)
+    ks = cluster.objects["Kustomization"][0]
+    ks["metadata"]["labels"] = {"tier": "platform"}
+    original = cluster.list_clean
+
+    async def list_clean(kind, *args, **kwargs):
+        items = await original(kind, *args, **kwargs)
+        # Items of a real list answer carry no apiVersion or kind of their own.
+        for item in items:
+            item.pop("apiVersion", None)
+        return items
+
+    cluster.list_clean = list_clean
+    pa, _ = await _pending("delete kustomizations tier=platform in namespace flux-system", "delete", kind="kustomizations",
+                           label_selector="tier=platform", namespace="flux-system")
+    assert pa["touches_agent_itself"] is True
+    _risk(pa, "critical", "the agent")
+
+
+
+def _viewers(cluster, role="cluster-admin"):
+    cluster.objects["RoleBinding"].append({"kind": "RoleBinding", "apiVersion": "rbac.authorization.k8s.io/v1",
+        "metadata": {"name": "viewers", "namespace": "shop", "uid": "uid-rb-viewers"},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": role},
+        "subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "bob"}]})
+
+
+@pytest.mark.asyncio
+async def test_a_json_patch_rbac_write_is_rated_by_what_it_makes_of_the_object(cluster):
+    # Adding a subject to a binding that already binds cluster-admin: the patch alone names no role.
+    _viewers(cluster)
+    op = {"verb": "patch", "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "namespace": "shop", "name": "viewers", "patch_type": "json",
+          "body": [{"op": "add", "path": "/subjects/-", "value": {"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "mallory"}}]}
+    prompt = "with a json patch, append user mallory to the subjects of the viewers binding in shop"
+    assert request_level.offered(prompt) == []
+    result, _ = await _propose(prompt, _generic(op))
+    pa = result["pending_action"]
+    assert pa["risk_tier"] == "critical", pa["risks"]
+    _risk(pa, "critical", "It binds cluster-admin")
+    # A wildcard verb added to an existing rule.
+    cluster.objects["Role"].append({"kind": "Role", "apiVersion": "rbac.authorization.k8s.io/v1", "metadata": {"name": "reader", "namespace": "shop", "uid": "uid-role-reader"},
+                                    "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]})
+    op = {"verb": "patch", "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "namespace": "shop", "name": "reader", "patch_type": "json",
+          "body": [{"op": "add", "path": "/rules/0/verbs/-", "value": "*"}]}
+    result, _ = await _propose("with a json patch, let the reader role in shop do anything to pods", _generic(op))
+    pa = result["pending_action"]
+    assert pa["risk_tier"] == "critical", pa["risks"]
+    _risk(pa, "critical", "wildcard")
+    assert any(d["risk_tier"] == "critical" for d in pa["operations_display"])
+
+
+@pytest.mark.asyncio
+async def test_a_merge_patch_of_a_bindings_subjects_is_rated_with_its_current_role(cluster):
+    _viewers(cluster)
+    op = {"verb": "patch", "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "namespace": "shop", "name": "viewers", "patch_type": "merge",
+          "body": {"subjects": [{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "mallory"}]}}
+    result, _ = await _propose("with a merge patch, make user mallory the only subject of the viewers binding in shop", _generic(op))
+    _risk(result["pending_action"], "critical", "It binds cluster-admin")
+
+
+@pytest.mark.parametrize("prompt,action,params,text", [
+    ("create clusterrole god --verb=* --resource=*", "create_clusterrole", {"name": "god", "verbs": ["*"], "resources": ["*"]}, "grants a wildcard"),
+    ("create clusterrolebinding root --clusterrole=cluster-admin --user=jane", "create_clusterrolebinding",
+     {"name": "root", "clusterrole": "cluster-admin", "users": ["jane"]}, "It binds cluster-admin"),
+    ("create clusterrolebinding open --clusterrole=view --group=system:authenticated", "create_clusterrolebinding",
+     {"name": "open", "clusterrole": "view", "groups": ["system:authenticated"]}, "to everyone in a broad group"),
+])
+@pytest.mark.asyncio
+async def test_a_generators_rbac_reason_is_shown_once(cluster, prompt, action, params, text):
+    pa, _ = await _pending(prompt, action, **params)
+    assert sum(text in r["message"] for r in pa["risks"]) == 1, pa["risks"]

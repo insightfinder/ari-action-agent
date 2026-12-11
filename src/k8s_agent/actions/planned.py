@@ -1,0 +1,543 @@
+"""Typed actions planned as exact operations.
+
+The kubectl convenience commands (label, annotate, taint, set env, set serviceaccount, set selector, set subject,
+autoscale, expose, run, debug, and scale for a kind with a `scale` subresource that is not a Deployment or
+StatefulSet) are typed actions: code decides from the request's own words whether one is asked for (`accepts`),
+checks every value the model extracted against the request (`stated`), reads the object, refuses what cannot be
+done, was not stated or would change nothing, rates what it would do (`risks`), and computes the exact operations.
+
+The request-level actions planned from the request alone (`delete`, the `create_*` generators, `certificate_approve`
+/ `certificate_deny`, through `request_level.RequestAction`) are planned the same way.
+
+From there they share the generic layer's machinery, which does the rest for any operation: the operations go
+through `dry_run_operations` (checked against API discovery, a mask marker or an unshowable credential refused,
+dry-run, each target's uid and generation recorded, the guardrail facts and `operations_display` built), and the
+proposal carries them sealed (`tools/sealing.py`): operations, snapshot, targets, `created_at` and what the action's
+own check reads. An approval runs through `kube_operations.apply`, the one apply path of every proposal of sealed
+operations: the seal opened and compared with what was shown, the drift check, uid-bound writes, a check of each
+target afterwards, rollouts watched, then the action's own check of the result (`check`).
+"""
+
+import asyncio
+import re
+import time
+
+from common.capabilities_base import StepContext
+
+from ..stepkit import cluster_message, finish, options, refusal
+from ..tools import operations, persistence, rollout, sealing
+from ..tools.client import clean_value
+from ..tools.redact import bounded
+from . import kube_operations
+from .base import ActionSpec
+
+
+class Refuse(Exception):
+    """Raised while planning: nothing is proposed, and the message says why ("Nothing was proposed." is added unless
+    it says so already)."""
+
+
+def default_namespace(ctx: StepContext) -> str | None:
+    """The namespace a request that names none is about: the planner's `namespace` param, else the caller's default."""
+    return ctx.params.get("namespace") or options(ctx).get("namespace")
+
+
+def stated(prompt: str | None, text) -> bool:
+    """Whether the request writes `text` verbatim, not as part of a longer word or name."""
+    if not isinstance(text, (str, int)) or isinstance(text, bool) or not str(text).strip():
+        return False
+    # kubectl forms count: "pod/web-1", "--name=web", "--serviceaccount=shop:reader".
+    return re.search(rf"(?<![\w.@-]){re.escape(str(text).strip())}(?![\w/@-]|\.\w)", prompt or "") is not None
+
+
+def extraction_fields(fragments: list[str], known: str = "") -> str:
+    """The `extract_fields` fragments of the offered actions as one fragment, each field once: a field already in
+    `known` (the extraction's own fields) or in an earlier fragment is left out."""
+    seen = set(re.findall(r'"(\w+)":', known))
+    out = []
+    for fragment in fragments:
+        depth, quoted, start = 0, False, 0
+        for i, char in enumerate(fragment + ","):
+            if char == '"' and fragment[i - 1 : i] != "\\":
+                quoted = not quoted
+            elif not quoted and char in "[{(":
+                depth += 1
+            elif not quoted and char in "]})":
+                depth -= 1
+            elif not quoted and char == "," and depth == 0:
+                piece = fragment[start:i].strip()
+                start = i + 1
+                name = re.match(r'"(\w+)":', piece)
+                if piece and (not name or name.group(1) not in seen):
+                    out.append(piece)
+                    if name:
+                        seen.add(name.group(1))
+    return "".join(f"{piece}, " for piece in out)
+
+
+def stated_word(prompt: str | None, text) -> bool:
+    """`stated`, ignoring case: for words such as an effect or a type (NoSchedule, LoadBalancer)."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return re.search(rf"(?i)(?<![\w-]){re.escape(text.strip())}(?![\w-])", prompt or "") is not None
+
+
+_DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
+_DNS_SUBDOMAIN = re.compile(r"(?=.{1,253}$)[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
+_QUALIFIED_NAME = re.compile(r"[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?")
+_LABEL_VALUE = re.compile(r"([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?")
+
+
+def dns_label(name) -> bool:
+    return isinstance(name, str) and _DNS_LABEL.fullmatch(name) is not None
+
+
+def dns_subdomain(name) -> bool:
+    return isinstance(name, str) and _DNS_SUBDOMAIN.fullmatch(name) is not None
+
+
+def qualified_key(key) -> bool:
+    """A label, annotation or taint key: an optional DNS-subdomain prefix and "/", then a name of up to 63 characters."""
+    if not isinstance(key, str) or not key:
+        return False
+    prefix, _, name = key.rpartition("/")
+    return (not prefix or dns_subdomain(prefix)) and _QUALIFIED_NAME.fullmatch(name) is not None
+
+
+def label_value(value) -> bool:
+    return isinstance(value, str) and _LABEL_VALUE.fullmatch(value) is not None
+
+
+def shown(value, key: str = "value") -> str:
+    """A value the request supplied, as people are shown it: through the client's scrubbing, under its key (a value
+    under a key such as `api-token` is never shown)."""
+    return str(clean_value({key: value}).get(key))
+
+
+def ref(kind: str, namespace: str | None, name: str | None) -> str:
+    return f"{kind} {namespace}/{name}" if namespace else f"{kind} {name}"
+
+
+# ---------------------------------------------------------------- reads (sanitized, through kube_read)
+
+
+async def read(ctx: StepContext, kind: str, namespace: str | None, name: str, api_version: str | None = None, subresource: str | None = None) -> dict | None:
+    """One object, sanitized; None when it does not exist. Any other answer the API gives is a `Refuse`."""
+    request = {"verb": "get", "kind": kind, "namespace": namespace, "name": name}
+    if api_version:
+        request["apiVersion"] = api_version
+    if subresource:
+        request["subresource"] = subresource
+    answer = await ctx.tool("kube_read")(request)
+    if "error" in answer:
+        if "HTTP 404" in str(answer["error"]):
+            return None
+        raise Refuse(f"{ref(kind, namespace, name)} could not be read: {answer['error']}")
+    return answer.get("object") or {}
+
+
+async def listing(ctx: StepContext, kind: str, namespace: str | None = None, field_selector: str | None = None, quiet: bool = False,
+                  label_selector: str | None = None) -> list[dict]:
+    """Every object of one kind, sanitized (`list_objects`, paged). More than one listing holds is a `Refuse`: what a
+    change does to them is never judged from part of them. `quiet`: a kind the cluster does not serve or the agent
+    may not list is an empty list (an optional kind such as a KEDA ScaledObject)."""
+    request = {"kind": kind, "namespace": namespace}
+    if field_selector:
+        request["fieldSelector"] = field_selector
+    if label_selector:
+        request["labelSelector"] = label_selector
+    answer = await ctx.tool("list_objects")(request)
+    if "error" in answer:
+        if quiet:
+            return []
+        raise Refuse(f"the {kind} objects could not be listed: {answer['error']}")
+    if answer.get("incomplete"):
+        where = f" in namespace {namespace}" if namespace else ""
+        raise Refuse(f"More than {len(answer.get('items') or [])} {kind} objects match{where}, more than this change can be checked against.")
+    return list(answer.get("items") or [])
+
+
+# The object fields of an extraction, for an action whose object the request names.
+OBJECT_FIELDS = (
+    '"kind": "<kind of the object the request names, as written, or null>", "api_version": "<only when the request gives one>", '
+    '"namespace": "<namespace as written in the request, or null>", "name": "<object name exactly as written in the request, or null>", '
+)
+
+
+# kubectl's short names of the kinds these actions take, beside each kind's own name and plural.
+_SHORT_NAMES = {"Deployment": ("deploy",), "StatefulSet": ("sts",), "DaemonSet": ("ds",), "ReplicaSet": ("rs",), "ConfigMap": ("cm",),
+                "Service": ("svc",), "Namespace": ("ns",), "PersistentVolumeClaim": ("pvc",),
+                "ServiceAccount": ("sa",), "CronJob": ("cj",), "HorizontalPodAutoscaler": ("hpa",), "Ingress": ("ing",)}
+
+
+def kind_words(kind: str | None) -> tuple[str, ...]:
+    """How a request may write a kind: its name, its plural, kubectl's short name."""
+    if not kind:
+        return ()
+    return (kind, kind.lower() + ("es" if kind.lower().endswith("s") else "s"), *_SHORT_NAMES.get(kind, ()))
+
+
+async def named_object(ctx: StepContext, target: dict, params: dict, default_kind: str | None = None) -> tuple[dict, dict]:
+    """`(object, where)` of the object the change is about: the resolved one (`target` with a kind and name), or the
+    one the request names (`params`: kind, namespace, name, each as written in the request). A kind the model gives
+    must be written in the request, unless the object it names is the resolved one. `where` holds kind (as the API
+    server names it), apiVersion, namespace and name."""
+    prompt = ctx.prompt
+    resolved = bool(target.get("kind") and target.get("name"))
+    kind = params.get("kind") or (target.get("kind") if resolved else None) or default_kind
+    name = params.get("name") or (target.get("name") if resolved else None)
+    namespace = params.get("namespace") or target.get("namespace") or default_namespace(ctx)
+    if not isinstance(kind, str) or not kind.strip():
+        raise Refuse("The request does not say what kind of object to change.")
+    if not isinstance(name, str) or not name.strip():
+        raise Refuse(f"The request does not name the {kind} to change.")
+    if not (resolved and name == target.get("name")) and not stated(prompt, name):
+        raise Refuse(f"The request does not name the {kind} {name!r} as written.")
+    if params.get("namespace") and params["namespace"] != target.get("namespace") and not stated(prompt, params["namespace"]):
+        raise Refuse(f"The request does not name the namespace {params['namespace']!r} as written.")
+    api_version = params.get("api_version") if isinstance(params.get("api_version"), str) and stated(prompt, params["api_version"]) else None
+    request = {"verb": "get", "kind": kind, "namespace": namespace, "name": name, **({"apiVersion": api_version} if api_version else {})}
+    answer = await ctx.tool("kube_read")(request)
+    if "error" in answer:
+        error = str(answer["error"])
+        if "HTTP 404" in error:
+            raise Refuse(f"{ref(kind, namespace, name)} does not exist.")
+        if "and namespace" in error:
+            raise Refuse(f"The request does not say which namespace the {kind} {name} is in.")
+        raise Refuse(f"{kind} {name} could not be read: {error}")
+    obj = answer.get("object") or {}
+    asked = params.get("kind")
+    if (isinstance(asked, str) and asked.strip() and not stated_word(prompt, asked) and not any(stated_word(prompt, w) for w in kind_words(obj.get("kind")))
+            and not (resolved and (obj.get("kind") or asked) == target.get("kind"))):
+        # A kind the model wrote that the request does not: only the resolved object itself may be named so.
+        raise Refuse(f"The request does not name a {asked}: it does not write that kind, and {ref(obj.get('kind') or asked, namespace, name)} is not the object it was resolved to.")
+    where = {
+        "kind": obj.get("kind") or kind,
+        "apiVersion": obj.get("apiVersion") or api_version,
+        "namespace": meta(obj).get("namespace"),
+        "name": meta(obj).get("name") or name,
+    }
+    return obj, where
+
+
+def operation(where: dict, verb: str, body, patch_type: str | None = None, subresource: str | None = None) -> dict:
+    """A generic operation on the object `where` names."""
+    op = {"verb": verb, "kind": where["kind"], "name": where["name"], "body": body}
+    if where.get("apiVersion"):
+        op["apiVersion"] = where["apiVersion"]
+    if where.get("namespace"):
+        op["namespace"] = where["namespace"]
+    if patch_type:
+        op["patch_type"] = patch_type
+    if subresource:
+        op["subresource"] = subresource
+    return op
+
+
+def meta(obj: dict) -> dict:
+    return obj.get("metadata") or {}
+
+
+def controller_of(obj: dict) -> dict | None:
+    return next((o for o in meta(obj).get("ownerReferences") or [] if o.get("controller")), None)
+
+
+def selects(selector: dict | None, labels: dict) -> bool:
+    """Whether a label selector (`matchLabels` and `matchExpressions`, or a Service's plain map) selects `labels`.
+    An empty selector selects nothing here: no object this module looks at uses one to mean everything."""
+    if not selector:
+        return False
+    if "matchLabels" not in selector and "matchExpressions" not in selector:
+        return all(labels.get(k) == v for k, v in selector.items())
+    if not selector.get("matchLabels") and not selector.get("matchExpressions"):
+        return False
+    if any(labels.get(k) != v for k, v in (selector.get("matchLabels") or {}).items()):
+        return False
+    for expr in selector.get("matchExpressions") or []:
+        key, op, values = expr.get("key"), expr.get("operator"), expr.get("values") or []
+        if op == "In" and labels.get(key) not in values:
+            return False
+        if op == "NotIn" and key in labels and labels[key] in values:
+            return False
+        if op == "Exists" and key not in labels:
+            return False
+        if op == "DoesNotExist" and key in labels:
+            return False
+    return True
+
+
+def pod_spec_path(kind: str) -> tuple[str, ...]:
+    """Where a kind keeps the pod spec its pods are made from."""
+    if kind == "CronJob":
+        return ("spec", "jobTemplate", "spec", "template", "spec")
+    if kind == "Pod":
+        return ("spec",)
+    return ("spec", "template", "spec")
+
+
+def nested(obj: dict, path: tuple[str, ...]) -> dict:
+    for key in path:
+        obj = (obj or {}).get(key) or {}
+    return obj
+
+
+def wrap(path: tuple[str, ...], value: dict) -> dict:
+    for key in reversed(path):
+        value = {key: value}
+    return value
+
+
+# ---------------------------------------------------------------- the spec
+
+
+class PlannedAction(ActionSpec):
+    """A typed action planned as exact operations. A subclass writes `plan_request(ctx, target, params)` (raise
+    `Refuse`, or return the plan, see `propose`) and, as it needs:
+
+    - `verbs`: every API verb its operations use (a proposal or a sealed copy with another one is refused);
+    - `check(ctx, sealed, verification, deadline)`: its own check of the result after each target was re-read, from
+      the sealed copy (`sealed["check"]` holds what the plan put under `check`): an HPA that can scale, a pod that
+      runs, a Service with endpoints, the objects a delete removed gone;
+    - `in_place(ops, observed)`: whether the cluster shows its operations applied (True), not applied (False) or
+      cannot tell (None, the default). A retried attempt that finds them applied verifies instead of reporting that an
+      earlier attempt may have applied part of it, and a first operation that broke off on a target found exactly as
+      proposed and not applied is refused (nothing changed) instead of reported unknown;
+    - `in_place_is_own`: True when `in_place` reads a mark only this proposal's own write leaves (a CSR condition with
+      its reason and time). Otherwise a retried attempt that finds the result in place reports `partially_applied` (an
+      earlier attempt or someone else may have done it), and `retry_before_write` should be False, so an attempt that failed before sending is not retried into
+      that doubt;
+    - `sealed_drift(ops, snapshot, observed)`: what else about the targets refuses an approval, beside the uid,
+      generation, content and selector matches `kube_operations` compares (a CSR's conditions).
+    """
+
+    # Offered on a resolved workload or node through the typed branch of propose_change; request-level otherwise.
+    workload_kinds: tuple[str, ...] = ()
+    target_kinds: tuple[str, ...] = ()
+    # The longest `check` may wait, inside what is left of the step; None: `kube_operations.MAX_CHECK_SECONDS`.
+    max_check_seconds: float | None = None
+    in_place_is_own: bool = False
+    # Its operations write only fields an unrelated spec change leaves alone (labels, annotations, a scale's replica
+    # count): on a first attempt another generation is not drift, and the fields it writes are compared instead, as
+    # they were when proposed (the plan's `objects`) and as they are now. `touched_words` names them in a refusal.
+    generation_free: bool = False
+    touched_words: str = "fields"
+
+    def planned_for(self, kind: str) -> bool:
+        return True
+
+    async def plan_request(self, ctx: StepContext, target: dict, params: dict) -> dict:
+        raise NotImplementedError
+
+    async def propose_request(self, ctx: StepContext, target: dict, change: dict) -> dict | None:
+        return await propose(ctx, self, target, change.get("params") or {})
+
+    async def check(self, ctx: StepContext, sealed: dict, verification: dict, deadline: float) -> dict | None:
+        return None
+
+    def in_place(self, ops: list[dict], observed: list[dict]) -> bool | None:
+        return None
+
+    def sealed_drift(self, ops: list[dict], snapshot: dict, observed: list[dict]) -> list[str]:
+        then = snapshot.get("touched")
+        if not then:
+            return []
+        changes = []
+        for op, was, now in zip(ops, then, observed):
+            if was and now.get("exists") and touched(op, now.get("object") or {}) != was:
+                changes.append(f"the {self.touched_words} this change sets on {ref(op['kind'], op.get('namespace'), op.get('name'))} changed since the proposal")
+        return changes
+
+
+def _at(obj, path: tuple[str, ...]):
+    for key in path:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(key)
+    return obj
+
+
+def touched(op: dict, obj: dict) -> str:
+    """A keyed fingerprint (never the values: the snapshot is shown to people) of the fields `op` writes, as `obj`
+    holds them."""
+    paths = operations.written_paths(op, obj) or []
+    return operations.fingerprint({"touched": {"/".join(p): _at(obj, p) for p in paths}})
+
+
+def _target_ref(op: dict) -> dict:
+    # A delete-collection's target has no name: its selector stands in for it.
+    name = op.get("name") or ((op.get("options") or {}).get("labelSelector")) or "all"
+    return {"kind": op["kind"], "namespace": op.get("namespace"), "name": name}
+
+
+async def propose(ctx: StepContext, spec, target: dict, params: dict) -> dict:
+    """Plan, dry-run and seal one planned action. The plan is a dict:
+
+    - `operations`: the generic operations (`tools/operations.py` shape), computed in code;
+    - `action_name`, `before`, `after`: what people read (no value that is never shown); `after` may be a function of
+      the dry-run result (a create shows the object as the dry run returned it);
+    - `risks` (`{level, message}`), `notes`, `risk_tier` (the action's own floor), `reversible`,
+      `touches_secrets`, `touches_agent_itself`: added to what the generic layer finds;
+    - `check`: what the action's own check of the result reads (sealed, and shown with the proposal);
+    - `target`: the object the change is about, when it is not the first operation's;
+    - `fields`: the action's own fields of the proposal (a delete's propagation, a create's `replace`);
+    - `snapshot`: facts sealed beside the generic snapshot, for the action's `sealed_drift`;
+    - `objects`: the object each operation writes, as read while planning (a `generation_free` action's fields are
+      fingerprinted from it);
+    - `gitops`: `{labels, annotations, nothing_to_persist}` of the object, for its GitOps owner. An owned object
+      adds a medium risk that the next reconcile undoes the change, and the proposal carries `ownership`,
+      `drift_notice` and `persistence`.
+
+    A plan of `{"result": ...}` is a finished proposal or refusal from elsewhere (a workload's pod goes to
+    `delete_pod`), returned as it is."""
+    try:
+        plan = await spec.plan_request(ctx, target or {}, params or {})
+    except Refuse as exc:
+        text = str(exc)
+        return refusal(text if "othing was proposed" in text else f"{text} Nothing was proposed.", asked_for=spec.name)
+    if "result" in plan:
+        return plan["result"]
+    foreign = sorted({op["verb"] for op in plan["operations"]} - set(spec.verbs))
+    if foreign:
+        raise ValueError(f"{spec.name} planned {', '.join(foreign)}, which its verbs do not declare")
+    if not sealing.available():
+        return kube_operations.sealing_missing()
+    checked, refused = await kube_operations.dry_run(ctx, plan["operations"], asked_for=spec.name)
+    if refused:
+        return refused
+    check = plan.get("check") or {}
+    facts = dict(plan.get("snapshot") or {})
+    if spec.generation_free and plan.get("objects"):
+        facts["touched"] = [touched(op, obj) for op, obj in zip(checked["operations"], plan["objects"])]
+    seal, refused = kube_operations.sealed_fields(checked, facts, check)
+    if refused:
+        return refused
+    exact = checked["operations"]
+    risks = [*(plan.get("risks") or []), *checked["risks"]]
+    tier = operations.raise_tier(checked["risk_tier"], plan.get("risk_tier") or "low")
+    notes = [*(plan.get("notes") or []), *kube_operations.dry_run_notes(checked, "the API does not declare a dry run for it, or it cannot be one")]
+    owner = {}
+    gitops = plan.get("gitops")
+    if gitops is not None:
+        chain = await ctx.tool("get_flux_chain")(gitops.get("labels") or {}, gitops.get("annotations") or {})
+        ownership = chain.get("ownership") or {}
+        notice = spec.lifetime_notice(ownership, chain)
+        if ownership.get("class") not in (None, "unowned"):
+            risks.append({"level": "medium", "message": notice})
+        owner = {"ownership": chain.get("ownership"), "drift_notice": notice,
+                 "persistence": persistence.build_hint(chain, [], nothing_to_persist=gitops.get("nothing_to_persist") or "Nothing to persist.")}
+    for risk in risks:
+        tier = operations.raise_tier(tier, risk.get("level") or "low")
+    about = plan.get("target") or _target_ref(exact[0])
+    pending_action = {
+        **(plan.get("fields") or {}),
+        "id": seal["id"],
+        "action": spec.name,
+        "kubernetes_change": True,
+        "action_name": plan["action_name"],
+        "namespace": about.get("namespace"),
+        "deployment": about.get("name") if about.get("kind") == "Deployment" else None,
+        "target": about,
+        "targets": checked["targets"],
+        "verbs": sorted({op["verb"] for op in exact}),
+        "categories": checked["categories"],
+        "risk_tier": tier,
+        "reversible": bool(checked["reversible"] and spec.reversible and plan.get("reversible", True)),
+        "touches_agent_itself": bool(checked["touches_agent_itself"] or plan.get("touches_agent_itself")),
+        "touches_secrets": bool(checked["touches_secrets"] or plan.get("touches_secrets")),
+        "before": plan.get("before"),
+        "after": plan["after"](checked) if callable(plan.get("after")) else plan.get("after"),
+        "risks": risks,
+        "notes": notes,
+        "operations_display": checked["operations_display"],
+        "dry_run": checked["dry_run"],
+        "check": check,
+        **owner,
+        "created_at": seal["created_at"],
+        "snapshot": seal["snapshot"],
+        "sealed_operations": seal["sealed_operations"],
+        "operations_digest": seal["operations_digest"],
+    }
+    return finish({"pending_action": pending_action, "requires_approval": True})
+
+
+# ---------------------------------------------------------------- checks of the result
+
+
+async def check_endpoints(ctx: StepContext, namespace: str, service: str, pods: int, deadline: float) -> dict:
+    """Whether a Service has a ready endpoint (its EndpointSlices), waited for until `deadline`. `pods`: how many pods
+    its selector matched when it was proposed (none: nothing to wait for)."""
+    if not pods:
+        return {"status": "succeeded", "ready_endpoints": 0, "detail": "No pod matched the selector when this was proposed, as the proposal said."}
+
+    async def probe():
+        slices = await listing(ctx, "EndpointSlice", namespace, quiet=True, label_selector=f"kubernetes.io/service-name={service}")
+        ready = sum(1 for s in slices for e in s.get("endpoints") or [] if (e.get("conditions") or {}).get("ready") is not False)
+        return ready > 0, ready
+
+    ok, ready = await wait_for(deadline, probe)
+    if ok:
+        return {"status": "succeeded", "ready_endpoints": ready}
+    return {"status": "applied_unverified", "ready_endpoints": ready,
+            "detail": f"Service {service} had no ready endpoint when the check ended, though {pods} pod(s) matched its selector."}
+
+
+# A container waiting for one of these reasons does not get further without a change.
+FAILING_REASONS = ("ImagePullBackOff", "ErrImagePull", "InvalidImageName", "CrashLoopBackOff", "CreateContainerConfigError", "CreateContainerError", "RunContainerError")
+
+
+async def check_pod(ctx: StepContext, namespace: str, name: str, deadline: float, ephemeral: str | None = None) -> dict:
+    """Whether a pod (or one of its ephemeral containers) runs, waited for until `deadline`: `succeeded` once it runs
+    (or a pod has completed, or an ephemeral container exited 0), `new_pods_failing` with the reason when it waits for
+    one of `FAILING_REASONS`, failed, or an ephemeral container exited non-zero, `in_progress` when it is still
+    starting."""
+
+    async def probe():
+        pod = await read(ctx, "Pod", namespace, name)
+        if pod is None:
+            return True, {"status": "applied_unverified", "detail": f"Pod {namespace}/{name} was not found after the change."}
+        status = pod.get("status") or {}
+        statuses = status.get("ephemeralContainerStatuses" if ephemeral else "containerStatuses") or []
+        if ephemeral:
+            statuses = [s for s in statuses if s.get("name") == ephemeral]
+        waiting = [(s.get("name"), (s.get("state") or {}).get("waiting", {}).get("reason")) for s in statuses if (s.get("state") or {}).get("waiting")]
+        failing = [(n, r) for n, r in waiting if r in FAILING_REASONS]
+        if failing:
+            return True, {"status": "new_pods_failing", "phase": status.get("phase"), "failing": [{"container": n, "reason": r} for n, r in failing]}
+        if ephemeral:
+            if any((s.get("state") or {}).get("running") for s in statuses):
+                return True, {"status": "succeeded", "container": ephemeral}
+            ended = next(((s.get("state") or {})["terminated"] for s in statuses if (s.get("state") or {}).get("terminated")), None)
+            if ended is not None:
+                return True, _ended(ephemeral, ended)
+            return False, {"status": "in_progress", "detail": f"Ephemeral container {ephemeral} was not running yet when the check ended."}
+        phase = status.get("phase")
+        if phase in ("Running", "Succeeded"):
+            return True, {"status": "succeeded", "phase": phase}
+        if phase == "Failed":
+            return True, {"status": "new_pods_failing", "phase": phase, "reason": status.get("reason")}
+        return False, {"status": "in_progress", "phase": phase, "detail": f"Pod {namespace}/{name} was {phase or 'not scheduled'} when the check ended."}
+
+    _done, outcome = await wait_for(deadline, probe)
+    return outcome
+
+
+def _ended(container: str, terminated: dict) -> dict:
+    """The outcome of an ephemeral container that already ran and exited (a short command, or one that failed to
+    start): `succeeded` with exit code 0, else `new_pods_failing` with its reason and the kubelet's message."""
+    code, reason = terminated.get("exitCode"), terminated.get("reason")
+    # The container's own text: fenced as untrusted, and kept out of the detail.
+    message = cluster_message(bounded(str(clean_value(terminated.get("message"))), 500)) if terminated.get("message") else None
+    detail = f"Ephemeral container {container} ran and exited ({reason or 'no reason given'}, exit code {code})."
+    if code == 0:
+        return {"status": "succeeded", "container": container, "exit_code": code, "reason": reason, "detail": detail}
+    return {"status": "new_pods_failing", "failing": [{"container": container, "reason": reason, "exit_code": code, **({"message": message} if message else {})}],
+            "detail": detail}
+
+
+async def wait_for(deadline: float, probe):
+    """Call `probe()` (async; `(done, value)`) until it is done or the deadline passes: `(done, value)` of the last call."""
+    while True:
+        done, value = await probe()
+        if done or time.monotonic() >= deadline:
+            return done, value
+        await asyncio.sleep(max(0.0, min(rollout.POLL_SECONDS, deadline - time.monotonic())))

@@ -5,15 +5,26 @@ table carries nothing a view does not. `Container` is not an API kind: one row p
 active pod, joined with metrics.k8s.io usage — what "CPU and memory limits and usage of every pod" asks for
 (stg, 2026-11-19: the health check answered it with the unhealthy pods only).
 
+Kinds the catalog has no view for (any other built-in kind, every custom resource, aggregated APIs) are tables
+too: `from_server_table` takes the Table the API server prints for the kind (its columns, a custom resource's
+additionalPrinterColumns included) and `from_objects` the top-level scalar fields when the server prints none.
+Their columns are only known once they are read, so each carries its types with it (`apply(..., types=)`).
+
 Nothing here talks to the model. The query it applies has already been checked by `query_resources`.
 """
 
+import json
 import math
 import re
+from datetime import datetime, timezone
 
-from . import catalog, governance, quantities
+from . import catalog, governance, quantities, views
+from .redact import bounded
 
 MAX_ROWS = 200
+# A table read from the cluster has no fixed columns, so its size is bounded in characters too: it lands in a model
+# prompt, an A2A artifact and Temporal history (the same bound as `kube_read`'s answers).
+MAX_RESULT_CHARS = 60_000
 OPS = ("=", "!=", ">", ">=", "<", "<=", "contains", "not_contains")
 
 CONTAINER_COLUMNS = [
@@ -36,18 +47,8 @@ CONTAINER_COLUMNS = [
     "memory_usage_pct_of_request",
     "memory_usage_pct_of_limit",
 ]
-# Columns holding Kubernetes quantities: compared and sorted by value, not as text.
-QUANTITY_COLUMNS = {
-    "cpu_request": "cpu",
-    "cpu_limit": "cpu",
-    "cpu_usage": "cpu",
-    "memory_request": "memory",
-    "memory_limit": "memory",
-    "memory_usage": "memory",
-    "cpu_allocatable": "cpu",
-    "memory_allocatable": "memory",
-    "capacity": "memory",  # storage quantities compare the same way
-}
+# Quantity types: compared and sorted by value, not as text (a storage quantity compares like a memory one).
+_QUANTITY_RESOURCE = {"cpu": "cpu", "memory": "memory", "storage": "memory"}
 _IDENTITY = ("namespace", "name", "pod", "container")
 
 # ---------------------------------------------------------------- column types (the data contract)
@@ -61,6 +62,7 @@ TYPES = {
     "number": "decimal number",
     "boolean": "true/false",
     "timestamp": "RFC 3339 date-time string",
+    "age": "kubectl-style age string (45s, 12m, 5h, 3d, 5d3h, 2y45d); compared and sorted by duration",
     "cpu": "Kubernetes CPU quantity string (e.g. 500m, 2); usage is in whole millicores (e.g. 741m)",
     "memory": "Kubernetes memory quantity string (e.g. 512Mi, 2Gi); usage is in whole Mi (e.g. 2488Mi)",
     "storage": "Kubernetes storage quantity string (e.g. 10Gi)",
@@ -175,6 +177,146 @@ def container_rows(pods: list[dict], usage: dict | None) -> list[dict]:
     return rows
 
 
+# ---------------------------------------------------------------- kinds read from the cluster
+
+MAX_COLUMNS = 40
+MAX_CELL_CHARS = 500
+_KEY_CHARS = 60
+# What every table of a kind found through discovery has, whatever else the server prints.
+DISCOVERED_IDENTITY = ("namespace", "name")
+_RESERVED = {"namespace", "name", "created_at", "age"}
+
+
+def column_key(header) -> str:
+    """A column header as its column name: "Nominated Node" is `nominated_node`, "CPU(cores)" `cpu_cores`. Lower
+    case, every run of anything but letters, digits, "_" and "." one "_", at most 60 characters: the header is
+    text the cluster wrote and becomes a name the caller and the model use."""
+    text = re.sub(r"[^a-z0-9_.]+", "_", str(header or "").lower()).strip("_.")
+    return text[:_KEY_CHARS].strip("_.") or "column"
+
+
+def _unique(key: str, used: set) -> str:
+    base, n = key, 2
+    while key in used:
+        key = f"{base[: _KEY_CHARS - 4]}_{n}"
+        n += 1
+    used.add(key)
+    return key
+
+
+def _scalar(cell):
+    """A cell as one JSON scalar, text bounded; an object or list (a printer column can hold one) becomes its JSON."""
+    if cell is None or isinstance(cell, bool):
+        return cell
+    if isinstance(cell, (int, float)):
+        return cell if math.isfinite(cell) else None
+    if isinstance(cell, str):
+        return bounded(cell, MAX_CELL_CHARS)
+    return bounded(json.dumps(cell, default=str, sort_keys=True), MAX_CELL_CHARS)
+
+
+def _is_int(cell) -> bool:
+    return isinstance(cell, int) and not isinstance(cell, bool)
+
+
+def _column_type(declared: str | None, key: str, cells: list) -> tuple[str, list]:
+    """The type of one column and its cells (converted to text when they do not agree). What the cells hold
+    decides, because declared types are loose: a Secret's `Data` column is declared `string` and holds
+    integers, an age is a `date` column holding `5d3h`. A column whose cells are text is `cluster_text`: for a
+    kind with no hand-written view nothing says which text the cluster wrote and which the agent did, so all of it
+    is treated as written by the cluster (untrusted, never instructions)."""
+    present = [c for c in cells if c is not None]
+    if not present:
+        return {"integer": "integer", "number": "number", "boolean": "boolean", "date": "age"}.get(declared or "", "cluster_text"), cells
+    if all(_is_int(c) for c in present):
+        return ("number" if declared == "number" else "integer"), cells
+    if all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in present):
+        return "number", cells
+    if all(isinstance(c, bool) for c in present):
+        return "boolean", cells
+    if (declared == "date" or key == "age") and all(isinstance(c, str) and _AGE.fullmatch(c) for c in present):
+        return "age", cells
+    return "cluster_text", [None if c is None else (json.dumps(c) if isinstance(c, bool) else str(c)) for c in cells]
+
+
+def _assemble(namespaced: bool, identities: list[dict], keys: list[str], cells: dict, declared: dict) -> dict:
+    """`identities` are each row's name, namespace, created_at (and age); `cells` is key -> that column's cells."""
+    columns = (["namespace"] if namespaced else []) + ["name"]
+    types = {"namespace": "string", "name": "string", "age": "age", "created_at": "timestamp"}
+    converted = {}
+    for key in keys:
+        types[key], converted[key] = _column_type(declared.get(key), key, cells[key])
+    has_age = any(i.get("age") for i in identities)
+    order = columns + keys + (["age"] if has_age else []) + ["created_at"]
+    rows = []
+    for position, ident in enumerate(identities):
+        row = {c: ident.get(c) for c in ("namespace", "name", "age", "created_at") if c in order}
+        row.update({key: converted[key][position] for key in keys})
+        rows.append(row)
+    return {"columns": order, "types": {c: types[c] for c in order}, "rows": rows}
+
+
+def _identity(name, namespace, created, namespaced: bool) -> dict:
+    created = created if conforms("timestamp", created) else None
+    return {
+        "name": bounded(name, 253) if isinstance(name, str) else None,
+        "namespace": bounded(namespace, 253) if namespaced and isinstance(namespace, str) else None,
+        "created_at": created,
+    }
+
+
+def from_server_table(raw: dict, namespaced: bool) -> dict:
+    """The rows of `Kube.list_table`'s Table (already sanitized): `{"columns", "types", "rows"}`. Name and
+    namespace come from each row's object metadata (the server's own `Name` column is that name); the other
+    columns are the server's, named by `column_key`, and `created_at` is the creation time."""
+    used = {"namespace", "name", "created_at"}  # the server's own Age column keeps its name
+    keys: list = []
+    name_at = None
+    for position, definition in enumerate((raw.get("columns") or [])[:MAX_COLUMNS]):
+        key = column_key(definition.get("name"))
+        if name_at is None and key == "name":
+            name_at = position
+            keys.append(None)
+        else:
+            keys.append(_unique(key, used))
+    declared = {key: definition.get("type") for key, definition in zip(keys, raw.get("columns") or []) if key}
+    kept = [key for key in keys if key]
+    identities, cells = [], {key: [] for key in kept}
+    for row in raw.get("rows") or []:
+        values = row.get("cells") or []
+        values = list(values) + [None] * (len(keys) - len(values))
+        name = row.get("name") or (values[name_at] if name_at is not None else None)
+        identity = _identity(name, row.get("namespace"), row.get("created_at"), namespaced)
+        identities.append({**identity, "age": None})
+        for key, value in zip(keys, values):
+            if key:
+                cells[key].append(_scalar(value))
+    return _assemble(namespaced, identities, kept, cells, declared)
+
+
+def from_objects(items: list, namespaced: bool) -> dict:
+    """Rows for a kind whose server prints no Table, from its cleaned objects: name, namespace, age, creation time
+    and `views.table_fields` (top-level scalars, `spec.<key>`, `status.<key>`), at most `MAX_COLUMNS` columns."""
+    identities, field_rows, keys = [], [], []
+    for obj in items:
+        if not isinstance(obj, dict):
+            continue
+        meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
+        identity = _identity(meta.get("name"), meta.get("namespace"), meta.get("creationTimestamp"), namespaced)
+        identities.append({**identity, "age": catalog.age(identity["created_at"])})
+        fields = {}
+        for key, value in views.table_fields(obj).items():
+            key = column_key(key)
+            if key in _RESERVED or key in fields:
+                continue
+            fields[key] = _scalar(value)
+            if key not in keys and len(keys) < MAX_COLUMNS - len(_RESERVED):
+                keys.append(key)
+        field_rows.append(fields)
+    cells = {key: [fields.get(key) for fields in field_rows] for key in keys}
+    return _assemble(namespaced, identities, keys, cells, {})
+
+
 # ---------------------------------------------------------------- filter, sort, project
 
 
@@ -190,26 +332,51 @@ def _number(value) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _comparable(column: str, value):
-    """`(kind, key)`: ("num", float) for quantities and numbers, ("text", str) otherwise, None for empty."""
+_AGE = re.compile(r"(?:\d+[ydhms])+")
+_AGE_PART = re.compile(r"(\d+)([ydhms])")
+_AGE_SECONDS = {"y": 365 * 86400, "d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
+def _age_seconds(value) -> float | None:
+    text = str(value).strip()
+    if not _AGE.fullmatch(text):
+        return None
+    return float(sum(int(n) * _AGE_SECONDS[unit] for n, unit in _AGE_PART.findall(text)))
+
+
+def _epoch(value) -> float | None:
+    """Seconds since the epoch of an RFC 3339 date-time or an ISO date (UTC when it names no zone)."""
+    try:
+        moment = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def _comparable(type_: str | None, value):
+    """`(kind, key)`: ("num", float) for quantities, ages, dates and numbers, ("text", str) otherwise, None for
+    empty. How a value compares follows the column's declared type, never its name."""
     if value is None or value == "":
         return None
-    if column in QUANTITY_COLUMNS:
-        units = _units(QUANTITY_COLUMNS[column], value)
+    if type_ in _QUANTITY_RESOURCE:
+        units = _units(_QUANTITY_RESOURCE[type_], value)
         return ("num", float(units)) if units is not None else ("text", str(value).casefold())
+    if type_ in ("age", "timestamp"):
+        parsed = _age_seconds(value) if type_ == "age" else _epoch(value)
+        return ("num", parsed) if parsed is not None else ("text", str(value).casefold())
     number = _number(value)
     if number is not None:
         return ("num", number)
     return ("text", str(value).casefold())
 
 
-def _matches(row: dict, f: dict) -> bool:
+def _matches(row: dict, f: dict, types: dict) -> bool:
     column, op, wanted = f["column"], f["op"], f.get("value")
     have = row.get(column)
     if op in ("contains", "not_contains"):
         found = have is not None and str(wanted).casefold() in str(have).casefold()
         return found if op == "contains" else not found
-    a, b = _comparable(column, have), _comparable(column, wanted)
+    a, b = _comparable(types.get(column), have), _comparable(types.get(column), wanted)
     if op in ("=", "!="):
         if a is None or b is None:
             same = a is None and b is None
@@ -224,33 +391,56 @@ def _matches(row: dict, f: dict) -> bool:
     return {">": a[1] > b[1], ">=": a[1] >= b[1], "<": a[1] < b[1], "<=": a[1] <= b[1]}[op]
 
 
-def _sort_pass(rows: list[dict], column: str, descending: bool) -> list[dict]:
+def _sort_pass(rows: list[dict], column: str, descending: bool, type_: str | None) -> list[dict]:
     """One stable sort by `column`: numbers (by value), then text, then missing values — missing always last,
     whichever the direction."""
     nums, texts, missing = [], [], []
     for row in rows:
-        key = _comparable(column, row.get(column))
+        key = _comparable(type_, row.get(column))
         (missing if key is None else nums if key[0] == "num" else texts).append((key, row))
     nums.sort(key=lambda kr: kr[0][1], reverse=descending)
     texts.sort(key=lambda kr: kr[0][1], reverse=descending)
     return [row for _key, row in nums + texts + missing]
 
 
-def apply(kind: str, rows: list[dict], cols: list[str], filters: list[dict], sort: list[dict], select: list[str] | None, limit: int) -> dict:
+def apply(
+    kind: str,
+    rows: list[dict],
+    cols: list[str],
+    filters: list[dict],
+    sort: list[dict],
+    select: list[str] | None,
+    limit: int,
+    types: dict | None = None,
+    identity: tuple | None = None,
+    max_chars: int | None = None,
+) -> dict:
     """Filter, sort (stable; missing values last), project and cap. Returns the table: `columns` once and
-    `rows` as lists, plus how many matched and how many are returned."""
-    matched = [r for r in rows if all(_matches(r, f) for f in filters)]
+    `rows` as lists, plus how many matched and how many are returned. `types` (column -> type) is given for a
+    table read from the cluster, whose columns the catalog does not know; `identity` are the columns always shown;
+    `max_chars` cuts the rows (and says so in `truncated`) once their JSON would exceed it, one row at least."""
+    types = types or {c: column_type(kind, c) for c in cols}
+    identity = identity or _IDENTITY
+    matched = [r for r in rows if all(_matches(r, f, types) for f in filters)]
     for spec in reversed(sort):  # last key first, so the first key decides
-        matched = _sort_pass(matched, spec["column"], bool(spec.get("desc")))
+        matched = _sort_pass(matched, spec["column"], bool(spec.get("desc")), types.get(spec["column"]))
     shown = [c for c in (select or cols) if c in cols]
-    for ident in reversed([c for c in _IDENTITY if c in cols]):
+    for ident in reversed([c for c in identity if c in cols]):
         if ident not in shown:
             shown.insert(0, ident)
-    capped = matched[: max(1, min(limit, MAX_ROWS))]
+    capped = [[r.get(c) for c in shown] for r in matched[: max(1, min(limit, MAX_ROWS))]]
+    if max_chars is not None:
+        room, kept = max_chars - len(json.dumps(shown)), []
+        for row in capped:
+            room -= len(json.dumps(row, default=str)) + 2
+            if room < 0 and kept:
+                break
+            kept.append(row)
+        capped = kept
     return {
         "columns": shown,
-        "column_types": [column_type(kind, c) for c in shown],
-        "rows": [[r.get(c) for c in shown] for r in capped],
+        "column_types": [types.get(c) or "string" for c in shown],
+        "rows": capped,
         "matched": len(matched),
         "returned": len(capped),
         "truncated": len(capped) < len(matched),
@@ -277,6 +467,8 @@ def conforms(type_: str, value) -> bool:
         return isinstance(value, bool)
     if type_ == "timestamp":
         return isinstance(value, str) and bool(_TIMESTAMP.match(value))
+    if type_ == "age":
+        return isinstance(value, str) and bool(_AGE.fullmatch(value))
     if type_ in ("cpu", "memory", "storage"):
         return isinstance(value, str) and bool(_QUANTITY.fullmatch(value))
     if type_ == "integer_or_string":

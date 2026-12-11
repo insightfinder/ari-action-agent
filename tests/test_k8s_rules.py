@@ -102,7 +102,7 @@ def test_redact_text_scrubs_known_token_formats(token):
 
 
 def test_redact_text_scrubs_pem_blocks():
-    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----"
+    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----"  # gitleaks:allow
     assert "MIIabc" not in redact.redact_text(f"key:\n{pem}\n")
 
 

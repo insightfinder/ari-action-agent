@@ -1,11 +1,13 @@
 # Declarative capability registry for the `k8s` agent kind.
 #
 # The `tools` list on each entry is the structural half of the
-# approve-before-change gate: `patch_workload` (the only real write)
-# appears on exactly one capability, so no other can reach it whatever its
-# prompt says. `propose_change` gets `dry_run_patch`, which is always a
-# server-side dry run. `apply_approved_change`'s own code is the other half:
-# it refuses to run without a confirmed proposal (ctx.confirmed).
+# approve-before-change gate: `patch_workload` and `execute_operations`
+# (the only real writes, and the only way to exec, attach or proxy) appear
+# on exactly one capability, so no other can reach them whatever its prompt
+# says. `propose_change` gets `dry_run_patch` and `dry_run_operations`,
+# which are always a server-side dry run. `apply_approved_change`'s own
+# code is the other half: it refuses to run without a confirmed proposal
+# (ctx.confirmed).
 
 capabilities:
   find_workload:
@@ -13,10 +15,13 @@ capabilities:
     description: >
       Resolves which workload (Deployment, StatefulSet, DaemonSet or
       CronJob) or node the request is about (or that it is about a whole namespace or the whole
-      cluster); for a request to resize a disk, the PVC it names. The answer must exist in the live cluster; ambiguous matches
-      come back as candidates instead of a guess. Read-only. Almost always
-      the first step. Optional param: `namespace`.
-    tools: [list_workloads, list_nodes, list_pvcs, llm_complete]
+      cluster); for a request to resize a disk, the PVC it names; for a request to reconcile,
+      suspend or resume a Flux object, the HelmRelease, Kustomization or source it names. The answer must exist in the live cluster; ambiguous matches
+      come back as candidates instead of a guess, and a request about no
+      workload at all (a namespace to create, RBAC, a ConfigMap) comes back
+      with no resolution, which is not a refusal. Read-only. The first step
+      before check_health and propose_change. Optional param: `namespace`.
+    tools: [list_workloads, list_nodes, list_pvcs, list_flux_objects, llm_complete]
     retry:
       max_attempts: 2
       backoff_seconds: 5
@@ -45,41 +50,75 @@ capabilities:
   query_resources:
     module: k8s_agent.capabilities.query_resources
     description: >
-      Lists objects of any kind this agent can read as a table — pods,
-      per-container CPU/memory requests, limits and usage (kind Container),
-      Deployments, StatefulSets, Jobs, Services, Ingresses, PVCs, nodes,
-      events, HPAs, KEDA ScaledObjects and more — filtered, sorted and
-      capped in code, with how many rows matched. For "list / show / which /
-      table of ..." questions, including all pods with their limits and
-      usage. Read-only. Optional param: `namespace`.
-    tools: [llm_complete, list_views, namespace_names, get_pod_metrics]
+      Lists the objects of any kind the API server serves as a table, with
+      the columns kubectl get prints: pods, per-container CPU/memory requests,
+      limits and usage (kind Container), Deployments, StatefulSets, Jobs,
+      Services, Ingresses, PVCs, nodes, events, HPAs, ScaledObjects, and every
+      other kind including custom resources (Certificates, Applications,
+      Kustomizations, any CRD), RBAC, ServiceAccounts and Secrets (names,
+      types and key counts, never values). Filtered, sorted and capped in
+      code, with how many rows matched. For "list / show / which / how many /
+      table of ..." questions about all objects of a kind, including all
+      pods with their limits and usage and "list all <custom resource kind>".
+      Read-only. Optional param: `namespace`.
+    tools: [llm_complete, list_views, resolve_kind, list_table, namespace_names, get_pod_metrics]
     retry:
       max_attempts: 2
       backoff_seconds: 5
     timeout_seconds: 180
 
+  read_resources:
+    module: k8s_agent.capabilities.read_resources
+    description: >
+      Reads anything the API server serves and returns it in full,
+      sanitized: one object or a list of any kind (custom resources, RBAC,
+      ConfigMaps, Secrets with every value masked), a pod's log (any
+      container, previous run, tail, since), a short bounded watch, the
+      kinds the API serves, non-resource paths (/version, /healthz,
+      /metrics, /openapi/v3), and which Kubernetes features this cluster
+      supports (the API server's and the kubelets' own feature-gate state, for
+      "does this cluster support X", "which features are on"), kubectl
+      describe, explain, wait / rollout status, diff (what a stated change
+      would do, from a server-side dry run), top, rollout history, and
+      auth can-i / whoami for the agent itself. For "show / describe / get
+      the yaml of ..." and anything a table does not show; listing all
+      objects of a kind goes to query_resources. Read-only, no approval. It
+      cannot exec, attach, proxy, port-forward or cp: those go through
+      propose_change. Optional param: `namespace`.
+    tools: [llm_complete, kube_read, get_cluster_features]
+    retry:
+      max_attempts: 2
+      backoff_seconds: 5
+    timeout_seconds: 420
+
   propose_change:
     module: k8s_agent.capabilities.propose_change
     description: >
-      For any requested change to a Deployment — its replicas, its KEDA/HPA
-      min or max, CPU/memory requests/limits (rolls its pods; memory is lowered
-      only to at least 1.2 times its current usage), CPU/memory of
-      one of its running pods in place (no rollout; needs Kubernetes
-      in-place pod resize, read live from the cluster), a rolling restart,
-      deleting one of its pods (never the only ready one), more time for a
-      container to start (a startup probe copying its liveness check, or a
-      longer existing one; never less time, never liveness or readiness);
-      and growing a
-      disk (a PVC a StatefulSet's claim template created, to a size the
-      request names; never smaller). StatefulSets, DaemonSets, CronJobs and nodes
-      are otherwise read only: a change to one is refused.
-      Actions without a stated value only when the request itself asks for
-      them. Works out the exact change,
-      checks it (autoscaler rules, replica floor of 1, node-capacity cap,
-      capacity and Cluster Autoscaler outlook, pre-flight risks), dry-runs
-      it against the API server, and pauses for a person's approval. Never
-      changes the cluster. Refuses (with the reason) anything not explicit
-      enough or not allowed.
+      For any requested change to anything in the cluster, and for running a
+      command in a container (exec), attaching to one, or a request through
+      the API server's proxy to a pod, service or node. Common changes are
+      planned in code: a Deployment's replicas, KEDA/HPA min or max, CPU/memory
+      of one running pod in place, rollback and pause/resume; for a Deployment,
+      StatefulSet or DaemonSet CPU/memory requests/limits (rolls its pods), a
+      rolling restart, deleting one of its pods, an image change and more time
+      for a container to start; a StatefulSet's replicas; a CronJob's suspend,
+      resume or a run now; a node's cordon, uncordon or drain; growing a
+      disk (a PVC); labels and annotations on any object, a node's taints,
+      a workload's environment variables or ServiceAccount, a Service's
+      selector, a role binding's subjects, an HPA for a workload, a Service
+      exposing a workload, a single pod from an image, a debugging container
+      (in a pod, on a node, or in a copy of a pod), and the replicas of any
+      kind with a scale subresource. Every other Kubernetes
+      operation (create, update, patch, server-side apply, delete, delete by
+      selector, any subresource, on any kind including StatefulSets,
+      DaemonSets, CronJobs, nodes, namespaces, RBAC, Secrets and custom
+      resources; several operations in order) is written out, checked
+      against API discovery and dry-run against the API server. Works with
+      or without a resolved workload. Pauses for a person's approval with
+      the exact operations, the dry-run result, a risk tier, whether it can
+      be reversed and whether it touches the agent itself. Never changes the
+      cluster. Refuses (with the reason) what is not explicit enough or what
+      the API server rejects.
     tools:
       - llm_complete
       - get_deployment
@@ -93,12 +132,25 @@ capabilities:
       - get_pod
       - get_replicaset_controller
       - get_resize_support
+      - get_cluster_features
       - get_workload
       - get_pvc
       - get_storageclass
       - list_statefulsets
       - get_pod_metrics
+      - get_node_state
+      - list_node_pods
+      - get_statefulset
+      - list_replicasets
+      - find_workload_autoscaler
+      - get_cronjob_state
+      - list_pvcs
+      - get_flux_object
       - dry_run_patch
+      - kube_read
+      - dry_run_operations
+      - inspect_objects
+      - list_objects
     retry:
       max_attempts: 2
       backoff_seconds: 5
@@ -113,7 +165,17 @@ capabilities:
       cluster state (rollout progress, failing new pods, pods that cannot be
       scheduled and why; for an in-place pod resize, the values the kubelet
       reports as applied on the same pod; for a deleted pod, its replacement
-      ready and stable; for a grown disk, the PVC's capacity). Never planned directly — reachable only through
+      ready and stable; for a grown disk, the PVC's capacity; for a manual
+      CronJob run, the Job; for a cordon, spec.unschedulable held; for a
+      drain, the node empty of evicted pods, budgets honoured; for a Flux
+      reconcile or resume, the controller's handling of the request and the
+      Ready condition; for an HPA, its conditions; for a new Service or a
+      changed selector, a ready endpoint; for a new pod or debugging
+      container, that it runs; for a NoExecute taint, the pods it evicts
+      gone). A proposal of
+      generic operations runs them in order from its sealed copy, stops at
+      the first failure and reports what was done, what failed and what was
+      not run. Never planned directly — reachable only through
       the approval of a propose_change proposal.
     tools:
       - get_deployment
@@ -135,6 +197,28 @@ capabilities:
       - wait_pvc_expanded
       - get_flux_chain
       - get_field_owners
+      - get_node_state
+      - list_node_pods
+      - get_statefulset
+      - list_replicasets
+      - find_workload_autoscaler
+      - get_cronjob_state
+      - get_job
+      - list_pvcs
+      - list_pdbs
+      - wait_workload_rollout
+      - wait_paused
+      - wait_cronjob_suspend
+      - wait_job
+      - wait_node_schedulable
+      - wait_drain
+      - get_flux_object
+      - wait_flux
+      - observe_operations
+      - execute_operations
+      - kube_read
+      - wait_deleted
+      - list_objects
     # A second attempt (the worker died, or a read failed, mid-step) finds the
     # approved values already in place and verifies instead of writing again,
     # when this agent's field manager owns the fields it changed.

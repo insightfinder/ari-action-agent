@@ -1,5 +1,5 @@
-"""Node capacity: the per-pod cap for resource changes, whether new pods
-will fit, and what the Cluster Autoscaler says when they don't.
+"""Node capacity: the most one container can be given on this hardware (the threshold of the node-fit risk of a
+resource change; the value asked for is never lowered to it), whether new pods will fit, and what the Cluster Autoscaler says when they don't.
 
 The EKS clusters this agent runs in normally have the Cluster Autoscaler
 (CA), so a pod that does not fit *today* is normally just waiting for a

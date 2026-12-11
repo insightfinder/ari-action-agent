@@ -1,4 +1,7 @@
-"""`expand_pvc`: grow one StatefulSet claim-template PVC to a size the request names; everything else refused.
+"""`expand_pvc`: grow one PVC to a size the request names. Impossible or undefined requests are refused (a size that
+is not larger, an unbound PVC, a StorageClass without expansion); what only makes it risky (a PVC Helm, Flux or
+Argo re-applies, one no StatefulSet claim template made, an operator-managed StatefulSet, a size beyond the usual
+step) is a `high` risk on the proposal; the caller's guardrail decides what is allowed.
 
 Uses the cluster of test_k8s_change_actions.py, plus StatefulSet `db` with claim template `data` (PVCs
 data-db-0/1), a Helm-rendered PVC that shares the Deployment `checkout`'s name, and StorageClasses.
@@ -28,8 +31,6 @@ _GROW = "expand pvc data-db-0 in namespace shop to 20Gi"
 
 @pytest.fixture
 def cluster(monkeypatch):
-    monkeypatch.delenv("K8S_AGENT_PROTECTED_NAMESPACES", raising=False)
-    monkeypatch.delenv("K8S_AGENT_PROTECTED_WORKLOADS", raising=False)
     fake = build_cluster(monkeypatch)
     fake.objects["StatefulSet"] = [fx.statefulset("db", labels=fx.HELM_LABELS, claim_templates={"data": "10Gi"})]
     fake.objects["PersistentVolumeClaim"] = [
@@ -145,13 +146,11 @@ async def test_growing_a_claim_template_pvc_is_proposed_by_code_alone(cluster):
 @pytest.mark.parametrize(
     "prompt,reason",
     [
-        ("shrink pvc data-db-0 in namespace shop to 5Gi", "only grows a disk"),
-        ("expand pvc data-db-0 in namespace shop to 10Gi", "only grows a disk"),
-        ("expand pvc data-db-0 in namespace shop to 61Gi", "at most 60Gi"),
+        ("shrink pvc data-db-0 in namespace shop to 5Gi", "is smaller, and a volume cannot be made smaller"),
+        ("expand pvc data-db-0 in namespace shop to 10Gi", "already has 10Gi; nothing to change"),
         ("expand pvc data-db-0 in namespace shop to 15Gi or 20Gi", "several sizes"),
         ("expand pvc data-db-0 in namespace shop", "no size"),
         ("expand pvc data-db-0 in namespace shop to 30Gi by adding 10Gi", "both a size to reach"),
-        ("expand pvc data-db-0 in namespace shop by 51Gi", "at most 60Gi"),
     ],
 )
 @pytest.mark.asyncio
@@ -159,6 +158,18 @@ async def test_sizes_that_are_not_a_clear_larger_size_are_refused(cluster, promp
     result = await _propose(prompt)
     assert reason in result["refusal"]["reason"], result
     assert not cluster.patches
+
+
+@pytest.mark.parametrize(
+    "prompt", ["expand pvc data-db-0 in namespace shop to 61Gi", "expand pvc data-db-0 in namespace shop by 51Gi"]
+)
+@pytest.mark.asyncio
+async def test_a_size_beyond_the_usual_step_is_proposed_as_written_with_a_high_risk(cluster, prompt):
+    pa = (await _propose(prompt))["pending_action"]
+    assert pa["storage"] == "61Gi" and pa["risk_tier"] == "high"
+    [step] = [r for r in pa["risks"] if "more than a usual step" in r["message"]]
+    assert step["level"] == "high" and "is 60Gi (now 10Gi)" in step["message"] and "slipped digit" in step["message"]
+    assert cluster.patches[0]["body"]["spec"] == {"resources": {"requests": {"storage": "61Gi"}}}
 
 
 @pytest.mark.asyncio
@@ -172,9 +183,9 @@ async def test_the_ebs_note_also_covers_the_in_tree_provisioner(cluster):
 
 
 @pytest.mark.asyncio
-async def test_the_cap_allows_fifty_gi_more_for_a_small_disk(cluster):
-    result = await _propose("expand pvc data-db-0 in namespace shop to 60Gi")
-    assert result["pending_action"]["storage"] == "60Gi"
+async def test_the_usual_step_allows_fifty_gi_more_for_a_small_disk(cluster):
+    pa = (await _propose("expand pvc data-db-0 in namespace shop to 60Gi"))["pending_action"]
+    assert pa["storage"] == "60Gi" and not any("usual step" in r["message"] for r in pa["risks"])
 
 
 @pytest.mark.parametrize(
@@ -218,46 +229,61 @@ async def test_from_and_to_takes_the_target(cluster):
     ],
 )
 @pytest.mark.asyncio
-async def test_a_pvc_something_re_applies_is_refused(cluster, name, pvc, reason):
+async def test_a_pvc_something_re_applies_is_proposed_with_a_high_risk(cluster, name, pvc, reason):
     if pvc is not None:
         cluster.objects["PersistentVolumeClaim"] = [p for p in cluster.objects["PersistentVolumeClaim"] if p["metadata"]["name"] != name] + [pvc]
-    result = await _propose(f"expand pvc {name} in namespace shop to 20Gi", name)
-    assert reason in result["refusal"]["reason"], result
-    assert not cluster.patches
+    pa = (await _propose(f"expand pvc {name} in namespace shop to 20Gi", name))["pending_action"]
+    [risk] = [r for r in pa["risks"] if reason in r["message"]]
+    assert risk["level"] == "high" and pa["risk_tier"] == "high" and pa["storage"] == "20Gi"
+    assert [p["dry_run"] for p in cluster.patches] == [True]
 
 
 @pytest.mark.asyncio
-async def test_a_pvc_applied_with_kubectl_is_refused(cluster):
+async def test_a_git_rendered_pvc_says_the_next_upgrade_fails_until_git_catches_up(cluster):
+    pa = (await _propose("expand pvc checkout in namespace shop to 10Gi", "checkout"))["pending_action"]
+    [risk] = [r for r in pa["risks"] if "Flux HelmRelease shop/shop" in r["message"]]
+    assert "field can not be less than status.capacity" in risk["message"] and "stop deploying until Git is changed to 10Gi" in risk["message"]
+    assert "rejects" in pa["drift_notice"] and "until Git is changed to the new size" in pa["drift_notice"]
+    assert pa["persistence"]["needed"] is True
+    assert [c["field"] for c in pa["persistence"]["changes"]] == ["spec.resources.requests.storage"]
+    assert pa["workload"] is None and pa["workload_kind"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_pvc_no_claim_template_made_has_no_statefulset_in_the_proposal(cluster):
+    pa = (await _propose("expand pvc scratch in namespace shop to 10Gi", "scratch"))["pending_action"]
+    assert pa["workload"] is None and "Nothing to persist that can be named" in pa["persistence"]["reason"]
+    assert not any("claim template still asks" in n for n in pa["notes"])
+
+
+@pytest.mark.asyncio
+async def test_a_pvc_applied_with_kubectl_is_proposed_with_a_high_risk(cluster):
     _pvc(cluster, "data-db-0")["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"] = '{"kind":"PersistentVolumeClaim"}'
-    result = await _propose(_GROW)
-    assert "kubectl apply" in result["refusal"]["reason"] and not cluster.patches
+    pa = (await _propose(_GROW))["pending_action"]
+    assert any(r["level"] == "high" and "kubectl apply" in r["message"] for r in pa["risks"])
 
 
 @pytest.mark.asyncio
-async def test_a_pvc_of_an_operator_owned_statefulset_is_refused(cluster):
+async def test_a_pvc_of_an_operator_owned_statefulset_is_proposed_with_a_high_risk(cluster):
     cluster.objects["StatefulSet"][0]["metadata"]["ownerReferences"] = [{"kind": "Prometheus", "name": "k8s"}]
-    result = await _propose(_GROW)
-    assert "which Prometheus k8s manages" in result["refusal"]["reason"] and not cluster.patches
+    pa = (await _propose(_GROW))["pending_action"]
+    [risk] = [r for r in pa["risks"] if "which Prometheus k8s manages" in r["message"]]
+    assert risk["level"] == "high" and "revert or reject this change" in risk["message"]
+    assert pa["workload"] == "db"
+
+
+@pytest.mark.asyncio
+async def test_a_git_rendered_pvc_is_applied_when_approved(cluster):
+    pa = await _approved(cluster, "expand pvc checkout in namespace shop to 10Gi", "checkout")
+    cluster.auto_expand = True
+    result = await _apply(pa)
+    assert result["status"] == "succeeded" and [p["dry_run"] for p in cluster.patches] == [False]
 
 
 @pytest.mark.asyncio
 async def test_the_statefulsets_own_and_its_pods_ownership_is_allowed(cluster):
     _pvc(cluster, "data-db-0")["metadata"]["ownerReferences"] = [{"kind": "StatefulSet", "name": "db"}, {"kind": "Pod", "name": "db-0"}]
     assert "pending_action" in await _propose(_GROW)
-
-
-@pytest.mark.asyncio
-async def test_a_pvc_of_a_protected_statefulset_is_refused(cluster, monkeypatch):
-    monkeypatch.setenv("K8S_AGENT_PROTECTED_WORKLOADS", "shop/db")
-    result = await _propose(_GROW)
-    assert result["refusal"]["protected"] is True and "StatefulSet db" in result["refusal"]["reason"]
-    assert not cluster.patches
-
-
-@pytest.mark.asyncio
-async def test_a_pvc_in_a_protected_namespace_is_refused_before_reading_it(cluster):
-    result = await propose_change.run(_ctx("propose_change", "expand pvc data-vault-0 to 2Gi", results=_pvc_resolved("data-vault-0", "vault"), llm=ScriptedLLM()))
-    assert result["refusal"]["protected"] is True and "Namespace vault is protected" in result["refusal"]["reason"]
 
 
 @pytest.mark.parametrize(
@@ -287,21 +313,13 @@ async def test_a_question_about_a_pvc_is_not_a_resize(cluster):
 
 
 @pytest.mark.asyncio
-async def test_a_disk_request_about_a_statefulset_names_its_pvcs(cluster):
-    results = {"find_workload": {"resolution": {"scope": "workload", "kind": "StatefulSet", "namespace": "shop", "name": "db"}}}
-    result = await propose_change.run(_ctx("propose_change", "grow the disk of statefulset db to 20Gi", results=results, llm=ScriptedLLM()))
-    reason = result["refusal"]["reason"]
-    assert "read only" in reason and "data-db-0, data-db-1" in reason
-
-
-@pytest.mark.asyncio
 async def test_the_clusters_admission_policy_answer_is_a_refusal(cluster, monkeypatch):
     async def denied(kind, name, namespace, body, content_type, dry_run, subresource=None):
-        raise fx.api_error(403, "persistentvolumeclaims \"data-db-0\" is forbidden: ValidatingAdmissionPolicy 'ari-k8s-protected' denied request", "Forbidden")
+        raise fx.api_error(403, "persistentvolumeclaims \"data-db-0\" is forbidden: ValidatingAdmissionPolicy 'require-retain-policy' denied request", "Forbidden")
 
     monkeypatch.setattr(cluster, "patch", denied)
     result = await _propose(_GROW)
-    assert result["refusal"]["protected"] is True
+    assert "admission control denies" in result["refusal"]["reason"] and "require-retain-policy" in result["refusal"]["reason"]
 
 
 @pytest.mark.asyncio
@@ -383,7 +401,6 @@ async def test_a_retried_approval_with_no_owner_on_record_is_refused_as_undecida
     "mutate,message",
     [
         (lambda p: p["spec"]["resources"]["requests"].update(storage="12Gi"), "requested size changed"),
-        (lambda p: p["metadata"]["annotations"].update({"meta.helm.sh/release-name": "db"}), "Helm release db"),
         (lambda p: p["metadata"].update(uid="uid-new"), "replaced"),
     ],
 )
@@ -392,15 +409,6 @@ async def test_an_approval_after_the_pvc_changed_is_not_applied(cluster, mutate,
     pa = await _approved(cluster)
     mutate(_pvc(cluster, "data-db-0"))
     with pytest.raises(RuntimeError, match=message):
-        await _apply(pa)
-    assert not cluster.patches
-
-
-@pytest.mark.asyncio
-async def test_an_approval_after_the_statefulset_became_protected_is_not_applied(cluster, monkeypatch):
-    pa = await _approved(cluster)
-    monkeypatch.setenv("K8S_AGENT_PROTECTED_WORKLOADS", "shop/db")
-    with pytest.raises(RuntimeError, match="protected"):
         await _apply(pa)
     assert not cluster.patches
 
@@ -470,20 +478,21 @@ def test_a_disk_resize_is_asked_for_in_words(prompt, asks):
 
 
 @pytest.mark.asyncio
-async def test_a_pvc_name_two_statefulsets_could_have_made_is_refused(cluster, monkeypatch):
+async def test_a_pvc_name_two_statefulsets_could_have_made_is_proposed_with_a_high_risk(cluster):
     # data-a-b-0: template "data" of StatefulSet "a-b", or template "data-a" of StatefulSet "b".
     cluster.objects["StatefulSet"] += [fx.statefulset("a-b", claim_templates={"data": "10Gi"}), fx.statefulset("b", claim_templates={"data-a": "10Gi"})]
     cluster.objects["PersistentVolumeClaim"].append(fx.pvc("data-a-b-0"))
-    monkeypatch.setenv("K8S_AGENT_PROTECTED_WORKLOADS", "")
-    result = await _propose("expand pvc data-a-b-0 in namespace shop to 20Gi", "data-a-b-0")
-    assert "several StatefulSets" in result["refusal"]["reason"] and not cluster.patches
+    pa = (await _propose("expand pvc data-a-b-0 in namespace shop to 20Gi", "data-a-b-0"))["pending_action"]
+    [risk] = [r for r in pa["risks"] if "several StatefulSets" in r["message"]]
+    assert risk["level"] == "high" and "a-b, b" in risk["message"] and pa["workload"] is None
 
 
 def test_the_claim_template_rule():
     sts = [{"name": "redis-cluster", "volume_claim_templates": [{"name": "redis-data"}]}]
-    assert expand_pvc.claim_template_owner({"name": "redis-data-redis-cluster-3"}, sts)[1:] == ("redis-data", 3)
-    assert expand_pvc.claim_template_owner({"name": "redis-data-redis-cluster-x"}, sts) is None
-    assert expand_pvc.claim_template_owner({"name": "redis-data-redis-3"}, sts) is None
+    [(owner, template, ordinal)] = expand_pvc.claim_template_matches({"name": "redis-data-redis-cluster-3"}, sts)
+    assert owner["name"] == "redis-cluster" and (template, ordinal) == ("redis-data", 3)
+    assert expand_pvc.claim_template_matches({"name": "redis-data-redis-cluster-x"}, sts) == []
+    assert expand_pvc.claim_template_matches({"name": "redis-data-redis-3"}, sts) == []
 
 
 # ---------------------------------------------------------------- names, late approvals, older charts
@@ -553,3 +562,14 @@ async def test_a_resize_error_is_named_when_the_wait_ends(cluster):
     out = await rollout.wait_pvc_expanded("shop", "data-db-0", "uid-pvc-data-db-0", "20Gi", 0)
     assert out["status"] == "resize_pending" and "reported ControllerResizeError" in out["detail"]
     assert "grows on its own" not in out["detail"]
+
+
+
+@pytest.mark.asyncio
+async def test_a_size_in_the_pvcs_own_name_is_not_the_size_asked_for(cluster):
+    cluster.objects["PersistentVolumeClaim"].append(fx.pvc("pg-50g", size="20Gi"))
+    result = await _propose("expand pvc pg-50g in namespace shop", "pg-50g")
+    assert "refusal" in result and "pending_action" not in result, result
+    assert not policy.requested_storage("expand pvc pg-50g")[0]
+    pa = (await _propose("expand pvc pg-50g in namespace shop to 60Gi", "pg-50g"))["pending_action"]
+    assert "60Gi" in json.dumps(pa["after"])

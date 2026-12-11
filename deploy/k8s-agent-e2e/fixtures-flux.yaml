@@ -1,0 +1,53 @@
+# Flux fixtures for the Flux scenarios of scripts/k8s_agent_live_test.py (flux_*, query_crd), all in namespace
+# ari-k8s-e2e. Apply after fixtures.yaml, on a cluster that runs Flux (source, kustomize and helm controllers); the
+# scenarios are skipped while these objects are missing. A small public chart and repository (podinfo), so nothing
+# here needs a credential. Long intervals: the scenarios ask for every reconcile themselves.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata: {name: e2e-git, namespace: ari-k8s-e2e}
+spec:
+  interval: 60m
+  url: https://github.com/stefanprodan/podinfo
+  ref: {branch: master}
+---
+# The source of flux_reconcile_with_source's chain: the Kustomization below reconciles from it.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata: {name: e2e-ks, namespace: ari-k8s-e2e}
+spec:
+  interval: 60m
+  timeout: 3m
+  sourceRef: {kind: GitRepository, name: e2e-git}
+  path: ./kustomize
+  prune: true
+  wait: false
+  targetNamespace: ari-k8s-e2e
+  # Every object it makes is named e2e-ks-*, apart from the fixtures' own names.
+  namePrefix: e2e-ks-
+---
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata: {name: e2e-charts, namespace: ari-k8s-e2e}
+spec:
+  interval: 60m
+  url: https://stefanprodan.github.io/podinfo
+---
+# flux_reconcile_force upgrades this release with --force; the source-controller makes its HelmChart
+# ari-k8s-e2e-e2e-hr from the HelmRepository above.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata: {name: e2e-hr, namespace: ari-k8s-e2e}
+spec:
+  interval: 60m
+  timeout: 3m
+  chart:
+    spec:
+      chart: podinfo
+      version: ">=6.0.0 <7.0.0"
+      sourceRef: {kind: HelmRepository, name: e2e-charts}
+      interval: 60m
+  values:
+    replicaCount: 1
+    resources:
+      requests: {cpu: 5m, memory: 16Mi}
+      limits: {cpu: 50m, memory: 64Mi}

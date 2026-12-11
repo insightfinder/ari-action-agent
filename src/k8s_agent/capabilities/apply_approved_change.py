@@ -29,9 +29,8 @@ writing again. A write call that errored is judged by re-reading the target
 in place, its field owner decides as below. On the first attempt nothing of this step's own can
 have been written, so a target already holding the approved result (a pod
 already gone, replicas already at the number, a PVC already that size) was
-put there by someone else: refused, never reported as this agent's change
-(user, 2026-11-26). A later attempt asks the cluster who set it (user,
-2026-11-27): the fields a patch changes (`written_fields`) record their field
+put there by someone else: refused, never reported as this agent's change.
+A later attempt asks the cluster who set it: the fields a patch changes (`written_fields`) record their field
 manager, and only fields this agent's manager owns count as its own write;
 set by any other manager they are refused the same way, and with no owner on
 record they are refused as undecidable. A delete leaves no such record, so a
@@ -45,6 +44,16 @@ run into "nothing was executed": a verification that cannot finish is
 reported as `verification_unavailable` with the change applied. The
 outcome is otherwise verified from cluster state (tools/rollout.py), never
 assumed from the API's acknowledgement.
+
+A proposal of sealed operations (a generic `kube_operations` one, or a
+typed action planned as operations, `actions/planned.py`; which one is
+decided by the action and its target's kind, never by the fields that came
+back) passes the same two gates and the same age limit, then runs in
+`kube_operations.apply`:
+it may have no namespace (a cluster-scoped target) and several targets, and
+what is executed is only what its sealed operations hold. Its re-check, its
+"never retry once a write was sent" rule and its `partially_applied` result
+are described there.
 """
 
 import re
@@ -54,10 +63,12 @@ from datetime import datetime, timedelta, timezone
 from common.capabilities_base import StepContext, StepRefused
 
 from .. import actions
-from ..actions.base import artifact_int as _int, target_of
-from ..stepkit import finish, options
-from ..tools import governance, persistence, protection
-from ..tools.client import FIELD_MANAGER
+from ..actions import kube_operations
+from ..actions.base import CLUSTER_SCOPED, artifact_int as _int, target_of
+from ..stepkit import approval_of, finish, options, scrubbed_errors
+from ..tools import governance, persistence, sealing
+from ..tools.client import FIELD_MANAGER, MASK
+from ..tools.redact import REDACTED
 
 _VERIFY_MARGIN_SECONDS = 60
 _DEFAULT_STEP_SECONDS = 900
@@ -74,10 +85,16 @@ def _require_confirmed(ctx: StepContext) -> dict:
             "something a plan should schedule directly."
         )
     params = ctx.params
+    if _sealed(params):
+        # Cluster-scoped targets have no namespace, and there may be several: what identifies this proposal is
+        # its id and its sealed operations, which `kube_operations.apply` opens and checks.
+        kube_operations.require_sealed(params)
+        return params
     target = target_of(params)
     missing = [k for k in ("id", "action", "snapshot") if not params.get(k)]
-    missing += [f"target {k}" for k in ("kind", "namespace", "name") if not target.get(k)]
-    if params.get("action") not in actions.ACTIONS or missing:
+    # A node has no namespace.
+    missing += [f"target {k}" for k in ("kind", "namespace", "name") if not target.get(k) and not (k == "namespace" and target.get("kind") in CLUSTER_SCOPED)]
+    if not actions.known(params.get("action")) or missing:
         raise StepRefused(
             f"apply_approved_change: the confirmed proposal is not one this agent made (action="
             f"{params.get('action')!r}, missing fields: {missing or 'none'}). Ask again and a fresh one is proposed."
@@ -145,14 +162,14 @@ async def _before_write(ctx: StepContext, spec, proposal: dict, target: dict):
     namespace = target["namespace"]
     action = spec.patch_action(proposal)
 
-    state = await spec.load_state(ctx, target)
+    state = await spec.load_apply_state(ctx, target, proposal)
     drift = spec.drift(proposal, state)
     # The approved result already in place. From the second attempt on, the earlier attempt may have written it
     # (the worker was lost after the write): verify instead of refusing or writing again. On the first attempt
     # nothing of this step's own has run, so someone else put it there and this agent did nothing: refused.
     at_target = bool(drift) and spec.at_target(action, state)
     # Who set the approved values, from the fields' managers: "agent", "other", "unknown", or None when the
-    # action leaves no record (then the attempt number alone decides, as before 2026-11-27).
+    # action leaves no record (then the attempt number alone decides).
     writer, unread = await _writer(ctx, spec, action, proposal) if at_target and ctx.attempt != 1 else (None, None)
     already = at_target and ctx.attempt != 1 and writer in (None, "agent")
     if drift and not already:
@@ -163,7 +180,7 @@ async def _before_write(ctx: StepContext, spec, proposal: dict, target: dict):
                 else f"who set it could not be read ({unread})"
             )
             raise StepRefused(
-                f"apply_approved_change: {target['kind']} {namespace}/{target['name']} already holds what was approved ("
+                f"apply_approved_change: {target['kind']} {(namespace + '/') if namespace else ''}{target['name']} already holds what was approved ("
                 + "; ".join(drift)
                 + f"), but {why}, so this agent cannot tell its own earlier attempt from someone else's change and "
                 "does not report it as applied. Check the object before asking again."
@@ -183,20 +200,125 @@ async def _before_write(ctx: StepContext, spec, proposal: dict, target: dict):
     return action, state, state.get("deployment") or {}, drift, already, writer
 
 
+def _marked(value, path: str = "") -> str | None:
+    """Where `value` holds a redaction or mask marker instead of the value that was there, or None."""
+    if isinstance(value, str):
+        return (path or "a value") if REDACTED in value or MASK.search(value) else None
+    if isinstance(value, dict):
+        return next((found for key, item in value.items() if (found := _marked(item, f"{path}.{key}" if path else str(key)))), None)
+    if isinstance(value, (list, tuple)):
+        return next((found for i, item in enumerate(value) if (found := _marked(item, f"{path}[{i}]"))), None)
+    return None
+
+
+def _exact(proposal: dict, spec) -> dict:
+    """The confirmed typed proposal with the values it executes and is checked against as they were planned. The
+    confirmed copy was shown to people and travelled through redaction, which can alter a value (an image whose
+    name reads as a key and its value), so on a worker with a sealing key only the plan sealed under the
+    proposal's id is used, and a proposal without its own seal is refused. Without a key the copy is all there
+    is: it is used only when nothing in what it executes or compares was replaced by a marker."""
+    again = "Nothing was changed. Ask again and a fresh proposal is made."
+    if not sealing.available():
+        if proposal.get("sealed_action"):
+            raise StepRefused(
+                f"apply_approved_change: this proposal's plan is sealed and this worker has no sealing key ({sealing.KEY_ENV}) "
+                f"to open it. {again}"
+            )
+        marked = _marked({"action": spec.patch_action(proposal), "snapshot": proposal.get("snapshot")})
+        if marked:
+            raise StepRefused(
+                f"apply_approved_change: the confirmed proposal holds a redacted value where the change needs the real one "
+                f"({marked}), and this worker has no sealing key ({sealing.KEY_ENV}) that would have carried it intact. {again}"
+            )
+        return proposal
+    try:
+        plan = sealing.unseal(proposal.get("sealed_action"), proposal.get("id"), proposal.get("action_digest"))
+    except (sealing.SealBroken, sealing.SealingUnavailable) as exc:
+        raise StepRefused(f"apply_approved_change: {exc}. {again}") from None
+    planned = plan.get("action") if isinstance(plan.get("action"), dict) else {}
+    shown = {k: target_of(proposal).get(k) for k in ("kind", "namespace", "name")}
+    sealed_target = {k: (plan.get("target") or {}).get(k) for k in ("kind", "namespace", "name")}
+    if plan.get("id") != proposal.get("id") or planned.get("action") != proposal.get("action") or shown != sealed_target:
+        raise StepRefused(
+            "apply_approved_change: the action or target shown in the confirmed proposal is not the one its sealed plan "
+            f"holds, so what was approved is not what would run. {again}"
+        )
+    if plan.get("created_at") != proposal.get("created_at"):
+        raise StepRefused(f"apply_approved_change: the confirmed proposal's created_at is not the one it was sealed with. {again}")
+    return {**proposal, **planned, "snapshot": plan.get("snapshot"), "target": plan.get("target"), "created_at": plan.get("created_at")}
+
+
+# Actions whose result, found in place by a retried attempt, shows nothing of who made it: a deleted pod records
+# nobody, and a Deployment rolled back to a revision looks the same whoever rolled it back (the fields a rollback
+# leaves unchanged keep their earlier owners, so the field managers do not decide it either). Such a retry does
+# not claim the change; the text says what could not be told.
+_UNPROVABLE_RETRY = {
+    "delete_pod": "a deleted pod records nobody, so whether this agent's earlier attempt or someone else deleted it cannot be told",
+    "rollout_undo": "a rollback leaves no mark of who made it, so whether this agent's earlier attempt or someone else rolled it back cannot be told",
+}
+
+
+def _unknown_retry(ctx: StepContext, spec, proposal: dict, target: dict, drift: list[str]) -> dict:
+    """The result of a retried attempt that finds the approved result in place and cannot show it was its own:
+    nothing is sent again and nothing is claimed. `partially_applied`, with the one operation `unknown` and what was
+    found (`now`), as a retried proposal of sealed operations reports it."""
+    why = (
+        f"An earlier attempt of this step may have sent the change before its worker was lost, and the cluster now holds "
+        f"what was approved ({'; '.join(drift)}), but {_UNPROVABLE_RETRY[proposal['action']]}. Nothing was sent again. "
+        "Check the object before asking again."
+    )
+    verification = {"status": "partially_applied", "detail": why}
+    action_result = {
+        "proposal_id": proposal["id"],
+        "action": proposal["action"],
+        "action_name": proposal.get("action_name"),
+        # Something may have been sent: a consumer that reads `ran` as "nothing happened" when false must not see false.
+        "ran": True,
+        "namespace": target["namespace"],
+        "deployment": proposal.get("deployment"),
+        "target": target,
+        "kubernetes_change": True,
+        "operations": [{"index": 0, "verb": spec.verbs[0], "target": target, "outcome": "unknown", "now": drift}],
+        "applied": {"done": 0, "failed": 0, "unknown": 1, "not_run": 0},
+        "requested": proposal.get("requested"),
+        "clamped": proposal.get("clamped") or [],
+        "status": "partially_applied",
+        "verification": verification,
+        "executed_at": datetime.now(timezone.utc).isoformat(),
+    }
+    approval = approval_of(ctx, proposal["id"])
+    if approval:
+        action_result["approval"] = approval
+    return finish({"action_result": action_result})
+
+
+def _sealed(proposal: dict) -> bool:
+    """Whether a confirmed proposal is one of sealed operations: a generic one, or a typed action planned as operations
+    for its target's kind (`planned.PlannedAction`). Decided by the action, never by which fields came back with the
+    confirmation: one stripped of its seal is refused, not applied another way."""
+    if proposal.get("action") == kube_operations.NAME:
+        return True
+    spec = actions.REGISTRY.get(proposal.get("action"))
+    return spec is not None and spec.planned_for(target_of(proposal).get("kind"))
+
+
+@scrubbed_errors
 async def run(ctx: StepContext) -> dict:
     proposal = _require_confirmed(ctx)
+    if proposal["action"] == kube_operations.NAME:
+        return await kube_operations.apply(ctx, proposal, _too_old)
     spec = actions.get(proposal["action"])
+    if _sealed(proposal):
+        return await kube_operations.apply(ctx, proposal, _too_old, spec)
+    proposal = _exact(proposal, spec)
     target = target_of(proposal)
     namespace = target["namespace"]
-    # A proposal made before a kind of target was withdrawn (2026-11-26: StatefulSets, DaemonSets) is not applied.
+    # A target kind the action does not take is not applied.
     if target["kind"] not in spec.target_kinds:
         raise StepRefused(
-            f"apply_approved_change: this agent no longer changes a {target['kind']} with {proposal['action']}. "
+            f"apply_approved_change: this agent does not change a {target['kind']} with {proposal['action']}. "
             "Nothing was changed."
         )
-    protected = protection.why_protected(namespace, proposal.get("deployment") or proposal.get("workload") or target["name"])
-    if protected:
-        raise StepRefused(f"apply_approved_change: {protected}")
     try:
         action, state, dep, drift, already, writer = await _before_write(ctx, spec, proposal, target)
     except StepRefused:
@@ -209,6 +331,9 @@ async def run(ctx: StepContext) -> dict:
             "Nothing was changed. It is not retried: a retry that found the change in place could not tell this "
             "agent's own work from someone else's. Ask again."
         ) from None
+
+    if already and proposal["action"] in _UNPROVABLE_RETRY:
+        return _unknown_retry(ctx, spec, proposal, target, drift)
 
     # Second precision on pod creation timestamps: back off a little so pods
     # created by this very patch are never mistaken for older ones.
@@ -237,9 +362,12 @@ async def run(ctx: StepContext) -> dict:
             applied = await _after_write_error(ctx, spec, action, proposal, target, exc)
             state = applied.pop("_state")
             dep = state.get("deployment") or dep
+    # A write that takes time of its own (a drain retries evictions a budget holds back for minutes) leaves that
+    # much less of the step for the verification.
+    write_seconds = max(0.0, (datetime.now(timezone.utc) - applied_at).total_seconds()) if not already else 0.0
 
     try:
-        budget = (ctx.step_deadline_seconds or _DEFAULT_STEP_SECONDS) - _VERIFY_MARGIN_SECONDS
+        budget = (ctx.step_deadline_seconds or _DEFAULT_STEP_SECONDS) - _VERIFY_MARGIN_SECONDS - write_seconds
         max_wait = max(30, min((dep.get("progress_deadline_seconds") or 600) + 60, budget))
         verification = await spec.verify(
             ctx, action, proposal, before_write, applied_at.isoformat() if applied_at else None, max_wait
@@ -276,8 +404,8 @@ async def run(ctx: StepContext) -> dict:
         "ran": True,
         "namespace": namespace,
         "deployment": proposal.get("deployment"),
-        # Added in II-25740 (docs/K8S_AGENT_INTERFACE.md): the object changed, for any kind, and a marker a
-        # consumer can key on instead of a list of action names.
+        # The object changed, for any kind, and a marker a consumer can key on instead of a list of action names
+        # (docs/K8S_AGENT_INTERFACE.md).
         "target": target,
         "kubernetes_change": True,
         "applied": applied,
@@ -289,6 +417,10 @@ async def run(ctx: StepContext) -> dict:
         "persistence": hint,
         "executed_at": datetime.now(timezone.utc).isoformat(),
     }
+    approval = approval_of(ctx, proposal["id"])
+    if approval:
+        # Only with signed approvals on: who approved it, and the approval token's id.
+        action_result["approval"] = approval
     return finish({"action_result": action_result})
 
 
@@ -306,9 +438,9 @@ async def _after_write_error(ctx: StepContext, spec, action: dict, proposal: dic
       refuses it.
     - In place, owned by this agent (or nothing records an owner, a delete, or the owners could not be read):
       the write's own error is kept beside the outcome (`applied_despite_error`)."""
-    ref = f"{target['kind']} {target['namespace']}/{target['name']}"
+    ref = f"{target['kind']} {target['namespace']}/{target['name']}" if target.get("namespace") else f"{target['kind']} {target['name']}"
     try:
-        state = await spec.load_state(ctx, target)
+        state = await spec.load_apply_state(ctx, target, proposal)
     except Exception as reread:  # noqa: BLE001
         if spec.retry_before_write:
             raise exc from None

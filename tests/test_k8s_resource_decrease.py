@@ -1,6 +1,7 @@
-"""Lowering CPU/memory (`set_resources`, `resize_pod`): a memory request or limit goes down only to at least
-1.2 x the container's current usage, read from metrics.k8s.io at proposal and again at approval; any decrease is
-a `high` risk; `set_resources` under Recreate is `high` (user decision 2026-11-26).
+"""Lowering CPU/memory (`set_resources`, `resize_pod`): any decrease is a `high` risk, and a memory request or limit
+below 1.2 x the container's current usage (read from metrics.k8s.io at proposal) or lowered while that usage cannot
+be read is `critical`; the value is written as asked (the caller's guardrail decides what is allowed), and the
+usage is not read again at approval. `set_resources` under Recreate is `high`.
 
 Uses the fake cluster of test_k8s_capabilities.py: `checkout` runs container `app` with requests 500m/1Gi and
 limits 1/2Gi in its template; checkout-1 and checkout-2 run, checkout-3 is crash-looping (no metrics sample).
@@ -80,22 +81,24 @@ def test_peak_usage_is_the_highest_sample_of_the_pods_and_says_when_there_is_non
 
 
 @pytest.mark.asyncio
-async def test_a_memory_decrease_is_refused_when_usage_cannot_be_read(cluster):
+async def test_a_memory_decrease_is_critical_when_usage_cannot_be_read(cluster):
     result = await _propose(cluster, "set the memory limit of checkout to 1Gi", _resources_change("limits", "memory", "1Gi", "memory limit of checkout to 1Gi"))
-    reason = result["refusal"]["reason"]
-    assert "lowers the memory limit of container app" in reason and "could not" in reason
-    assert not cluster.patches
+    pa = result["pending_action"]
+    assert pa["resources"] == {"limits": {"memory": "1Gi"}} and pa["risk_tier"] == "critical"
+    [unknown] = [r for r in pa["risks"] if "while its current memory usage cannot be read" in r["message"]]
+    assert unknown["level"] == "critical" and "lowers the memory limit of container app" in unknown["message"]
 
 
 @pytest.mark.asyncio
-async def test_a_memory_limit_below_the_margin_over_the_busiest_pod_is_refused(cluster):
-    # checkout-2 uses 1500Mi: 1.2 x 1500Mi = 1800Mi is the lowest limit proposed.
+async def test_a_memory_limit_below_the_margin_over_the_busiest_pod_is_critical(cluster):
+    # checkout-2 uses 1500Mi: 1.2 x 1500Mi = 1800Mi would leave the margin; 1700Mi is written as asked.
     _usage(cluster, checkout_1="600Mi", checkout_2="1500Mi")
     result = await _propose(cluster, "set the memory limit of checkout to 1700Mi", _resources_change("limits", "memory", "1700Mi", "memory limit of checkout to 1700Mi"))
-    reason = result["refusal"]["reason"]
-    assert "below 1.2 x the current memory usage of container app (1500Mi, the highest of 2 pod(s))" in reason
-    assert "lowest value proposed is 1800Mi" in reason
-    assert not cluster.patches
+    pa = result["pending_action"]
+    assert pa["resources"] == {"limits": {"memory": "1700Mi"}} and pa["risk_tier"] == "critical"
+    [oom] = [r for r in pa["risks"] if r["level"] == "critical"]
+    assert "is below 1.2 x the current memory usage of container app (1500Mi, the highest of 2 pod(s))" in oom["message"]
+    assert "1800Mi would leave that margin" in oom["message"]
 
 
 @pytest.mark.asyncio
@@ -115,7 +118,9 @@ async def test_a_memory_decrease_above_the_margin_is_proposed_as_high_with_the_u
 async def test_a_memory_request_decrease_is_held_to_the_same_margin(cluster):
     _usage(cluster, checkout_1="900Mi", checkout_2="800Mi")
     result = await _propose(cluster, "set the memory request of checkout to 1000Mi", _resources_change("requests", "memory", "1000Mi", "memory request of checkout to 1000Mi"))
-    assert "A memory request of 1000Mi would be below 1.2 x" in result["refusal"]["reason"]
+    pa = result["pending_action"]
+    assert pa["resources"] == {"requests": {"memory": "1000Mi"}}
+    assert any(r["level"] == "critical" and "A memory request of 1000Mi is below 1.2 x" in r["message"] for r in pa["risks"])
 
 
 @pytest.mark.asyncio
@@ -166,23 +171,16 @@ async def test_set_resources_under_recreate_is_high(cluster):
 
 
 @pytest.mark.asyncio
-async def test_an_approval_after_usage_grew_past_the_margin_is_refused(cluster):
+async def test_an_approval_is_applied_as_approved_after_usage_grew_or_metrics_went(cluster):
+    # The usage the proposal's risk was read from is not read again at approval: the approver saw the risk; the usage drifting afterwards is not a reason to refuse what was approved.
     _usage(cluster, checkout_1="600Mi", checkout_2="700Mi")
     pa = await _proposal(cluster, "set the memory limit of checkout to 1Gi", _resources_change("limits", "memory", "1Gi", "memory limit of checkout to 1Gi"), "checkout")
     _usage(cluster, checkout_1="600Mi", checkout_2="900Mi")  # 1.2 x 900Mi = 1080Mi > 1Gi
-    with pytest.raises(RuntimeError, match="usage changed: A memory limit of 1Gi would be below 1.2 x"):
-        await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True))
-    assert not cluster.patches
-
-
-@pytest.mark.asyncio
-async def test_an_approval_when_metrics_are_gone_is_refused(cluster):
-    _usage(cluster, checkout_1="600Mi", checkout_2="700Mi")
-    pa = await _proposal(cluster, "set the memory limit of checkout to 1Gi", _resources_change("limits", "memory", "1Gi", "memory limit of checkout to 1Gi"), "checkout")
     cluster.not_served.add("PodMetrics")
-    with pytest.raises(RuntimeError, match="usage changed: .*could not"):
-        await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True))
-    assert not cluster.patches
+    cluster.auto_rollout = True
+    result = await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True))
+    assert result["action_result"]["status"] == "succeeded"
+    assert [p["dry_run"] for p in cluster.patches] == [False]
 
 
 @pytest.mark.asyncio
@@ -209,12 +207,13 @@ def _restart_on_memory(cluster, name="checkout-1"):
 
 
 @pytest.mark.asyncio
-async def test_an_in_place_memory_decrease_is_held_to_the_pods_own_usage(cluster):
+async def test_an_in_place_memory_decrease_is_critical_below_the_pods_own_usage(cluster):
     _restart_on_memory(cluster)
     _usage(cluster, checkout_1="1500Mi", checkout_2="100Mi")  # only checkout-1's own sample counts
     change = _change(action="resize_pod", pod="checkout-1", container="app", resources={"limits": {"memory": {"value": "1Gi", "quote": "memory limit 1Gi"}}})
-    result = await _propose(cluster, "resize pod checkout-1 in place: memory limit 1Gi", change)
-    assert "(1500Mi, the highest of 1 pod(s))" in result["refusal"]["reason"]
+    pa = (await _propose(cluster, "resize pod checkout-1 in place: memory limit 1Gi", change))["pending_action"]
+    assert pa["resources"] == {"limits": {"memory": "1Gi"}} and pa["risk_tier"] == "critical"
+    assert any(r["level"] == "critical" and "(1500Mi, the highest of 1 pod(s))" in r["message"] for r in pa["risks"])
 
 
 @pytest.mark.asyncio
@@ -228,12 +227,13 @@ async def test_an_in_place_memory_decrease_above_the_margin_is_high(cluster):
 
 
 @pytest.mark.asyncio
-async def test_an_in_place_approval_after_the_pods_usage_grew_is_refused(cluster):
+async def test_an_in_place_approval_is_applied_as_approved_after_the_pods_usage_grew(cluster):
     _restart_on_memory(cluster)
     _usage(cluster, checkout_1="600Mi")
     change = _change(action="resize_pod", pod="checkout-1", container="app", resources={"limits": {"memory": {"value": "1Gi", "quote": "memory limit 1Gi"}}})
     pa = await _proposal(cluster, "resize pod checkout-1 in place: memory limit 1Gi", change, "checkout")
     _usage(cluster, checkout_1="1000Mi")
-    with pytest.raises(RuntimeError, match="usage changed"):
-        await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True))
-    assert not cluster.patches
+    cluster.auto_resize = True
+    result = await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True))
+    assert result["action_result"]["status"] == "succeeded"
+    assert [p["dry_run"] for p in cluster.patches] == [False]

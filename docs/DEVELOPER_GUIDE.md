@@ -3,8 +3,8 @@
 Each agent kind on this codebase is its own A2A server deployment with
 its own base URL and Agent Card: the **on-call agent** (§1–§8 below —
 clones a repo, fixes it, opens a PR), the **Kubernetes agent** (§10 —
-checks Pod health, and proposes and, once approved, applies scaling and
-CPU/memory changes), and the **Jenkins agent** (§9 — reads/diagnoses a
+reads anything in its cluster, and proposes and, once approved, applies any
+Kubernetes change; its caller contract is docs/K8S_AGENT_INTERFACE.md), and the **Jenkins agent** (§9 — reads/diagnoses a
 Jenkins job or build, proposes and, once confirmed, executes a change).
 All are genuine
 [A2A (Agent2Agent) protocol](https://a2a-protocol.org) servers, built on
@@ -76,6 +76,12 @@ out here explicitly rather than left to be discovered the hard way.
 
 Missing/invalid `x-api-key` → `401`. Missing/wrong `A2A-Version` → a `400`
 with a structured A2A error body (shown in §7).
+
+That is the default. A deployment can also accept or require a signed
+per-request token (`Authorization: Bearer <JWT>`) instead of the key, and
+can require a signed approval on every confirmation; the Agent Card's
+`securitySchemes` says which schemes a deployment accepts. See
+[§11](#11-entry-security-authentication-signed-approvals-the-writes-switch-the-audit-log).
 
 ## 3. Sending a message — the one operation that does everything
 
@@ -507,173 +513,267 @@ JENKINS_BASE_URL=https://jenkins.example.com JENKINS_USER=... JENKINS_TOKEN=... 
 ## 10. The Kubernetes agent (`k8s` kind)
 
 A separate deployment with its own base URL and Agent Card
-(`skills[0].id == "kubernetes_ops"`, name "Kubernetes Health & Scaling"),
+(`skills[0].id == "kubernetes_ops"`, name "Kubernetes Operations"),
 using the same `message/send` operation and response patterns as §3. It
 acts on **the cluster it runs in**, with its worker's own ServiceAccount —
 a request never carries cluster credentials.
 
-### What it does
+### What it does, and how to call it
 
-- **Health checks** (read-only, never paused): Pod-level findings for a
-  Deployment, StatefulSet, DaemonSet, CronJob, node, a namespace or the
-  whole cluster — crash loops with the previous container's termination
-  reason and what killed it (OOMKilled, a startup or liveness probe),
-  image pull failures, unschedulable pods, restarts, warning events, usage
-  near limits — plus the gaps it could not check. Events are read by rule
-  (`tools/event_context.py`): what a scheduler or kubelet wording means
-  (`context`, `scheduling`), and events that are over (pod or node gone, a
-  pod's start-up events once it is ready) go to `settled_events`; a scale-up
-  still starting or waiting for a Cluster Autoscaler node is `info`, not a
-  fault. Artifact: `health_report`.
-- **Listings** (read-only): any readable kind as a table, filtered,
-  sorted and capped in code. Artifact: `query_result`.
-- **Changes**, always proposed first and applied only after approval, to
-  Deployments (StatefulSets, DaemonSets, CronJobs and nodes are read only;
-  protected namespaces and workloads are never changed, see
-  docs/K8S_AGENT_INTERFACE.md), plus growing a StatefulSet's claim-template
-  PVC (`expand_pvc`):
-  - replica count of a Deployment that no autoscaler manages;
-  - min and/or max of the KEDA ScaledObject or HPA that manages a
-    Deployment — **only when the request names the autoscaler and the
-    values** (a plain "scale X to 5" on a managed Deployment is refused,
-    with its current min/max);
-  - CPU and/or memory requests/limits of one container — **only the fields
-    the request states values for** — in the template or in place on one
-    running pod;
-  - more time for a container to start (`set_startup_probe`), with the
-    time stated in the request;
-  - without a stated number, and only when the request's own words ask for
-    it (decided in code): a rolling restart, deleting one pod (never the
-    only ready one). Full list:
-    docs/K8S_AGENT_INTERFACE.md, "Action names".
+Reads of anything in the cluster (Pod health, tables of any kind, full
+objects with Secret values masked, logs, kubectl's inspection reads), and any
+change the Kubernetes API offers, each proposed first and applied only after a
+person approves that exact proposal. The caller contract is in
+[docs/K8S_AGENT_INTERFACE.md](K8S_AGENT_INTERFACE.md): the config `DataPart`,
+the approval round trip, every artifact and its fields, every action and
+status value, authentication, signed approvals and the approval digest. This
+section covers what an operator needs.
 
-  Never below 1 replica. Targets above `options.high_replica_threshold`
-  (default 30) are proposed with `risk_tier: critical`. CPU/memory values
-  above what one eligible node can give the container (allocatable minus
-  DaemonSet requests, minus `options.node_headroom_ratio`, default 20%,
-  minus the requests of the pod's other containers; CPU and memory taken
-  from the same node, since the pod has to fit on one) are **clamped**,
-  and the proposal lists `requested -> applied`. A new pod larger than
-  every eligible node is a `high` risk: adding nodes of the current
-  instance types cannot run it.
-
-### Config `DataPart` shape
-
-```json
-{
-  "llm": {"provider": "anthropic", "api_key": "...", "model": "..."},
-  "options": {
-    "namespace": "shop",
-    "high_replica_threshold": 30,
-    "node_headroom_ratio": 0.2,
-    "include_logs": true,
-    "proposal_max_age_hours": 24
-  }
-}
-```
-
-`src/k8s_agent/schemas.py` documents the same shape. The optional `trace`
-block of §5 works the same way here. This kind has no opencode, so its spans
-are `a2a-task:k8s`, `plan_task`, one `capability:<name>` per step (`check_health`,
-`propose_change`, ...) and the `llm:` calls inside them.
-
-### The approval round trip
-
-1. `message/send` "scale checkout to 5 replicas" → the task ends in
-   `TASK_STATE_INPUT_REQUIRED` with a `pending_action` artifact: `id`,
-   `action` (`scale_replicas` | `set_autoscaler_bounds` | `set_resources` |
-   `resize_pod` | `restart_rollout` | `delete_pod` | `expand_pvc` | `set_startup_probe`, see
-   docs/K8S_AGENT_INTERFACE.md; a restart or pod delete, which takes no
-   stated number, is proposed only when the request's own words ask for it;
-   `expand_pvc` grows only a StatefulSet's claim-template PVC, to a size
-   read from the request by code),
-   `action_name` (the line an approval email shows), `before`/`after`,
-   `clamped`, `risk_tier`, `risks`, `capacity_outlook`, the server-side
-   `dry_run` result, `drift_notice`, `persistence`, and a `snapshot` of
-   the target at proposal time.
-2. Approve: a second `message/send` with the same `task_id`/`context_id`
-   whose config `DataPart` repeats `llm` and adds
-   `"confirm_pending_action": {"id": "<pending_action.id>"}`. Decline:
-   `POST /tasks/{id}:cancel`.
-3. The agent re-reads the target; if anything the change depends on
-   changed since the proposal (the object deleted and made again, its
-   replicas or the container's resources changed by someone else (for a
-   scale-up, any container's CPU/memory), an
-   autoscaler added or changed, a rollout since a proposed restart, a
-   PVC's size or StorageClass, ...) it refuses and nothing is applied,
-   unless the target already holds the approved values (a retried step
-   whose first attempt wrote them, as its field manager's ownership of
-   the fields shows), in which case it skips the write and verifies
-   (`applied.changed_since_proposal` lists what differed). A
-   proposal older than `options.proposal_max_age_hours` (default 24, from
-   the approving request's config; 0 turns it off) is refused the same
-   way. It writes at most once and
-   verifies from cluster state; new pods must also stay up without a
-   restart for 45 s after the rollout looks done. A
-   `ProgressDeadlineExceeded` left over from a rollout that was already
-   stuck before the change is not this change's verdict. An autoscaler
-   change is verified by the Deployment moving inside the new bounds and
-   the autoscaler still holding them afterwards. Artifact
-   `action_result` carries `ran: true` (every result means the change is
-   in place) and `status`, one of `succeeded`, `in_progress` (the rollout
-   outlived the wait window — not a failure), `new_pods_failing`,
-   `rollout_failed`, `unschedulable` (with
-   `verification.scheduling.cause`: `node_provisioning_failed` when
-   Cluster Autoscaler could not add a node for these pods, e.g. an EC2
-   quota; `autoscaler_cannot_help`; or `failed_scheduling`), `reverted`
-   (the approved value was put back while or after it was verified —
-   replicas, resources or the autoscaler's bounds —
-   e.g. by a GitOps reconcile, a Helm upgrade or image automation), or
-   `verification_unavailable` (applied, but the rollout could not be
-   checked). A deleted pod is verified by its replacement: the old uid
-   gone and a new pod ready and stable. Every value in a proposal must
-   be stated in the quote the model extracted it from ("3 replicas"
-   cannot back 2024), and a memory value must carry a real unit: `512m`
-   (Kubernetes reads it as milli-bytes) or anything under 4Mi is refused.
-
-A request the agent will not act on completes normally with a `refusal`
-artifact (`reason`, plus e.g. the autoscaler's current bounds or the
-candidate Deployments) — nothing is proposed or changed. A health check
-whose target does not match exactly one Deployment (or a namespace, or the
-cluster) checks nothing: its `health_report.scope.type` is `unresolved`,
-with the `candidates`, rather than a report on the whole namespace.
-
-### Lasting changes
-
-Everything is deployed through Flux, so a direct change is temporary.
-`drift_notice` says how long it will last (a Kustomization reverts it at
-the next reconcile; a Helm release at its next upgrade, with how often it
-has been upgraded lately). `persistence` says where it would have to be
-changed in Git — read live from the cluster's own Flux objects
-(HelmRelease → Kustomization → source), never assumed, and stamped with
-the commit it was read at. The agent never writes to Git.
-
-`persistence` is shaped to be handed to whoever writes the Git change,
-including a code agent the on-call coordinator calls next:
-
-- `git` — `host`, `repo_slug` (`owner/repo`), `https_url`, `branch`,
-  `commit`, derived from the GitRepository so a caller never parses
-  `ssh://git@…` URLs or `main@sha1:…` revisions (None for OCI/Bucket).
-- `helmrelease.values_sources` — in Flux's merge order, each with
-  `target_path`; `values_precedence` states the rule (later `valuesFrom`
-  overrides earlier, inline `spec.values` overrides all).
-- `helmrelease.chart_source.url` — where the chart comes from, for looking
-  up the values key when no values file sets it yet. Optional: an
-  unreadable source sets `read_error` and the chain carries on.
-- `ready_to_persist` / `readiness_reason` — false in a proposal; in an
-  `action_result`, true only when `status` is `succeeded`.
-- `instruction` — the same in one sentence; `changes` — the rendered
-  fields, `{object, field, from, to}`, with the applied (clamped) value.
-  Values are manifest strings (`"2"`, `"6Gi"`): protobuf would otherwise
-  turn a replica count into `2.0` on the way through A2A.
+The optional `trace` block of §5 works here too. This kind has no opencode,
+so its spans are `a2a-task:k8s`, `plan_task`, one `capability:<name>` per
+step (`check_health`, `propose_change`, ...) and the `llm:` calls inside
+them.
 
 ### Deployment
 
 Worker image `ari-k8s-agent-worker` (`Dockerfile.k8s`, no shell tooling),
 API image `ari-agent-api` with `AGENT_KIND=k8s`. RBAC:
-`docs/examples/k8s-rbac.yaml` (enumerated, no Secrets, no exec, no
-create, and no delete except pods). Set `TEMPORAL_PAYLOAD_ENCRYPTION_KEY` so request LLM keys
+`docs/examples/k8s-rbac.yaml` (every verb on every resource and non-resource
+URL; what is allowed is the caller's guardrail, every change needs
+a person's approval). Set `TEMPORAL_PAYLOAD_ENCRYPTION_KEY` so request LLM keys
 are encrypted in Temporal history. A temporary test-cluster deployment
 and fixtures: `deploy/k8s-agent-e2e/`; live scenarios:
 `scripts/k8s_agent_live_test.py`; sample client:
 `docs/examples/k8s_sample_client.py`.
+
+## 11. Entry security: authentication, signed approvals, the writes switch, the audit log
+
+Shared by every agent kind (`src/common/a2a_server`). This section is the
+operator's side; the caller's side is in docs/K8S_AGENT_INTERFACE.md section 3.
+**Every control here is off until its setting is set**: a deployment that sets none of them
+authenticates with `x-api-key` and confirms with a bare
+`confirm_pending_action {id}`, exactly as §2 and §9/§10 describe. The
+Kubernetes agent's chart turns them on, because that agent changes a cluster.
+
+**The `k8s` kind is the exception: it has no unconfigured mode.** With `AGENT_KIND=k8s` the API
+does not start
+
+- with the built-in development API key accepted, or (in an API-key mode) with no API key at all;
+- without approval keys, unless `AGENT_ALLOW_UNSIGNED_APPROVALS=true` says a bare confirmation
+  from any caller with a credential is acceptable (a test deployment, or one whose approvals are
+  enforced somewhere else).
+
+The other kinds start as described above, and do not read that setting.
+
+What each control is for:
+
+| Control | Turned on by | What it stops |
+|---|---|---|
+| Keys from a file, key ids | `AGENT_API_KEYS_FILE`, `AGENT_API_KEY_IDS` | Keys living in a Deployment's env; rotation needing a restart; an audit log that cannot say which caller |
+| Lockout after failed logins | `AGENT_AUTH_MAX_FAILURES` | Guessing keys |
+| Signed request tokens | `AGENT_AUTH_MODE=jwt` (or `api_key_or_jwt`) | A leaked credential being usable: a token is good for minutes, for this agent, once |
+| **Signed approvals** | `AGENT_APPROVAL_PUBLIC_KEYS[_FILE]` | **A caller approving its own proposal.** Without it, whoever can call the agent can confirm any pending action whose id it knows |
+| Writes switch | `AGENT_WRITES_ENABLED`, `AGENT_WRITES_SWITCH_FILE` | Every confirmation, while an operator has it off. Each kind changes something only on a confirmation (oncall's `publish_pr`, Jenkins' `execute_action`, k8s' `apply_approved_change`), so that is every change |
+| Audit log | `AGENT_AUDIT_LOG` | Not knowing who asked for and who approved a change |
+
+### Settings
+
+All are environment variables of the API process (the worker reads none of them).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AGENT_AUTH_MODE` | `api_key` | `api_key`: `x-api-key` only. `jwt`: signed request tokens only. `api_key_or_jwt`: either, for moving callers over. Anything else: the process does not start |
+| `AGENT_API_KEYS` | `change-me-dev-key` | Accepted keys, comma-separated |
+| `AGENT_API_KEYS_FILE` | empty | A file with more keys (a mounted Secret): one per line or comma-separated, lines starting with `#` ignored. Re-read when it changes, no restart. With it set, the built-in `change-me-dev-key` is not accepted. If the file becomes unreadable its keys stop working until it is back |
+| `AGENT_API_KEY_IDS` | `false` | `true`: every entry, in the variable and the file, is `<id>:<key>` (split at the first colon). The id is what the audit log calls the caller. Off by default because an existing key may contain a colon. Without ids a key is logged as `api-key-<position>` |
+| `AGENT_TRUSTED_PROXY_CIDRS` | empty | Proxies whose `X-Forwarded-For` is believed, comma-separated CIDRs (the ingress controller's pod or node range). Empty: the header is ignored and the client address is the TCP peer |
+| `AGENT_AUTH_MAX_FAILURES` | `0` (off) | Failed authentications from one client address within the window before that address is locked out |
+| `AGENT_AUTH_FAILURE_WINDOW_SECONDS` | `60` | The window |
+| `AGENT_AUTH_LOCKOUT_SECONDS` | `300` | How long a lockout lasts. During it every request from the address gets `429` with `Retry-After`, a valid credential included |
+| `AGENT_JWT_PUBLIC_KEYS` | empty | Public keys request tokens are verified with: one or more PEM blocks (newlines may be written as `\n`), or a JWKS document |
+| `AGENT_JWT_PUBLIC_KEYS_FILE` | empty | The same from a file (PEM blocks or a JWKS). Re-read when it changes |
+| `AGENT_JWT_ISSUERS` | empty | Accepted `iss` values, comma-separated. Required in a JWT mode |
+| `AGENT_JWT_AUDIENCE` | empty = `AGENT_PUBLIC_URL` | The `aud` a token must name |
+| `AGENT_JWT_ALGORITHMS` | `EdDSA` | `EdDSA` (Ed25519). Add `ES256` to accept P-256 keys too. Nothing else is supported |
+| `AGENT_JWT_MAX_LIFETIME_SECONDS` | `300` | The longest `exp - iat` accepted |
+| `AGENT_TOKEN_CLOCK_SKEW_SECONDS` | `30` | Clock difference allowed, for request and approval tokens |
+| `AGENT_APPROVAL_PUBLIC_KEYS` | empty | Public keys (Ed25519) approval tokens are verified with. **Setting this or the file makes every confirmation need an approval token** |
+| `AGENT_APPROVAL_PUBLIC_KEYS_FILE` | empty | The same from a file. Re-read when it changes |
+| `AGENT_APPROVAL_MAX_LIFETIME_SECONDS` | `300` | The longest `exp - iat` accepted for an approval token |
+| `AGENT_ALLOW_UNSIGNED_APPROVALS` | `false` | `k8s` kind only. `true`: the API starts without approval keys, and a confirmation is a bare id. Without it (and without approval keys) the `k8s` API does not start |
+| `AGENT_WRITES_ENABLED` | `true` | `false`: every confirmation is refused |
+| `AGENT_WRITES_SWITCH_FILE` | empty | A file holding `true` or `false` (a mounted ConfigMap key), read on every confirmation. Both this and `AGENT_WRITES_ENABLED` must allow writes. Missing, unreadable or holding anything else: writes are off |
+| `AGENT_AUDIT_LOG` | `false` | `true`: one `a2a_audit` log event per request and per task decision |
+
+A control that is turned on but cannot work stops the process at start-up
+instead of running open or refusing every request: a JWT mode with no key or
+no issuer, a key that cannot be parsed, a private key where a public one
+belongs, approval settings that yield no key, an approval key that is also a
+request key. Two defaults are refused as well once any setting in this table
+is set: the built-in `change-me-dev-key` still being an accepted key (leave
+`AGENT_API_KEYS` unset and it is), and, in a JWT mode, an audience equal to
+the built-in `http://localhost:8000` (set `AGENT_JWT_AUDIENCE` or
+`AGENT_PUBLIC_URL`).
+
+The failure counts and the used-token cache are in memory, **per API
+replica**, and forgotten when the API restarts. With several replicas a
+client gets `AGENT_AUTH_MAX_FAILURES` tries on each, and a request token
+could be accepted once by each; after a restart a captured request token can
+be used once more until it expires (at most 300 s after it was minted), and
+a lockout in progress ends. The failure table holds at most 50,000
+addresses; past that the oldest entries are dropped. An
+approval's single use is recorded on the task, which closes that gap for a
+single API replica (what the charts run) and across its restarts; several
+replicas would each keep their own copy of a task in memory, so run one, or
+give them a task store they all read through before relying on it.
+
+**Behind an ingress, set `AGENT_TRUSTED_PROXY_CIDRS` before turning the
+lockout on.** Without it every caller is seen at the proxy's address, and one
+client failing a few times locks everyone out.
+
+### The caller's side
+
+What a caller sends and checks (API keys, signed request tokens with their
+claims, lifetime, audience and clock skew, signed approval tokens with their
+claims, the approval digest recipe with its worked example, single use, the
+refusal texts a caller sees, key rotation from the signer's side) is in
+[docs/K8S_AGENT_INTERFACE.md section 3](K8S_AGENT_INTERFACE.md#3-authentication-and-approval).
+It holds for every agent kind on this codebase; only the artifacts differ. The
+settings above decide which of it a deployment requires: a JWT mode makes
+every call need a request token, and approval keys make every confirmation
+need an approval token.
+
+### What a refused confirmation does to the task
+
+A request that is **not a valid confirmation** changes nothing: a wrong or
+malformed pending-action id, a missing, invalid, expired or reused approval
+token, a confirmation while changes are disabled. The task stays in
+`TASK_STATE_INPUT_REQUIRED` with its proposal, nothing is recorded as used, and
+only the status message says why ("... The proposal is unchanged and still
+waiting ..."). Otherwise any caller with a credential could end somebody's
+pending approval with one bad request. Each such refusal is an audit event
+(`pending_action_not_found`, `approval_invalid`, `already_confirmed`,
+`writes_disabled`).
+
+A **valid confirmation is used once**, with signed approvals or without: it
+is recorded on the task (`metadata["approval_consumed:<id>"]`) before the
+change starts, so the same pending action is not run a second time after an
+API restart either. If the agent then refuses the change when it applies it
+(the cluster drifted, the proposal is too old), the task ends
+`TASK_STATE_FAILED` and a fresh proposal is needed: that confirmation was
+valid, and it is spent.
+
+A confirmation that arrives **while the task is already running** (a repeat
+sent to another API process, or after a restart) is a duplicate: nothing is
+started, the task is not failed, and the answer is the task as it is, so the
+result of the run in flight is still published on it (audit outcome
+`duplicate_confirmation`).
+
+A message with no data part is answered with an invalid-params error (HTTP
+400 on REST, `-32602` on JSON-RPC) and touches no task.
+
+### The writes switch
+
+`AGENT_WRITES_ENABLED=false`, or `false` in the file at
+`AGENT_WRITES_SWITCH_FILE`, makes the agent refuse every confirmation before
+looking at it, with "Changes are disabled on this agent by its
+operator ...". The proposal keeps waiting (the task stays in
+`TASK_STATE_INPUT_REQUIRED`) and can be confirmed once changes are enabled
+again. Reads and proposals keep working. The file is read on each
+confirmation, so changing the ConfigMap takes effect once the kubelet has
+synced the mount (about a minute by default), with no restart. A run that was
+already confirmed is not stopped by it.
+
+### The audit log
+
+With `AGENT_AUDIT_LOG=true` the API writes structured `a2a_audit` events
+(structlog, like the rest of its logs). Two per message: one when the request
+is authenticated, one when the executor has read it and decided.
+
+| Field | In | Meaning |
+|---|---|---|
+| `time` | both | UTC, ISO 8601 |
+| `phase` | both | `request` or `task` |
+| `outcome` | both | `request`: `accepted`, `auth_failed`, `rate_limited`. `task`: `accepted`, `writes_disabled`, `approval_invalid`, `approval_not_recorded`, `pending_action_not_found` |
+| `reason` | failures | A fixed code: `invalid_api_key`, `missing_credentials`, `jwt_expired`, `jwt_wrong_audience`, `jwt_replayed`, `wrong_digest`, `already_confirmed`, `disabled_by_switch_file`, ... |
+| `caller` | both | The API key's id or the token's `sub`; `anonymous` when authentication failed |
+| `auth_method` | both | `api_key`, `jwt`, or `none` |
+| `client_ip` | both | Per the trusted-proxy rule above |
+| `http_method`, `path` | `request` | The REST operation. A cancel shows here as `POST /tasks/{id}:cancel` |
+| `a2a_method` | both | `request`: the JSON-RPC method, on the JSON-RPC route. `task`: `message/send` or `tasks/cancel` |
+| `task_id` | `task` | |
+| `confirmation`, `pending_action_id` | `task` | Whether the message confirms a pending action, and which |
+| `approver`, `digest`, `approval_id` | `task` | From a verified approval |
+
+Never in an event: keys, tokens, request bodies, prompts. Values a caller
+controls are cut to 200 characters and stripped of control characters.
+
+### Rotating keys
+
+Every key setting takes several keys, and the files are re-read while
+running, so a rotation never needs a moment where nothing verifies:
+
+1. Generate the new key pair. Add its **public** key to the agent's list (the
+   mounted Secret) next to the old one.
+2. Once the agent has it (the file is re-read on the next request after the
+   mount syncs), switch the signer to the new private key.
+3. After the longest token lifetime has passed, remove the old public key.
+
+The same three steps rotate an API key through `AGENT_API_KEYS_FILE`.
+
+### Deploying it
+
+- Mount the key Secret and the switch ConfigMap as **directories**, not with
+  `subPath`: a `subPath` mount never sees an update, so neither a rotated key
+  nor a flipped switch would arrive without a restart.
+- Set `AGENT_JWT_AUDIENCE` (or `AGENT_PUBLIC_URL`) to the URL callers
+  actually use; a token minted for the ingress host does not verify against
+  an in-cluster Service name.
+- The API image runs uvicorn with `--no-proxy-headers`; keep it (and don't
+  set `FORWARDED_ALLOW_IPS`). With uvicorn's default, a loopback peer (a
+  port-forward, a sidecar proxy) has its own `X-Forwarded-For` taken as the
+  client address before the `AGENT_TRUSTED_PROXY_CIDRS` rule runs, which
+  evades the lockout and fakes the audit log's `client_ip`. Behind an
+  ingress, list the ingress in `AGENT_TRUSTED_PROXY_CIDRS`.
+- Moving callers to JWT: `api_key_or_jwt` first, `jwt` once the audit log
+  shows no `auth_method: api_key` left. A `jwt` deployment ignores
+  `AGENT_API_KEYS`.
+- A confirmation sent to a task that is already finished or cancelled is
+  refused by the A2A SDK (HTTP 400, "terminal state") before the executor
+  runs, so the audit log shows only the request-phase `accepted` event for
+  it and no task-phase decision. Nothing is applied in that case.
+- What these controls do not cover: any authenticated caller can still read
+  tasks and cancel them (cancelling a paused task declines its proposal, and
+  cancelling a running one stops its verification). An approval covers the
+  `pending_action` content, not the confirming request's other config
+  (`options` such as `proposal_max_age_hours`).
+
+### Local full-stack tests
+
+`tests/integration/fullstack` runs these controls end to end on this machine,
+with nothing shared: a kind cluster with its own kubeconfig (context
+`kind-fullstack`), a Temporal dev server on 127.0.0.1, the worker as a pod in
+that cluster built from `Dockerfile.k8s` (its client only loads in-cluster
+credentials, so no test-only seam), one API process per entry-security
+configuration from the working tree, a scripted OpenAI-compatible stand-in
+for the LLM, and Ed25519 key pairs made per run. Each test checks the cluster
+with kubectl; the last module scans every API log, the worker log, every
+returned task, every Temporal history and every model prompt for the run's
+canaries (API keys, the LLM key, a Secret value, request and approval tokens).
+
+Needs Docker Desktop (the pod reaches the host's loopback as
+`host.docker.internal`), `kind`, `kubectl` and the `temporal` CLI. Skipped
+unless `FULLSTACK=1`:
+
+```bash
+FULLSTACK=1 python -m pytest -q tests/integration/fullstack -p no:cacheprovider
+python scripts/local_fullstack.py up|status|down   # the stack on its own
+```
+
+The first run builds the worker image (a few minutes); it is rebuilt whenever
+`src/`, `configs/`, `pyproject.toml` or `Dockerfile.k8s` changed. The session
+tears down what it started; `FULLSTACK_KEEP=1` keeps the stack for the next run,
+`FULLSTACK_REUSE_WORKER=1` keeps the deployed worker even if the tree moved on
+(for iterating on the tests only), and `FULLSTACK_DIR` (default
+`$TMPDIR/ari-fullstack`) holds the kubeconfig, the generated keys (0600) and
+each run's API logs and `tree-state.json` (which tree the run tested).

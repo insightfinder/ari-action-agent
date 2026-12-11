@@ -3,52 +3,52 @@ the `pods/resize` subresource. The pod is not recreated: same name, uid, IP and 
 2026-11-24; docs/MEMORY.md). Whether the container restarts is the container's own `resizePolicy`.
 
 Compared with `set_resources` (which patches the Deployment's template and so rolls every pod), this is for
-relief on a running pod without a rollout. It is deliberately narrow:
+relief on a running pod without a rollout. What it covers:
 
 - One pod per proposal: the one the request names verbatim, or the Deployment's only active pod. A change
   across several pods that failed half way would be neither drift-free nor at target, so a retried apply
   could not tell what to do.
-- Supported only when the API server serves `pods/resize` (read live from discovery) and both the API server
-  and the pod's kubelet are 1.35 or later (GA; the floor the user chose); all re-checked at apply.
+- Supported only when the cluster says it can, judged by features and not by version numbers (`tools/features.py`):
+  the API server serves `pods/resize` (live discovery) and the InPlacePodVerticalScaling gate is on, on the API
+  server and on the kubelet of the pod's own node, each read from that component's `kubernetes_feature_enabled`
+  metric (the static table of gate stages by version decides only where a metric cannot be read). That is beta and
+  on by default in 1.33-1.34, GA from 1.35, alpha (off unless set) before; a node group that lags the control plane
+  is judged by its own kubelet. All re-checked at apply, and the proposal records the evidence.
 - Chosen only when the request itself asks for an in-place change (`policy.asks_in_place`); a request that
   just names a pod while asking for a Deployment change is planned as `set_resources`.
-- Memory only when the container's memory `resizePolicy` is `RestartContainer`. A process that sizes its heap
-  at start (the InsightFinder JVMs use -XX:MaxRAMPercentage) never uses a limit raised under `NotRequired`,
-  and a limit lowered under it can OOM-kill the running process. The views strip env on purpose, so the
-  runtime is not guessed.
-- No clamp: a request increase must fit the free capacity of the pod's own node (the kubelet would otherwise
-  leave the resize pending as Infeasible or Deferred). A rollout can land elsewhere; this cannot.
+- A memory change on a container whose memory `resizePolicy` is not `RestartContainer` is a risk, not a refusal:
+  a process that sizes its heap at start (the InsightFinder JVMs use -XX:MaxRAMPercentage) never uses a limit raised
+  under `NotRequired`, and a limit lowered under it can OOM-kill the running process. The views strip env on
+  purpose, so the runtime is not guessed. What Kubernetes itself refuses stays refused (`features.resize_rules`):
+  1.33's API server rejects a memory limit decrease unless the policy is `RestartContainer` (from 1.34 it is allowed,
+  with the kubelet's best-effort check that usage is below the new limit; otherwise the resize stays in progress).
+- Values are applied as asked. A request increase beyond the free capacity of the pod's own node is a `high`
+  risk: the kubelet leaves the resize pending as Infeasible or Deferred (a rollout can land elsewhere; this
+  cannot). A lowered value is a risk too (`set_resources.decrease_check`, `critical` below 1.2 x the pod's own
+  memory usage); the caller's guardrail decides what is allowed. The usage check is not repeated at approval.
 - The QoS class cannot change in place (the API rejects it), so such a change is refused up front.
+- Refused: the feature is not available on the API server or the pod's kubelet (above), and a memory limit
+  decrease the API server's version rejects (above). Everything else the cluster would accept is proposed, with
+  the risks it carries.
 
 The Deployment's template keeps its old values, so the resize lasts until the pod is replaced; the
 persistence hint says where to change it in Git for good.
 """
 
-import re
-
 from ..stepkit import refusal
 from ..tools import governance, policy, quantities
-from .base import ActionSpec, Operation, target_of
+from .base import ActionSpec, Operation, target_of, with_uid
 from .set_resources import (
     changed_resource_paths,
     decrease_check,
-    decrease_drift,
+    decreases,
     own_pod_usage,
     pick_container,
     request_over_limit,
     requested_values,
 )
 
-# The floor the user set (2026-11-24): in-place resize is GA from 1.35. 1.33/1.34 serve pods/resize as beta,
-# with behaviour that differs in places; they are left out until checked.
-MIN_VERSION = (1, 35)
 _RESIZE_CONDITIONS = ("PodResizePending", "PodResizeInProgress")
-_VERSION = re.compile(r"v?(\d+)\.(\d+)")
-
-
-def kubelet_version(text: str | None) -> tuple[int, int] | None:
-    match = _VERSION.match(str(text or ""))
-    return (int(match.group(1)), int(match.group(2))) if match else None
 
 
 def qos_class(resources: dict) -> str:
@@ -151,7 +151,6 @@ class ResizePod(ActionSpec):
 
     async def load_state(self, ctx, target):
         pod = await ctx.tool("get_pod")(target["namespace"], target["name"])
-        support = await ctx.tool("get_resize_support")()
         dep = node = held_by = None
         if pod:
             # The ReplicaSet's own controller, not its name, says whose pod it is.
@@ -159,6 +158,10 @@ class ResizePod(ActionSpec):
             if owner:
                 dep = await ctx.tool("get_deployment")(target["namespace"], owner)
             node = next((n for n in await ctx.tool("list_nodes")() if n.get("name") == pod.get("node_name")), None)
+        # The kubelet that runs the pod does the resize, so its gate (read from that node) decides, not the cluster's.
+        support = await ctx.tool("get_resize_support")(
+            (pod or {}).get("node_name"), (node or {}).get("kubelet_version"), bool(ctx.confirmed)
+        )
         usage = await own_pod_usage(ctx, target["namespace"], [f"{target['namespace']}/{target['name']}"]) if pod else None
         return {"pod": pod, "deployment": dep, "held_by": held_by, "node": node, "support": support, "usage": usage}
 
@@ -175,15 +178,17 @@ class ResizePod(ActionSpec):
         if not state.get("deployment"):
             return None, refusal(
                 f"Pod {pod['namespace']}/{pod['name']} is not a Deployment's pod (owner: {state.get('held_by') or 'none'}); "
-                "this agent resizes only pods a Deployment manages. Nothing was proposed."
+                "the typed resize_pod action handles a Deployment's pods, and other pods are changed through a generic "
+                "operation. Nothing was proposed."
             )
-        unsupported = support_problem(support, node)
+        unsupported = support_problem(support)
         if unsupported:
             return None, refusal(
                 f"In-place resize is not available for pod {pod['namespace']}/{pod['name']}: {unsupported}. Ask for "
                 "the Deployment's CPU/memory to be changed instead (that rolls its pods).",
                 server_version=support.get("server_version"),
                 kubelet_version=(node or {}).get("kubelet_version"),
+                evidence=support.get("evidence") or [],
             )
         if pod.get("phase") != "Running" or pod.get("deleting"):
             return None, refusal(f"Pod {pod['namespace']}/{pod['name']} is not running ({pod.get('phase')}); only a running pod is resized in place.")
@@ -203,17 +208,11 @@ class ResizePod(ActionSpec):
         if refused:
             return None, refused
         resize_policy = (pod.get("resize_policy") or {}).get(name) or {"cpu": "NotRequired", "memory": "NotRequired"}
-        if any(resource == "memory" for _side, resource in requested) and resize_policy.get("memory") != "RestartContainer":
-            return None, refusal(
-                f"Container {name} has memory resizePolicy {resize_policy.get('memory')}: a memory change would be applied "
-                "to the running process without a restart, which a process that sizes its heap at start (a JVM with "
-                "-XX:MaxRAMPercentage, for example) never uses, and a lowered limit can OOM-kill it. Memory is "
-                "resized in place only for containers whose memory resizePolicy is RestartContainer. Ask for the "
-                "Deployment's memory to be changed instead (that rolls its pods).",
-                resize_policy=resize_policy,
-            )
-
         current = (pod.get("resources") or {}).get(name) or {}
+        version_risks, refused = _memory_rules(name, resize_policy, current, requested, support)
+        if refused:
+            return None, refused
+        version_risks += _reporting_risks(support)
         for resource in ("cpu", "memory"):
             problem = request_over_limit(resource, current, requested)
             if problem:
@@ -236,9 +235,7 @@ class ResizePod(ActionSpec):
                 "changed instead."
             )
 
-        risks, refused_why = decrease_check(name, current, requested, state.get("usage"))
-        if refused_why:
-            return None, refusal(refused_why)
+        risks = [*version_risks, *decrease_check(name, current, requested, state.get("usage"))]
 
         if node is not None:
             for resource in ("cpu", "memory"):
@@ -248,12 +245,16 @@ class ResizePod(ActionSpec):
                 if delta > 0:
                     free = _node_free(node, env.get("pods") or [], resource)
                     if delta > free:
-                        return None, refusal(
-                            f"The pod's node {node['name']} has {quantities.format_units(resource, max(free, 0))} "
-                            f"{resource} left unrequested; raising the request by {quantities.format_units(resource, delta)} "
-                            "would leave the resize pending on that node. Ask for the Deployment's CPU/memory to be "
-                            "changed instead (a rollout can place pods on other nodes), or a smaller value.",
-                            node=node["name"],
+                        risks.append(
+                            {
+                                "level": "high",
+                                "message": (
+                                    f"The pod's node {node['name']} has {quantities.format_units(resource, max(free, 0))} "
+                                    f"{resource} left unrequested; raising the request by {quantities.format_units(resource, delta)} "
+                                    "leaves the resize pending on that node (Infeasible or Deferred). Changing the "
+                                    "Deployment's CPU/memory instead lets a rollout place pods on other nodes."
+                                ),
+                            }
                         )
 
         changed = sorted({resource for _side, resource in requested})
@@ -276,6 +277,7 @@ class ResizePod(ActionSpec):
                 else f"Container {name} is resized without a restart (resizePolicy NotRequired); the pod keeps its name, uid, IP and node."
             ),
             "The Deployment's pod template is not changed: other pods and new pods keep the template's values.",
+            "Checked on this cluster: " + "; ".join(support.get("evidence") or ["no feature evidence"]) + ".",
         ]
         facts = {
             "before": before,
@@ -333,7 +335,9 @@ class ResizePod(ActionSpec):
                 resource="Pod.Resize",
                 name=action["pod"],
                 namespace=action.get("namespace"),
-                body={"spec": {"containers": [{"name": action["container"], "resources": resources}]}},
+                # Bound to the approved pod: pods/resize rejects another pod's uid (422, "field is immutable").
+                # The dry run at proposal time has no uid to bind to.
+                body=with_uid({"spec": {"containers": [{"name": action["container"], "resources": resources}]}}, action.get("pod_uid")),
                 patch_type="strategic",
             )
         ]
@@ -357,6 +361,7 @@ class ResizePod(ActionSpec):
         return {
             **{k: proposal.get(k) for k in ("action", "namespace", "deployment", "pod", "container")},
             "resources": proposal["resources"],
+            "pod_uid": (proposal.get("snapshot") or {}).get("pod_uid"),
         }
 
     # ------------------------------------------------------------ approval-time checks
@@ -368,6 +373,8 @@ class ResizePod(ActionSpec):
             "node": pod.get("node_name"),
             "container_resources": pod.get("resources"),
             "resize_policy": pod.get("resize_policy"),
+            # Not compared at apply (the support check is re-run there): what the proposal was judged on, for the approver.
+            "features": _evidence(state.get("support") or {}),
         }
 
     def drift(self, proposal, state):
@@ -390,12 +397,7 @@ class ResizePod(ActionSpec):
         container = proposal.get("container")
         if ((pod.get("resources") or {}).get(container)) != ((snapshot.get("container_resources") or {}).get(container)):
             changes.append(f"container {container} resources changed since the proposal")
-        usage_changed = decrease_drift(
-            container, (snapshot.get("container_resources") or {}).get(container), proposal.get("resources") or {}, state.get("usage")
-        )
-        if usage_changed:
-            changes.append(usage_changed)
-        unsupported = support_problem(state.get("support") or {}, state.get("node"))
+        unsupported = support_problem(state.get("support") or {})
         if unsupported:
             changes.append(f"in-place resize is no longer available ({unsupported})")
         return changes
@@ -447,24 +449,87 @@ class ResizePod(ActionSpec):
         )
 
 
-def support_problem(support: dict, node: dict | None) -> str | None:
-    """Why this pod cannot be resized in place, or None: the API server must serve pods/resize (live
-    discovery) and both it and the pod's kubelet must be at least MIN_VERSION."""
-    floor = f"{MIN_VERSION[0]}.{MIN_VERSION[1]}"
-    if not support.get("supported"):
-        return support.get("reason") or "the API server does not serve pods/resize"
-    server = kubelet_version(support.get("server_version"))
-    if server is None or server < MIN_VERSION:
-        return (
-            f"the API server is Kubernetes {support.get('server_version') or 'of unknown version'}; this agent "
-            f"resizes pods in place only from {floor} (where the feature is GA)"
+def _evidence(support: dict) -> dict:
+    """The feature evidence a proposal records: strings, booleans and nulls only (it travels as an A2A artifact)."""
+    def state(entry):
+        entry = entry or {}
+        return {k: entry.get(k) for k in ("enabled", "stage", "source", "version", "note") if entry.get(k) is not None}
+
+    return {
+        "gate": "InPlacePodVerticalScaling",
+        "pods_resize_served": support.get("served"),
+        "server_version": support.get("server_version"),
+        "kubelet_version": support.get("kubelet_version"),
+        "node": support.get("node"),
+        "api_server": state(support.get("api_server")),
+        "kubelet": state(support.get("kubelet")),
+        "evidence": list(support.get("evidence") or []),
+    }
+
+
+def support_problem(support: dict) -> str | None:
+    """Why this pod cannot be resized in place, or None: `tools/features.resize_support` found the feature served and on
+    on both the API server and the pod's kubelet, or says what is missing."""
+    if support.get("supported"):
+        return None
+    return support.get("reason") or "the cluster does not report in-place resize as available"
+
+
+def _memory_rules(name: str, resize_policy: dict, current: dict, requested: dict, support: dict) -> tuple[list[dict], dict | None]:
+    """`(risks, refusal)` for a memory change under this cluster's versions (`features.resize_rules`). A container
+    whose memory resizePolicy is RestartContainer restarts to take the value, which is the safe path for any
+    process, and has no rule. Otherwise the new value reaches the running process's cgroup without a restart: always
+    a risk, and a lowered limit is refused only where the API server itself rejects it (1.33: a memory limit decrease
+    needs RestartContainer; from 1.34 it is allowed, best effort in the kubelet)."""
+    if not any(resource == "memory" for _side, resource in requested) or resize_policy.get("memory") == "RestartContainer":
+        return [], None
+    rules = support.get("rules") or {}
+    shown = resize_policy.get("memory") or "NotRequired"
+    lowered = [(old, new) for side, resource, old, new in decreases(current, requested) if side == "limits" and resource == "memory"]
+    if rules.get("memory_limit_decrease_rejected_without_restart") and any(old is not None for old, _new in lowered):
+        return [], refusal(
+            f"The API server ({support.get('server_version') or 'of unknown version'}) rejects lowering a container's memory "
+            f"limit in place unless its memory resizePolicy is RestartContainer (Kubernetes 1.33 and earlier; from 1.34 it "
+            f"is allowed). Container {name} has memory resizePolicy {shown}. Ask for the Deployment's memory to be changed "
+            "instead (that rolls its pods), or change the container's resizePolicy first.",
+            resize_policy=resize_policy,
+            server_version=support.get("server_version"),
         )
-    if node is None:
-        return "the pod's node could not be read, so its kubelet version is unknown"
-    version = kubelet_version(node.get("kubelet_version"))
-    if version is None or version < MIN_VERSION:
-        return (
-            f"its node {node.get('name')} runs kubelet {node.get('kubelet_version') or 'of unknown version'}; this "
-            f"agent resizes pods in place only from {floor}"
+    risks = [{
+        "level": "medium",
+        "message": (
+            f"Container {name} has memory resizePolicy {shown}: a memory change is applied to the running process without a "
+            "restart. A process that sizes its heap at start (a JVM with -XX:MaxRAMPercentage, for example) never uses a "
+            "raised limit, and a lowered limit can OOM-kill it."
+        ),
+    }]
+    if lowered:
+        later = "" if not rules.get("kubelet_may_not_apply_memory_decrease") else (
+            f" The pod's node runs kubelet {support.get('kubelet_version')}, older than the release (1.34) that documents "
+            "lowering a memory limit in place, so it may leave the resize pending."
         )
-    return None
+        risks.append({
+            "level": "high",
+            "message": (
+                "Lowering a memory limit without a restart is best effort in Kubernetes: the kubelet applies it only while the "
+                "container's current memory usage is below the new limit and otherwise leaves the resize in progress, and "
+                "it does not guarantee that the process is not OOM-killed." + later
+            ),
+        })
+    return risks, None
+
+
+def _reporting_risks(support: dict) -> list[dict]:
+    """Before 1.33 a resize's progress is in `status.resize`, not in the PodResizePending and PodResizeInProgress
+    conditions this agent reads."""
+    rules = support.get("rules")
+    if rules is None or rules.get("progress_in_conditions"):
+        return []
+    return [{
+        "level": "medium",
+        "message": (
+            f"This cluster ({support.get('server_version')}, kubelet {support.get('kubelet_version')}) is older than 1.33, "
+            "where a resize's progress is reported in status.resize and not in the pod conditions this agent reads: a "
+            "resize that is pending or infeasible is noticed only when the verification times out."
+        ),
+    }]

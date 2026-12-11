@@ -339,11 +339,11 @@ async def test_check_health_states_missing_events_as_a_gap(cluster):
 
 @pytest.mark.asyncio
 async def test_scale_proposal_dry_runs_and_pauses(cluster):
-    llm = ScriptedLLM(_change(action="scale_replicas", replicas=5, replicas_quote="to 5 replicas"))
+    llm = ScriptedLLM(_change(action="scale", replicas=5, replicas_quote="to 5 replicas"))
     result = await propose_change.run(_ctx("propose_change", "scale checkout to 5 replicas", results=_resolved("checkout"), llm=llm))
     pa = result["pending_action"]
     assert result["requires_approval"] is True
-    assert pa["action"] == "scale_replicas" and pa["replicas"] == 5
+    assert pa["action"] == "scale" and pa["replicas"] == 5
     assert pa["before"] == {"replicas": 3} and pa["after"] == {"replicas": 5}
     assert pa["dry_run"]["dry_run"] is True
     assert cluster.patches == [{"kind": "Scale", "name": "checkout", "namespace": "shop", "body": {"spec": {"replicas": 5}}, "dry_run": True, "content_type": "application/merge-patch+json"}]
@@ -355,17 +355,28 @@ async def test_scale_proposal_dry_runs_and_pauses(cluster):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replicas,quote", [(0, "to 0"), (5, "to five")])
-async def test_scale_refuses_zero_and_unquoted_numbers(cluster, replicas, quote):
-    llm = ScriptedLLM(_change(action="scale_replicas", replicas=replicas, replicas_quote=quote))
-    result = await propose_change.run(_ctx("propose_change", "scale checkout to 0 please, to five", results=_resolved("checkout"), llm=llm))
+@pytest.mark.parametrize("replicas,quote", [(-1, "to -1"), (5, "to five")])
+async def test_scale_refuses_negative_and_unquoted_numbers(cluster, replicas, quote):
+    llm = ScriptedLLM(_change(action="scale", replicas=replicas, replicas_quote=quote))
+    result = await propose_change.run(_ctx("propose_change", "scale checkout to -1 please, to five", results=_resolved("checkout"), llm=llm))
     assert "refusal" in result and "pending_action" not in result
     assert not cluster.patches
 
 
 @pytest.mark.asyncio
+async def test_scale_to_zero_is_proposed_as_a_critical_risk(cluster):
+    """Nothing the API allows is refused; what stops every pod is said, at the highest tier."""
+    llm = ScriptedLLM(_change(action="scale", replicas=0, replicas_quote="to 0"))
+    result = await propose_change.run(_ctx("propose_change", "scale checkout to 0 please", results=_resolved("checkout"), llm=llm))
+    pa = result["pending_action"]
+    assert pa["replicas"] == 0 and pa["risk_tier"] == "critical"
+    assert any(r["level"] == "critical" and "0 replicas" in r["message"] for r in pa["risks"])
+    assert all(p["dry_run"] for p in cluster.patches)
+
+
+@pytest.mark.asyncio
 async def test_scale_of_a_keda_managed_deployment_is_refused_with_its_bounds(cluster):
-    llm = ScriptedLLM(_change(action="scale_replicas", replicas=4, replicas_quote="to 4"))
+    llm = ScriptedLLM(_change(action="scale", replicas=4, replicas_quote="to 4"))
     result = await propose_change.run(_ctx("propose_change", "scale worker to 4", results=_resolved("worker"), llm=llm))
     refusal = result["refusal"]
     assert refusal["autoscaler"] == {"kind": "ScaledObject", "name": "worker-so", "min": 1, "max": 5}
@@ -374,7 +385,7 @@ async def test_scale_of_a_keda_managed_deployment_is_refused_with_its_bounds(clu
 
 @pytest.mark.asyncio
 async def test_scale_above_threshold_is_flagged_critical_but_single_approval(cluster):
-    llm = ScriptedLLM(_change(action="scale_replicas", replicas=60, replicas_quote="to 60"))
+    llm = ScriptedLLM(_change(action="scale", replicas=60, replicas_quote="to 60"))
     result = await propose_change.run(_ctx("propose_change", "scale checkout to 60", results=_resolved("checkout"), llm=llm))
     pa = result["pending_action"]
     assert pa["risk_tier"] == "critical" and pa["action_name"].startswith("[HIGH REPLICA COUNT > 30]")
@@ -384,14 +395,14 @@ async def test_scale_above_threshold_is_flagged_critical_but_single_approval(clu
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replicas, critical", [(30, False), (31, True)])
 async def test_the_default_high_replica_threshold_is_30(cluster, replicas, critical):
-    llm = ScriptedLLM(_change(action="scale_replicas", replicas=replicas, replicas_quote=f"to {replicas}"))
+    llm = ScriptedLLM(_change(action="scale", replicas=replicas, replicas_quote=f"to {replicas}"))
     result = await propose_change.run(_ctx("propose_change", f"scale checkout to {replicas}", results=_resolved("checkout"), llm=llm))
     assert (result["pending_action"]["risk_tier"] == "critical") is critical
 
 
 @pytest.mark.asyncio
 async def test_scale_down_lists_the_pdb(cluster):
-    llm = ScriptedLLM(_change(action="scale_replicas", replicas=1, replicas_quote="to 1"))
+    llm = ScriptedLLM(_change(action="scale", replicas=1, replicas_quote="to 1"))
     result = await propose_change.run(_ctx("propose_change", "scale checkout down to 1", results=_resolved("checkout"), llm=llm))
     [pdb] = [r for r in result["pending_action"]["risks"] if "checkout-pdb" in r["message"]]
     assert pdb["level"] == "info" and "does not block this scale-down" in pdb["message"]
@@ -402,7 +413,7 @@ async def test_a_pdb_keyed_on_a_template_label_is_found(cluster):
     dep = cluster.objects["Deployment"][0]
     dep["spec"]["template"]["metadata"]["labels"]["tier"] = "frontend"
     cluster.objects["PodDisruptionBudget"][0]["spec"]["selector"] = {"matchLabels": {"tier": "frontend"}}
-    llm = ScriptedLLM(_change(action="scale_replicas", replicas=1, replicas_quote="to 1"))
+    llm = ScriptedLLM(_change(action="scale", replicas=1, replicas_quote="to 1"))
     result = await propose_change.run(_ctx("propose_change", "scale checkout down to 1", results=_resolved("checkout"), llm=llm))
     assert any("checkout-pdb" in r["message"] for r in result["pending_action"]["risks"])
 
@@ -411,7 +422,7 @@ async def test_a_pdb_keyed_on_a_template_label_is_found(cluster):
 @pytest.mark.parametrize(
     "change,prompt",
     [
-        (dict(action="scale_replicas", replicas=2024, replicas_quote="to 3"), "scale checkout to 3"),
+        (dict(action="scale", replicas=2024, replicas_quote="to 3"), "scale checkout to 3"),
         (
             dict(action="set_resources", container="app", resources={"limits": {"memory": {"value": "20Gi", "quote": "to 2Gi"}}}),
             "set the memory limit of checkout to 2Gi",
@@ -429,7 +440,7 @@ async def test_scale_up_that_needs_new_nodes_reports_ca_backoff(cluster):
     cluster.objects["ConfigMap"][0]["data"]["status"] = fx.CA_STATUS_BACKOFF_YAML
     # 30: still more than the two nodes hold, and not above the default high-replica threshold (which would
     # make the tier critical and hide what this test checks).
-    llm = ScriptedLLM(_change(action="scale_replicas", replicas=30, replicas_quote="to 30"))
+    llm = ScriptedLLM(_change(action="scale", replicas=30, replicas_quote="to 30"))
     result = await propose_change.run(_ctx("propose_change", "scale checkout to 30", results=_resolved("checkout"), llm=llm))
     pa = result["pending_action"]
     assert pa["capacity_outlook"]["unplaced"] > 0
@@ -464,7 +475,10 @@ async def test_hpa_min_change_and_floor(cluster):
     assert result["pending_action"]["autoscaler"]["kind"] == "HorizontalPodAutoscaler"
     zero = ScriptedLLM(_change(action="set_autoscaler_bounds", min=0, min_quote="HPA min to 0"))
     result = await propose_change.run(_ctx("propose_change", "set the HPA min to 0 for web", results=_resolved("web"), llm=zero))
-    assert "never set" in result["refusal"]["reason"]
+    # A bound of 0 is proposed with what it means, as a critical risk.
+    pa = result["pending_action"]
+    assert pa["min"] == 0 and pa["risk_tier"] == "critical"
+    assert any(r["level"] == "critical" and "min 0" in r["message"] for r in pa["risks"])
 
 
 # ---------------------------------------------------------------- propose_change: resources
@@ -496,7 +510,7 @@ async def test_a_memory_value_without_a_real_unit_is_refused(cluster, value):
 
 
 @pytest.mark.asyncio
-async def test_cpu_above_node_capacity_is_clamped_and_reported(cluster):
+async def test_cpu_above_node_capacity_is_written_as_asked_with_a_critical_risk(cluster):
     llm = ScriptedLLM(
         _change(
             action="set_resources",
@@ -507,14 +521,17 @@ async def test_cpu_above_node_capacity_is_clamped_and_reported(cluster):
     prompt = "set cpu request to 8 and limit 8 for checkout"
     result = await propose_change.run(_ctx("propose_change", prompt, results=_resolved("checkout"), llm=llm))
     pa = result["pending_action"]
-    # (7910m - 910m DaemonSet) * 0.8 = 5600m
-    assert pa["resources"] == {"requests": {"cpu": "5600m"}, "limits": {"cpu": "5600m"}}
-    assert {c["field"] for c in pa["clamped"]} == {"requests.cpu", "limits.cpu"}
-    assert pa["clamped"][0]["requested"] == "8" and pa["clamped"][0]["applied"] == "5600m"
+    # Nothing is clamped: the values are the request's, and what the largest node can
+    # give, (7910m - 910m DaemonSet) * 0.8 = 5600m, is said as a critical risk.
+    assert pa["resources"] == {"requests": {"cpu": "8"}, "limits": {"cpu": "8"}}
+    assert pa["clamped"] == [] and pa["node_cap"]["cpu"] == "5600m" and pa["risk_tier"] == "critical"
+    critical = [r["message"] for r in pa["risks"] if r["level"] == "critical"]
+    assert any("requests.cpu 8 is more than the largest eligible node" in m and "at most 5600m" in m for m in critical)
+    assert any("limits.cpu 8" in m for m in critical)
 
 
 @pytest.mark.asyncio
-async def test_memory_cap_leaves_room_for_a_sidecar(cluster):
+async def test_the_memory_a_node_can_give_leaves_room_for_a_sidecar(cluster):
     containers = [
         {"name": "app", "image": "a", "resources": {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"memory": "2Gi"}}},
         {"name": "proxy", "image": "p", "resources": {"requests": {"cpu": "100m", "memory": "4Gi"}}},
@@ -525,12 +542,13 @@ async def test_memory_cap_leaves_room_for_a_sidecar(cluster):
     pa = result["pending_action"]
     # (30Gi - 2Gi DaemonSet) * 0.8 - 4Gi proxy request, floored to Mi
     expected = (int(28 * 2**30 * 0.8) - 4 * 2**30) // 2**20
-    assert pa["resources"] == {"limits": {"memory": f"{expected}Mi"}}
-    assert "other containers' requests 4Gi" in pa["clamped"][0]["basis"]
+    assert pa["resources"] == {"limits": {"memory": "64Gi"}} and pa["clamped"] == []
+    assert pa["node_cap"]["memory"] == f"{expected}Mi"
+    assert any(r["level"] == "critical" and f"at most {expected}Mi" in r["message"] and "other containers' requests 4Gi" in r["message"] for r in pa["risks"])
 
 
 @pytest.mark.asyncio
-async def test_no_room_left_beside_the_other_containers_is_refused_not_clamped_to_zero(cluster):
+async def test_no_room_left_beside_the_other_containers_is_a_critical_risk_not_a_clamp_to_zero(cluster):
     containers = [
         {"name": "app", "image": "a", "resources": {"limits": {"memory": "1Gi"}}},
         {"name": "proxy", "image": "p", "resources": {"requests": {"cpu": "100m", "memory": "40Gi"}}},
@@ -538,8 +556,9 @@ async def test_no_room_left_beside_the_other_containers_is_refused_not_clamped_t
     cluster.objects["Deployment"][0] = fx.deployment("checkout", labels=fx.HELM_LABELS, containers=containers)
     llm = ScriptedLLM(_change(action="set_resources", container="app", resources={"limits": {"memory": {"value": "2Gi", "quote": "memory limit to 2Gi"}}}))
     result = await propose_change.run(_ctx("propose_change", "set the memory limit to 2Gi on checkout", results=_resolved("checkout"), llm=llm))
-    assert "No eligible node can give container app any memory" in result["refusal"]["reason"]
-    assert "pending_action" not in result
+    pa = result["pending_action"]
+    assert pa["resources"] == {"limits": {"memory": "2Gi"}} and pa["clamped"] == [] and pa["risk_tier"] == "critical"
+    assert any(r["level"] == "critical" and "limits.memory 2Gi is more than the largest eligible node" in r["message"] for r in pa["risks"])
 
 
 @pytest.mark.asyncio
@@ -577,7 +596,7 @@ async def _proposal(cluster, prompt, change, name):
 
 @pytest.mark.asyncio
 async def test_apply_refuses_without_confirmation(cluster):
-    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale_replicas", replicas=5, replicas_quote="to 5"), "checkout")
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale", replicas=5, replicas_quote="to 5"), "checkout")
     with pytest.raises(RuntimeError, match="without an approved proposal"):
         await apply_approved_change.run(_ctx("apply_approved_change", "yes", params=pa, confirmed=False))
     assert not cluster.patches
@@ -585,7 +604,7 @@ async def test_apply_refuses_without_confirmation(cluster):
 
 @pytest.mark.asyncio
 async def test_apply_refuses_when_the_cluster_changed_since_the_proposal(cluster):
-    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale_replicas", replicas=5, replicas_quote="to 5"), "checkout")
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale", replicas=5, replicas_quote="to 5"), "checkout")
     dep = next(d for d in cluster.objects["Deployment"] if d["metadata"]["name"] == "checkout")
     dep["spec"]["replicas"] = 4
     dep["metadata"]["generation"] += 1
@@ -599,7 +618,7 @@ async def test_apply_ignores_unrelated_rollouts_since_the_proposal(cluster):
     """Image automation upgrades Helm releases several times an hour; a new
     image bumps the Deployment's generation but has nothing to do with an
     approved replica change, which must still go through."""
-    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale_replicas", replicas=5, replicas_quote="to 5"), "checkout")
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale", replicas=5, replicas_quote="to 5"), "checkout")
     dep = next(d for d in cluster.objects["Deployment"] if d["metadata"]["name"] == "checkout")
     dep["metadata"]["generation"] += 3
     dep["spec"]["template"]["spec"]["containers"][0]["image"] = "registry.example/checkout:1.3"
@@ -621,12 +640,14 @@ async def test_apply_refuses_when_the_container_resources_changed(cluster):
 
 @pytest.mark.asyncio
 async def test_apply_scales_and_verifies(cluster):
-    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale_replicas", replicas=5, replicas_quote="to 5"), "checkout")
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale", replicas=5, replicas_quote="to 5"), "checkout")
 
     cluster.auto_rollout = True
     result = await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True))
     ar = result["action_result"]
-    assert cluster.patches == [{"kind": "Scale", "name": "checkout", "namespace": "shop", "body": {"spec": {"replicas": 5}}, "dry_run": False, "content_type": "application/merge-patch+json"}]
+    # Bound to the approved Deployment: the scale subresource refuses another object's uid.
+    assert cluster.patches == [{"kind": "Scale", "name": "checkout", "namespace": "shop", "body": {"metadata": {"uid": "uid-deploy-shop-checkout"}, "spec": {"replicas": 5}},
+                                "dry_run": False, "content_type": "application/merge-patch+json"}]
     assert ar["status"] == "succeeded" and ar["applied"]["replicas"] == 5
     assert ar["persistence"]["as_of_revision"] == "main@sha1:0123456789abcdef"
     assert ar["persistence"]["ready_to_persist"] is True
@@ -636,7 +657,7 @@ async def test_apply_scales_and_verifies(cluster):
 
 @pytest.mark.asyncio
 async def test_proposal_and_result_carry_the_target_and_the_change_marker(cluster):
-    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale_replicas", replicas=5, replicas_quote="to 5"), "checkout")
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale", replicas=5, replicas_quote="to 5"), "checkout")
     assert pa["target"] == {"kind": "Deployment", "namespace": "shop", "name": "checkout"}
     assert pa["namespace"] == "shop" and pa["deployment"] == "checkout"  # the older fields stay
     cluster.auto_rollout = True
@@ -647,7 +668,7 @@ async def test_proposal_and_result_carry_the_target_and_the_change_marker(cluste
 @pytest.mark.asyncio
 async def test_a_proposal_made_before_target_existed_still_applies(cluster):
     """An approval can arrive hours after its proposal, across a deploy of this agent."""
-    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale_replicas", replicas=5, replicas_quote="to 5"), "checkout")
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale", replicas=5, replicas_quote="to 5"), "checkout")
     old = fx.a2a_round_trip({k: v for k, v in pa.items() if k != "target"})
     cluster.auto_rollout = True
     ar = (await apply_approved_change.run(_ctx("apply_approved_change", "", params=old, confirmed=True)))["action_result"]
@@ -660,7 +681,7 @@ def _writes(cluster):
 
 @pytest.mark.asyncio
 async def test_a_retried_apply_does_not_write_twice(cluster):
-    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale_replicas", replicas=5, replicas_quote="to 5"), "checkout")
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale", replicas=5, replicas_quote="to 5"), "checkout")
     cluster.auto_rollout = True
     await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True))
     # The same step again: Temporal retrying it after the worker died during verification.
@@ -671,7 +692,7 @@ async def test_a_retried_apply_does_not_write_twice(cluster):
 
 @pytest.mark.asyncio
 async def test_a_retried_apply_judges_only_pods_created_since_the_proposal(cluster, monkeypatch):
-    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale_replicas", replicas=5, replicas_quote="to 5"), "checkout")
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale", replicas=5, replicas_quote="to 5"), "checkout")
     cluster.auto_rollout = True
     await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True))
     seen = {}
@@ -692,7 +713,7 @@ async def test_a_retried_apply_judges_only_pods_created_since_the_proposal(clust
 
 @pytest.mark.asyncio
 async def test_a_failed_verification_still_reports_the_applied_change(cluster, monkeypatch):
-    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale_replicas", replicas=5, replicas_quote="to 5"), "checkout")
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale", replicas=5, replicas_quote="to 5"), "checkout")
 
     async def unreachable(*_args, **_kwargs):
         raise ConnectionError("API server unreachable")
@@ -706,7 +727,7 @@ async def test_a_failed_verification_still_reports_the_applied_change(cluster, m
 @pytest.mark.asyncio
 @pytest.mark.parametrize("landed", [True, False])
 async def test_a_patch_call_that_errors_is_judged_by_the_cluster(cluster, landed):
-    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale_replicas", replicas=5, replicas_quote="to 5"), "checkout")
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale", replicas=5, replicas_quote="to 5"), "checkout")
     cluster.auto_rollout = True
     original = cluster.patch
 
@@ -832,7 +853,7 @@ async def test_an_autoscaler_bound_reverted_after_the_change_is_reported(cluster
 
 @pytest.mark.asyncio
 async def test_apply_reports_in_progress_when_the_window_ends(cluster):
-    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale_replicas", replicas=5, replicas_quote="to 5"), "checkout")
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale", replicas=5, replicas_quote="to 5"), "checkout")
     ctx = _ctx("apply_approved_change", "", params=pa, confirmed=True)
     ctx.step_deadline_seconds = 0  # forces the minimum 30s window; rollout never completes in the fake
     import k8s_agent.tools.rollout as rollout_mod
@@ -908,7 +929,7 @@ async def test_api_errors_are_redacted(cluster, monkeypatch):
         raise fx.api_error(422, f"admission webhook denied: password={fx.CANARY}", "Invalid")
 
     monkeypatch.setattr(cluster, "patch", reject)
-    llm = ScriptedLLM(_change(action="scale_replicas", replicas=5, replicas_quote="to 5"))
+    llm = ScriptedLLM(_change(action="scale", replicas=5, replicas_quote="to 5"))
     with pytest.raises(RuntimeError) as err:
         await propose_change.run(_ctx("propose_change", "scale checkout to 5", results=_resolved("checkout"), llm=llm))
     assert "HTTP 422" in str(err.value) and fx.CANARY not in str(err.value)
@@ -1013,7 +1034,7 @@ async def test_planner_params_do_not_override_the_resolved_target(cluster):
 
 
 
-# ---------------------------------------------------------------- review fixes (2026-11-27)
+# ---------------------------------------------------------------- edge cases
 
 
 @pytest.mark.asyncio
@@ -1042,14 +1063,15 @@ def _checkout_limits(cluster, **limits):
 
 
 @pytest.mark.asyncio
-async def test_a_raise_capped_below_the_current_value_is_refused_not_turned_into_a_decrease(cluster):
+async def test_a_raise_above_what_a_node_can_give_is_never_turned_into_a_decrease(cluster):
     _checkout_limits(cluster, cpu="6")
     change = _change(action="set_resources", container="app", resources={"limits": {"cpu": {"value": "7", "quote": "cpu limit of checkout to 7"}}})
     result = await propose_change.run(
         _ctx("propose_change", "raise the cpu limit of checkout to 7", results=_resolved("checkout"), llm=ScriptedLLM(change))
     )
-    assert "pending_action" not in result
-    assert "not more than its current limits.cpu (6)" in result["refusal"]["reason"]
+    # With no clamping there is no way for a raise to come out lower: 7 is written, over the 5600m a node gives.
+    pa = result["pending_action"]
+    assert pa["resources"] == {"limits": {"cpu": "7"}} and pa["clamped"] == [] and pa["risk_tier"] == "critical"
 
 
 @pytest.mark.asyncio
@@ -1229,3 +1251,14 @@ async def test_check_health_a_new_pod_at_its_cpu_limit_is_still_starting(cluster
     assert any(f["reason"] == "NearCpuLimit" for f in report["findings"])
     dep = next(f for f in report["findings"] if f["kind"] == "Deployment")
     assert dep["reason"] == "ReplicasStarting"
+
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_scale_is_bound_to_the_approved_deployments_uid(cluster):
+    pa = await _proposal(cluster, "scale checkout to 5", _change(action="scale", replicas=5, replicas_quote="to 5"), "checkout")
+    cluster.auto_rollout = True
+    ar = (await apply_approved_change.run(_ctx("apply_approved_change", "", params=pa, confirmed=True)))["action_result"]
+    [written] = _writes(cluster)
+    assert written["kind"] == "Scale" and written["body"] == {"metadata": {"uid": "uid-deploy-shop-checkout"}, "spec": {"replicas": 5}}
+    assert ar["status"] == "succeeded"

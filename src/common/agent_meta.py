@@ -76,6 +76,9 @@ class AgentMeta:
     # guarantee should not hang on the image remembering SKILLS_ENABLED=false.
     planner_skills: bool = True
     prompt_redacted_fields: tuple[str, ...] = ()
+    # What the response step's prompt gets of the step results, when that is not all of them: a function from the
+    # results (after `prompt_redacted_fields`) to a copy that fits a prompt. None: the results as they are.
+    prompt_view: Optional[Callable[[dict], dict]] = None
 
 
 def _agent_package(agent_kind: str) -> str:

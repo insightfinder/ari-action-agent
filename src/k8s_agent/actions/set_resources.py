@@ -1,13 +1,18 @@
-"""`set_resources`: CPU/memory requests and/or limits of one container — only the fields the request states,
-each clamped to what the best eligible node can give. A lowered memory value must stay at least 1.2 x the
-container's current usage (`decrease_check`, shared with `resize_pod`)."""
+"""`set_resources`: CPU/memory requests and/or limits of one container — only the fields the request states, each
+written as asked. Refused only when the change is impossible or undefined (a request above its limit, a value not
+stated, nothing to change). What only makes it risky is a risk on the proposal: a value above what the best
+eligible node can give (`capacity.resource_cap`), and a lowered value (`decrease_check`, shared with `resize_pod`;
+`critical` below 1.2 x the container's current memory usage).
+A StatefulSet's or DaemonSet's pod template takes the same change: bound to the workload's uid, its pods
+rolled by its own controller (a StatefulSet one at a time, a DaemonSet node by node; `rollout_effects` says what
+that costs), verified by its controller's counts and the values on its new pods (`rollout.wait_workload_rollout`)."""
 
 import math
 
 from ..stepkit import refusal
 from ..tools import capacity, governance, ownership, policy, quantities
 from .base import DeploymentAction, Operation, with_uid
-from .restart_rollout import rollout_effects
+from .rollout_restart import rollout_blocked, rollout_effects
 
 _FIELDS = (("requests", "cpu"), ("requests", "memory"), ("limits", "cpu"), ("limits", "memory"))
 
@@ -20,6 +25,9 @@ def _same_quantity(resource: str, have, want) -> bool:
 
 
 def surge_pods(dep: dict) -> int:
+    if (dep.get("kind") or "Deployment") != "Deployment":
+        # A StatefulSet replaces a pod in place of the old one and a DaemonSet one per node: no pod is added.
+        return 0
     replicas = max(dep["replicas"] or 0, 1)
     surge = str(dep["strategy"].get("max_surge", "25%"))
     if dep["strategy"].get("type") == "Recreate":
@@ -32,23 +40,46 @@ def surge_pods(dep: dict) -> int:
 _surge_pods = surge_pods
 
 
+_KINDS = governance.WORKLOAD_KINDS
+
+
+def _kind(action: dict) -> str:
+    return action.get("workload_kind") or "Deployment"
+
+
+def _name(action: dict) -> str | None:
+    return action.get("workload") or action.get("deployment")
+
+
+def _containers(state: dict) -> list[dict]:
+    return (state.get("workload") or state["deployment"])["template"]["containers"]
+
+
 class SetResources(DeploymentAction):
     name = "set_resources"
+    workload_kinds = _KINDS
+    target_kinds = _KINDS
     prompt_line = (
         "change CPU and/or memory requests and/or limits of one container. Report only the fields the request names."
     )
     needs_capacity = True
 
     async def load_state(self, ctx, target):
-        state = await super().load_state(ctx, target)
-        dep = state["deployment"]
-        pods = await ctx.tool("list_pods")(dep["namespace"], dep.get("label_selector") or dep.get("selector") or None, True)
-        own = [f"{p['namespace']}/{p['name']}" for p in pods if not p.get("deleting") and governance.deployment_of(p) == dep["name"]]
-        state["usage"] = await own_pod_usage(ctx, dep["namespace"], own)
+        if target["kind"] == "Deployment":
+            state = await super().load_state(ctx, target)
+        else:
+            state = {"workload": await ctx.tool("get_workload")(target["kind"], target["namespace"], target["name"])}
+        w = state["workload"]
+        pods = await ctx.tool("list_pods")(w["namespace"], w.get("label_selector") or w.get("selector") or None, True)
+        own = [f"{p['namespace']}/{p['name']}" for p in pods if not p.get("deleting") and governance.owned_by(p, w.get("kind") or "Deployment", w["name"])]
+        state["usage"] = await own_pod_usage(ctx, w["namespace"], own)
         return state
 
+    def target(self, action):
+        return {"kind": _kind(action), "namespace": action.get("namespace"), "name": _name(action)}
+
     def plan(self, ctx, state, change, env):
-        return _plan_resources(ctx, state["deployment"], change, env["nodes"], env["pods"], env["headroom"], state.get("usage"))
+        return _plan_resources(ctx, state["workload"], change, env["nodes"], env["pods"], env["headroom"], state.get("usage"))
 
     def operations(self, action):
         resources = {
@@ -63,13 +94,13 @@ class SetResources(DeploymentAction):
         return [
             Operation(
                 verb="patch",
-                kind="Deployment",
-                resource="Deployment",
-                name=action["deployment"],
+                kind=_kind(action),
+                resource=_kind(action),
+                name=_name(action),
                 namespace=action.get("namespace"),
                 body=with_uid(
                     {"spec": {"template": {"spec": {"containers": [{"name": action["container"], "resources": resources}]}}}},
-                    action.get("deployment_uid"),
+                    action.get("deployment_uid") or action.get("uid"),
                 ),
                 patch_type="strategic",
             )
@@ -89,6 +120,14 @@ class SetResources(DeploymentAction):
         }
 
     def patch_action(self, proposal):
+        if _kind(proposal) != "Deployment":
+            return {
+                **{k: proposal.get(k) for k in ("action", "namespace", "deployment", "workload")},
+                "workload_kind": _kind(proposal),
+                "container": proposal["container"],
+                "resources": proposal["resources"],
+                "uid": (proposal.get("snapshot") or {}).get("uid"),
+            }
         return {
             **{k: proposal.get(k) for k in ("action", "namespace", "deployment")},
             "container": proposal["container"],
@@ -96,20 +135,34 @@ class SetResources(DeploymentAction):
             "deployment_uid": (proposal.get("snapshot") or {}).get("deployment_uid"),
         }
 
+    def snapshot(self, state):
+        w = state["workload"]
+        if (w.get("kind") or "Deployment") == "Deployment":
+            return super().snapshot(state)
+        return {"uid": w.get("uid"), "container_resources": {c["name"]: c["resources"] for c in w["template"]["containers"]}}
+
+    def changed_object(self, action, state):
+        w = state["workload"]
+        return {"labels": w.get("labels") or {}, "annotations": w.get("annotations") or {}}
+
     def drift(self, proposal, state):
-        changes = super().drift(proposal, state)
+        w = state["workload"]
+        if (w.get("kind") or "Deployment") == "Deployment":
+            changes = super().drift(proposal, state)
+            if w.get("paused"):
+                changes.append("it is paused now, so its controller would not roll out the change")
+        else:
+            uid = proposal["snapshot"].get("uid")
+            changes = [f"{w['kind']} {w['name']} was deleted and created again (new uid)"] if uid and w.get("uid") != uid else []
         container = proposal.get("container")
-        now = next((c["resources"] for c in state["deployment"]["template"]["containers"] if c["name"] == container), None)
+        now = next((c["resources"] for c in _containers(state) if c["name"] == container), None)
         then = (proposal["snapshot"].get("container_resources") or {}).get(container)
         if now != then:
             changes.append(f"container {container} resources changed since the proposal")
-        usage_changed = decrease_drift(container, then, proposal.get("resources") or {}, state.get("usage"))
-        if usage_changed:
-            changes.append(usage_changed)
         return changes
 
     def at_target(self, action, state):
-        current = next((c["resources"] for c in state["deployment"]["template"]["containers"] if c["name"] == action["container"]), None)
+        current = next((c["resources"] for c in _containers(state) if c["name"] == action["container"]), None)
         if current is None:
             return False
         return all(
@@ -121,10 +174,17 @@ class SetResources(DeploymentAction):
     def written_fields(self, action, proposal):
         then = (proposal["snapshot"].get("container_resources") or {}).get(action["container"])
         paths = changed_resource_paths(["f:spec", "f:template", "f:spec"], action["container"], action.get("resources"), then)
-        return {"kind": "Deployment", "namespace": action.get("namespace"), "name": action["deployment"], "paths": paths}
+        return {"kind": _kind(action), "namespace": action.get("namespace"), "name": _name(action), "paths": paths}
 
     def verify_target(self, action):
         return {"kind": "resources", "container": action["container"], "resources": action["resources"]}
+
+    async def verify(self, ctx, action, proposal, before, applied_at, max_wait):
+        if _kind(action) == "Deployment":
+            return await super().verify(ctx, action, proposal, before, applied_at, max_wait)
+        return await ctx.tool("wait_workload_rollout")(
+            _kind(action), action["namespace"], _name(action), applied_at, max_wait, target=self.verify_target(action)
+        )
 
     def base_tier(self, facts):
         return "medium"  # every resource change restarts pods
@@ -153,11 +213,17 @@ def pick_container(change: dict, names) -> tuple[str | None, dict | None]:
     return name, None
 
 
+# The words that name each field in a quote, for `policy.quote_binds`.
+_SIDE_WORDS = {"requests": ("request", "requests", "requested", "req"), "limits": ("limit", "limits", "lim")}
+_RESOURCE_WORDS = {"cpu": ("cpu", "cpus", "core", "cores", "millicore", "millicores", "vcpu", "vcpus"), "memory": ("memory", "mem", "ram")}
+
+
 def requested_values(ctx, change: dict) -> tuple[dict | None, dict | None]:
     """`{(side, resource): units}` for every CPU/memory field the request states with a quoted value, or a
     refusal. Shared by `set_resources` and `resize_pod`, so both accept exactly the same requests."""
     requested_raw = change.get("resources") if isinstance(change.get("resources"), dict) else {}
     requested: dict = {}
+    quotes: dict = {}
     for side, resource in _FIELDS:
         values = requested_raw.get(side)
         entry = values.get(resource) if isinstance(values, dict) else None
@@ -182,8 +248,17 @@ def requested_values(ctx, change: dict) -> tuple[dict | None, dict | None]:
         if amount <= 0:
             return None, refusal(f"{resource} {side} must be greater than zero.")
         requested[(side, resource)] = amount
+        quotes[(side, resource)] = entry.get("quote")
     if not requested:
         return None, refusal("No CPU or memory value was requested.")
+    # Each value bound to its own field by the words it is quoted from: "memory limit to 1536Mi" never sets a request.
+    for (side, resource), quote in quotes.items():
+        other_side, other_resource = ("limits" if side == "requests" else "requests"), ("memory" if resource == "cpu" else "cpu")
+        same = requested.get((other_side, resource)) == requested[(side, resource)]
+        if not policy.quote_binds(quote, _SIDE_WORDS[side], _SIDE_WORDS[other_side], same):
+            return None, refusal(f"{resource} {side}: the words it is quoted from ({quote!r}) set the {other_side[:-1]}, not the {side[:-1]}; nothing was proposed.")
+        if not policy.quote_binds(quote, _RESOURCE_WORDS[resource], _RESOURCE_WORDS[other_resource]):
+            return None, refusal(f"{resource} {side}: the words it is quoted from ({quote!r}) are about {other_resource}, not {resource}; nothing was proposed.")
     return requested, None
 
 
@@ -256,34 +331,35 @@ def _usage_text(resource: str, amount: int) -> str:
     return quantities.format_cpu(amount)
 
 
-def decrease_check(container: str, current: dict, new: dict, usage: dict | None) -> tuple[list[dict], str | None]:
-    """`(risks, refusal reason or None)` for lowering a container's CPU/memory (user decision 2026-11-26).
+def decrease_check(container: str, current: dict, new: dict, usage: dict | None) -> list[dict]:
+    """The risks of lowering a container's CPU/memory (empty when nothing is lowered).
 
-    A memory request or limit is lowered only when the container's current memory usage can be read and the new
-    value is at least `policy.DECREASE_USAGE_MARGIN` times it: a memory limit below what the process uses
-    OOM-kills it, a rollout of such pods stalls (or, under Recreate, leaves nothing running), and the agent does
-    not undo a failed change. Any decrease is a `high` risk. Also checked again when the approval arrives."""
+    Any decrease is a `high` risk. A memory request or limit below `policy.DECREASE_USAGE_MARGIN` times the
+    container's current memory usage, or lowered while that usage cannot be read, is a `critical` risk: a memory
+    limit below what the process uses OOM-kills it, a rollout of such pods stalls (or, under Recreate, leaves
+    nothing running), and the agent does not undo a failed change."""
     lowered = decreases(current, new)
     if not lowered:
-        return [], None
+        return []
     peak, gap = peak_usage(usage, container)
     margin = policy.DECREASE_USAGE_MARGIN
+    critical: list[dict] = []
     for side, resource, _old, amount in lowered:
         if resource != "memory":
             continue
         if peak["memory"] is None:
-            return [], (
-                f"This lowers the memory {side[:-1]} of container {container}, which is proposed only when the "
-                f"container's current memory usage can be read, and it could not ({gap or 'no memory sample'}). "
-                "Nothing was proposed."
-            )
+            critical.append({"level": "critical", "message": (
+                f"This lowers the memory {side[:-1]} of container {container} while its current memory usage cannot "
+                f"be read ({gap or 'no memory sample'}): whether the new value is enough is unknown."
+            )})
+            continue
         floor = math.ceil(peak["memory"] * margin / quantities.MI) * quantities.MI
         if amount < floor:
-            return [], (
-                f"A memory {side[:-1]} of {quantities.format_memory(amount)} would be below {margin:g} x the current memory usage of "
+            critical.append({"level": "critical", "message": (
+                f"A memory {side[:-1]} of {quantities.format_memory(amount)} is below {margin:g} x the current memory usage of "
                 f"container {container} ({_usage_text('memory', peak['memory'])}, the highest of {peak['pods']} pod(s)): "
-                f"it could be OOM-killed. The lowest value proposed is {quantities.format_memory(floor)}. Nothing was proposed."
-            )
+                f"it can be OOM-killed. {quantities.format_memory(floor)} would leave that margin."
+            )})
     used = ", ".join(
         f"{r} {_usage_text(r, peak[r])}" for r in ("cpu", "memory") if peak[r] is not None
     ) or "unknown"
@@ -300,7 +376,7 @@ def decrease_check(container: str, current: dict, new: dict, usage: dict | None)
     cpu_limit = next((amount for side, r, _o, amount in lowered if side == "limits" and r == "cpu"), None)
     if cpu_limit is not None and peak["cpu"] is not None and cpu_limit < peak["cpu"]:
         message += f" The new CPU limit is below the current CPU usage ({_usage_text('cpu', peak['cpu'])})."
-    return [{"level": "high", "message": message}], None
+    return [*critical, {"level": "high", "message": message}]
 
 
 async def own_pod_usage(ctx, namespace: str, pod_keys: list[str]) -> dict:
@@ -308,35 +384,11 @@ async def own_pod_usage(ctx, namespace: str, pod_keys: list[str]) -> dict:
     return {"pods": pod_keys, **(await ctx.tool("get_pod_metrics")(namespace))}
 
 
-def _units_of(resources: dict) -> dict:
-    """`{(side, resource): units}` of a `{requests: {...}, limits: {...}}` map (an approved proposal's values)."""
-    out = {}
-    for side in ("requests", "limits"):
-        for resource, value in ((resources or {}).get(side) or {}).items():
-            if resource in ("cpu", "memory"):
-                out[(side, resource)] = quantities.to_units(resource, value)
-    return out
-
-
-def decrease_drift(container: str, before: dict | None, resources: dict, usage: dict | None) -> str | None:
-    """At approval: why the approved values (`resources`, against `before`, the container's values at proposal
-    time) would now be refused by `decrease_check`, or None."""
-    _risks, refused = decrease_check(container, before or {}, _units_of(resources), usage)
-    return f"usage changed: {refused.removesuffix(' Nothing was proposed.')}" if refused else None
-
-
-def _current_units(current: dict, side: str, resource: str) -> int | None:
-    """The container's current value of one field in units (a request left out defaults to the limit), or None."""
-    value = (current.get(side) or {}).get(resource)
-    if value is None and side == "requests":
-        value = (current.get("limits") or {}).get(resource)
-    try:
-        return quantities.to_units(resource, value) if value is not None else None
-    except (ValueError, TypeError):
-        return None
-
-
 def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None):
+    # A paused Deployment, or a workload under OnDelete, would take the new template and replace no pod: ineffective.
+    blocked = rollout_blocked(dep, "a CPU/memory change")
+    if blocked:
+        return None, refusal(blocked)
     containers = {c["name"]: c for c in dep["template"]["containers"]}
     name, refused = pick_container(change, containers)
     if refused:
@@ -349,58 +401,39 @@ def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None):
     for (_side, resource), amount in requested.items():
         wanted[resource] = max(wanted.get(resource, 0), amount)
     cap = capacity.resource_cap(nodes, pods, dep["template"], headroom, container=name, wanted=wanted)
-    if cap is None:
-        return None, refusal("No Ready, schedulable node matches this pod's nodeSelector, affinity and tolerations.")
-
+    # The requested value is written as asked; one above what the best eligible node can give is a critical risk.
+    # `clamped` is part of the proposal shape and always empty.
     applied: dict = {}
-    clamped = []
+    clamped: list = []
+    fit_risks: list[dict] = []
+    if cap is None:
+        fit_risks.append({"level": "critical", "message": (
+            "No Ready, schedulable node matches this pod's nodeSelector, affinity and tolerations: new pods stay "
+            "Pending unless Cluster Autoscaler adds a matching node."
+        )})
     for (side, resource), amount in requested.items():
-        limit = cap[resource]["cap"]
-        if limit <= 0:
-            return None, refusal(
-                f"No eligible node can give container {name} any {resource}: on the best node "
-                f"({cap[resource]['node']}), what is left after DaemonSets, the headroom and the pod's other "
-                f"containers' requests ({cap[resource]['other_containers_requests']}) is nothing. Nothing was proposed."
-            )
-        final = min(amount, limit)
-        if resource == "cpu":
-            final = int(final)
-        else:
-            final = quantities.floor_memory_to_mi(final) if final != amount else final
-        now = _current_units(containers[name]["resources"], side, resource)
-        if final < amount and now is not None and final <= now:
-            # Capped at or below what the container has: a request to raise it must not become a decrease.
-            return None, refusal(
-                f"{side}.{resource} {quantities.format_units(resource, amount)} does not fit: the largest eligible node "
-                f"({cap[resource]['node']}) can give container {name} at most {quantities.format_units(resource, limit)}, "
-                f"which is not more than its current {side}.{resource} ({quantities.format_units(resource, now)}). "
-                "Nothing was proposed."
-            )
-        if final < amount:
-            clamped.append(
-                {
-                    "field": f"{side}.{resource}",
-                    "requested": quantities.format_units(resource, amount),
-                    "applied": quantities.format_units(resource, final),
-                    "cap": quantities.format_units(resource, limit),
-                    "basis": (
-                        f"largest eligible node {cap[resource]['node']} ({cap[resource]['instance_type']}): allocatable "
-                        f"{cap[resource]['allocatable']} minus DaemonSet requests {cap[resource]['daemonset_requests']}, "
-                        f"times (1 - headroom {cap['headroom']:.0%}), minus the pod's other containers' requests "
-                        f"{cap[resource]['other_containers_requests']}"
-                    ),
-                }
-            )
-        applied[(side, resource)] = final
+        limit = cap[resource]["cap"] if cap is not None else None
+        if limit is not None and amount > limit:
+            fit_risks.append({"level": "critical", "message": (
+                f"{side}.{resource} {quantities.format_units(resource, amount)} is more than the largest eligible node "
+                f"({cap[resource]['node']}, {cap[resource]['instance_type']}) can give container {name}: at most "
+                f"{quantities.format_units(resource, max(limit, 0))} (allocatable {cap[resource]['allocatable']} minus "
+                f"DaemonSet requests {cap[resource]['daemonset_requests']}, times (1 - headroom {cap['headroom']:.0%}), "
+                f"minus the pod's other containers' requests {cap[resource]['other_containers_requests']}). "
+                + (
+                    "New pods stay Pending unless Cluster Autoscaler adds a larger node."
+                    if side == "requests" or not (requested.get(("requests", resource)) or (containers[name]["resources"].get("requests") or {}).get(resource))
+                    else "Pods are scheduled by their requests, but no node can honour a limit this high: the node runs out first."
+                )
+            )})
+        applied[(side, resource)] = int(amount) if resource == "cpu" else amount
 
     current = containers[name]["resources"]
     for resource in ("cpu", "memory"):
         problem = request_over_limit(resource, current, applied)
         if problem:
             return None, refusal(problem, clamped=clamped)
-    risks, refused_why = decrease_check(name, current, applied, usage)
-    if refused_why:
-        return None, refusal(refused_why, clamped=clamped)
+    risks = fit_risks + decrease_check(name, current, applied, usage)
     # Recreate stops every pod before the new ones start: the same `high` risk as a restart of it.
     risks.extend(rollout_effects(dep)[0])
 
@@ -413,13 +446,16 @@ def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None):
     if all(before.get(k) and quantities.to_units(k.split(".")[1], before[k]) == applied[tuple(k.split("."))] for k in before):
         return None, refusal("The container already has those values; nothing to change.")
 
+    kind = dep.get("kind") or "Deployment"
     action = {
         "action": "set_resources",
         "namespace": dep["namespace"],
-        "deployment": dep["name"],
+        "deployment": dep["name"] if kind == "Deployment" else None,
         "container": name,
         "resources": patch_resources,
     }
+    if kind != "Deployment":
+        action.update(workload_kind=kind, workload=dep["name"])
     new_requests = {r: patch_resources.get("requests", {}).get(r) for r in ("cpu", "memory") if patch_resources.get("requests", {}).get(r)}
     raised = any(
         applied[(s, r)] > quantities.to_units(r, current.get(s, {}).get(r)) if current.get(s, {}).get(r) else True
@@ -432,29 +468,31 @@ def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None):
         "requested": requested_fmt,
         "clamped": clamped,
         "cap": {
-            "cpu": quantities.format_cpu(cap["cpu"]["cap"]),
-            "memory": quantities.format_memory(cap["memory"]["cap"]),
+            "cpu": quantities.format_cpu(max(cap["cpu"]["cap"], 0)),
+            "memory": quantities.format_memory(max(cap["memory"]["cap"], 0)),
             "headroom": cap["headroom"],
             "candidate_nodes": cap["candidate_nodes"],
             "note": cap["zero_node_groups_note"],
-        },
+        }
+        if cap is not None
+        else None,
         "scale_down": False,
         "high_replicas": False,
         "new_pods": _surge_pods(dep) if raised else 0,
         "rolls_pods": True,
-        "roll_message": "Changing CPU/memory triggers a rolling restart of every pod of this Deployment.",
+        "roll_message": f"Changing CPU/memory triggers a rolling restart of every pod of this {kind}.",
         "risks": risks,
         "per_pod_override": {"container": name, "requests": new_requests},
-        "changed_object": {"kind": "Deployment", "name": dep["name"], "labels": dep["labels"], "annotations": dep["annotations"]},
+        "changed_object": {"kind": kind, "name": dep["name"], "labels": dep.get("labels") or {}, "annotations": dep.get("annotations") or {}},
         "rendered_changes": [
             {
-                "object": f"Deployment {dep['namespace']}/{dep['name']} container {name}",
+                "object": f"{kind} {dep['namespace']}/{dep['name']} container {name}",
                 "field": f"resources.{k}",
                 "from": before.get(k),
                 "to": v,
             }
             for k, v in applied_fmt.items()
         ],
-        "action_name": f"Set {', '.join(f'{k} {v}' for k, v in applied_fmt.items())} on {dep['namespace']}/{dep['name']} ({name})",
+        "action_name": f"Set {', '.join(f'{k} {v}' for k, v in applied_fmt.items())} on {'' if kind == 'Deployment' else kind + ' '}{dep['namespace']}/{dep['name']} ({name})",
     }
     return (action, facts), None

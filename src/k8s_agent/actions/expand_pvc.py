@@ -1,21 +1,19 @@
 """`expand_pvc`: grow ONE PersistentVolumeClaim to a size the request names. Never shrinks, never deletes.
 
-Which PVCs (decided 2026-11-26, checked on test the same day; docs/MEMORY.md):
+What makes the change impossible or undefined is refused; what only makes it risky is a risk on the proposal:
 
-- Only a PVC that a StatefulSet's `volumeClaimTemplates` created: its name is `<template>-<statefulset>-<ordinal>`
-  of a StatefulSet in its namespace, it carries no mark of a tool that renders and re-applies it (Helm, Flux,
-  Argo CD, kubectl apply: labels, annotations, field managers), its only owners (if any) are that StatefulSet
-  or its pod, and the StatefulSet itself has no owner (an operator may reconcile its PVCs).
-  Nothing re-applies such a PVC's size, so growing it in the cluster lasts (a Helm upgrade of its StatefulSet
-  succeeded afterwards, on test).
-- Everything else is refused, saying its size is set in Git: a PVC a chart or Kustomization renders gets its
-  smaller size re-applied on the next upgrade, which the API server rejects, and the release stalls
-  (`field can not be less than status.capacity`, seen on test) until Git catches up.
-- Its StatefulSet must not be protected (`tools/protection.py`); its namespace neither.
-- The StorageClass must allow expansion; the PVC must be Bound and not already resizing.
-- The size must be written in the request (a size to reach, or an amount to add to the capacity now, which the
-  proposal shows as a sum and writes as the size it comes to), larger than the current capacity, and at most
-  max(2 x capacity, capacity + 50Gi) per request (a slipped digit is not approved by mistake).
+- Refused: the PVC does not exist, is being deleted, is not Bound or is already resizing; its StorageClass does not
+  allow expansion; the size is not written in the request (a size to reach, or an amount to add to the capacity now,
+  which the proposal shows as a sum and writes as the size it comes to) or is not larger than the capacity
+  (a volume cannot be made smaller).
+- A risk (`high`): the PVC is rendered and re-applied by Helm, Flux, Argo CD or kubectl apply (labels,
+  annotations, field managers): its next upgrade or reconcile sets the smaller size from Git, which the API server
+  rejects (`field can not be less than status.capacity`, seen on test), and the release stops deploying until Git
+  catches up. The same for a PVC that no StatefulSet claim template created (whether something re-applies it is
+  unknown), one with another owner, one of a StatefulSet an operator manages (it may reconcile the size too), a
+  name that fits several StatefulSets' claim templates, and a size beyond max(2 x capacity, capacity + 50Gi) (a
+  slipped digit). A PVC a StatefulSet's claim template created and nothing re-applies keeps a grown size (a Helm
+  upgrade of its StatefulSet succeeded afterwards, on test).
 
 Risk tier `high`: the disk cannot be made smaller again and costs more from then on. Verified from the PVC's
 own status (`rollout.wait_pvc_expanded`): its capacity reaches the approved size.
@@ -24,7 +22,7 @@ own status (`rollout.wait_pvc_expanded`): its capacity reaches the approved size
 import re
 
 from ..stepkit import refusal
-from ..tools import policy, protection, quantities
+from ..tools import policy, quantities
 from .base import ActionSpec, Operation
 
 _GI = 2**30
@@ -66,12 +64,6 @@ def claim_template_matches(pvc: dict, statefulsets: list[dict]) -> list[tuple[di
     return found
 
 
-def claim_template_owner(pvc: dict, statefulsets: list[dict]) -> tuple[dict, str, int] | None:
-    """The one StatefulSet whose claim template the PVC's name fits; None when none or more than one fits."""
-    found = claim_template_matches(pvc, statefulsets)
-    return found[0] if len(found) == 1 else None
-
-
 def applier(pvc: dict) -> str | None:
     """What renders and re-applies this PVC (Helm, Flux, Argo CD), or None."""
     labels, annotations = pvc.get("applier_labels") or {}, pvc.get("applier_annotations") or {}
@@ -107,44 +99,47 @@ def resizing(pvc: dict) -> str | None:
     return None
 
 
-def eligibility(state: dict) -> tuple[str | None, bool]:
-    """`(why this PVC may not be grown by this agent, whether that is a protection refusal)`; `(None, False)`
-    when it may. Checked at proposal and again at approval."""
+def risks_of_owner(state: dict, size: str | None = None) -> list[dict]:
+    """The `high` risks of growing this PVC that come from who owns it and who re-applies it; empty when nothing
+    re-applies its size and its StatefulSet's claim template made it."""
     pvc = state.get("pvc") or {}
     ref = f"PVC {pvc.get('namespace')}/{pvc.get('name')}"
+    risks: list[dict] = []
     tool = applier(pvc)
     if tool:
-        return (
+        risks.append({"level": "high", "message": (
             f"{ref} is rendered and re-applied by {tool}. Grown here, its next upgrade or reconcile would try to set "
-            "the smaller size from Git, which the API server rejects, and that release would stop deploying until "
-            "Git is changed. Its size is set in Git (the chart values or the manifest). Nothing was proposed."
-        ), False
+            "the smaller size from Git, which the API server rejects (field can not be less than status.capacity), "
+            "and that release would stop deploying until Git is changed"
+            + (f" to {size}" if size else "")
+            + ". Its size is set in Git (the chart values or the manifest): change it there too."
+        )})
     owner = state.get("owner")
     if state.get("ambiguous_owners"):
-        return (
-            f"{ref}'s name fits the claim templates of several StatefulSets ("
-            + ", ".join(state["ambiguous_owners"])
-            + "), so which one it belongs to is not clear; nothing was proposed."
-        ), False
-    if owner is None:
-        return (
-            f"{ref} was not created by a StatefulSet's volumeClaimTemplates, so this agent cannot tell whether "
-            "something re-applies its size. This agent grows only such PVCs. Nothing was proposed."
-        ), False
-    sts = owner["statefulset"]
-    allowed_owners = {("StatefulSet", sts), ("Pod", f"{sts}-{owner['ordinal']}")}
-    others = [o for o in pvc.get("owners") or [] if (o.get("kind"), o.get("name")) not in allowed_owners]
-    if others:
-        return f"{ref} is also owned by " + ", ".join(f"{o.get('kind')} {o.get('name')}" for o in others) + "; nothing was proposed.", False
-    if owner.get("sts_owner"):
-        return (
-            f"{ref} belongs to StatefulSet {sts}, which {owner['sts_owner']} manages; an operator may reconcile its "
-            "PVCs' size too; nothing was proposed."
-        ), False
-    protected = protection.why_protected(pvc.get("namespace"), sts)
-    if protected:
-        return f"{ref} belongs to StatefulSet {sts}. {protected}", True
-    return None, False
+        risks.append({"level": "high", "message": (
+            f"{ref}'s name fits the claim templates of several StatefulSets (" + ", ".join(state["ambiguous_owners"])
+            + "), so which one it belongs to is not clear, and neither is whether something re-applies its size."
+        )})
+    elif owner is None:
+        risks.append({"level": "high", "message": (
+            f"{ref} was not created by a StatefulSet's volumeClaimTemplates, so it is not known whether something "
+            "re-applies (or reverts) its size."
+        )})
+    if owner is not None:
+        sts = owner["statefulset"]
+        allowed_owners = {("StatefulSet", sts), ("Pod", f"{sts}-{owner['ordinal']}")}
+        others = [o for o in pvc.get("owners") or [] if (o.get("kind"), o.get("name")) not in allowed_owners]
+        if others:
+            risks.append({"level": "high", "message": (
+                f"{ref} is also owned by " + ", ".join(f"{o.get('kind')} {o.get('name')}" for o in others)
+                + ", which may reconcile its size too."
+            )})
+        if owner.get("sts_owner"):
+            risks.append({"level": "high", "message": (
+                f"{ref} belongs to StatefulSet {sts}, which {owner['sts_owner']} manages; an operator may reconcile "
+                "its PVCs' size too and revert or reject this change."
+            )})
+    return risks
 
 
 class ExpandPvc(ActionSpec):
@@ -191,9 +186,6 @@ class ExpandPvc(ActionSpec):
         ref = f"PVC {pvc['namespace']}/{pvc['name']}"
         if pvc.get("deleting"):
             return None, refusal(f"{ref} is being deleted; nothing was proposed.")
-        why, protected = eligibility(state)
-        if why:
-            return None, refusal(why, **({"protected": True} if protected else {}))
         if pvc.get("phase") != "Bound":
             return None, refusal(f"{ref} is {pvc.get('phase') or 'not bound'}, not Bound: there is no volume to grow yet.")
         sc = state.get("storage_class")
@@ -206,7 +198,9 @@ class ExpandPvc(ActionSpec):
         busy = resizing(pvc)
         if busy:
             return None, refusal(f"A resize of {ref} is already under way ({busy}); ask again once it has finished.")
-        asked, problem = policy.requested_storage(ctx.prompt)
+        # The PVC's own name is not where a size is read from ("pg-50g").
+        words = re.sub(rf"(?i)(?<![\w-]){re.escape(str(pvc.get('name') or ''))}(?![\w-])", " ", ctx.prompt or "") if pvc.get("name") else ctx.prompt
+        asked, problem = policy.requested_storage(words)
         if problem or asked is None:
             return None, refusal(f"{problem} Nothing was proposed for {ref} (now {pvc.get('capacity')}).")
         amount, capacity = _bytes(asked["value"]), _bytes(pvc.get("capacity"))
@@ -216,27 +210,21 @@ class ExpandPvc(ActionSpec):
         # the write sets that size, so an approval never adds twice.
         target = capacity + amount if asked.get("relative") else amount
         size = _quantity(target) if asked.get("relative") else asked["value"]
-        if target <= capacity:
+        if target < capacity:
             return None, refusal(
-                f"{ref} already has {pvc.get('capacity')}; {size} is not larger. This agent only grows a disk "
-                "(a volume cannot be made smaller). Nothing was proposed."
+                f"{ref} has {pvc.get('capacity')}; {size} is smaller, and a volume cannot be made smaller. Nothing was proposed."
             )
-        cap = max(capacity * GROWTH_FACTOR, capacity + GROWTH_ALLOWANCE)
-        if target > cap:
-            return None, refusal(
-                f"{size} is more than this agent grows a disk in one step: at most {_gib(cap)} for {ref} "
-                f"(now {pvc.get('capacity')}; twice its size or 50Gi more, whichever is larger). Ask for a size up to "
-                "that. Nothing was proposed."
-            )
-        owner = state["owner"]
+        if target == capacity:
+            return None, refusal(f"{ref} already has {pvc.get('capacity')}; nothing to change.")
+        owner = state.get("owner")
         action = {
             "action": "expand_pvc",
             "namespace": pvc["namespace"],
             "pvc": pvc["name"],
             "pvc_uid": pvc.get("uid"),
             "storage": size,
-            "workload_kind": "StatefulSet",
-            "workload": owner["statefulset"],
+            "workload_kind": "StatefulSet" if owner else None,
+            "workload": owner["statefulset"] if owner else None,
         }
         risks = [
             {
@@ -247,6 +235,19 @@ class ExpandPvc(ActionSpec):
                 ),
             }
         ]
+        risks.extend(risks_of_owner(state, size))
+        cap = max(capacity * GROWTH_FACTOR, capacity + GROWTH_ALLOWANCE)
+        if target > cap:
+            risks.append(
+                {
+                    "level": "high",
+                    "message": (
+                        f"{size} is more than a usual step for {ref}: twice its size or 50Gi more, whichever is larger, "
+                        f"is {_gib(cap)} (now {pvc.get('capacity')}). Check the number for a slipped digit; the disk "
+                        "cannot be made smaller again."
+                    ),
+                }
+            )
         # The in-tree name still provisions EBS (migrated to the CSI driver); stg and prod keep a gp2 class with it.
         if (sc.get("provisioner") or "") in ("ebs.csi.aws.com", "kubernetes.io/aws-ebs"):
             risks.append(
@@ -262,7 +263,7 @@ class ExpandPvc(ActionSpec):
         notes = [
             "Online expansion: pods keep running; the filesystem grows while mounted (or when the volume is next mounted).",
         ]
-        if owner.get("template_storage"):
+        if owner and owner.get("template_storage"):
             notes.append(
                 f"StatefulSet {owner['statefulset']}'s claim template still asks for {owner['template_storage']}: a "
                 "replica added later gets that size. The template cannot be changed on a running StatefulSet."
@@ -279,14 +280,36 @@ class ExpandPvc(ActionSpec):
             "new_pods": 0,
             "risks": risks,
             "notes": notes,
-            "changed_object": {"kind": "PersistentVolumeClaim", "name": pvc["name"], "labels": pvc.get("labels") or {}, "annotations": {}},
-            "rendered_changes": [],
-            "nothing_to_persist": (
-                "Nothing to persist: nothing re-applies the size of a PVC that a StatefulSet's claim template created."
-            ),
+            "changed_object": {
+                "kind": "PersistentVolumeClaim",
+                "name": pvc["name"],
+                "labels": pvc.get("labels") or {},
+                "annotations": pvc.get("applier_annotations") or {},
+            },
+            **self._persistence(pvc, owner, size),
             "action_name": f"Grow {ref} from {pvc.get('capacity')} to {size}",
         }
         return (action, facts), None
+
+    @staticmethod
+    def _persistence(pvc: dict, owner: dict | None, size: str) -> dict:
+        """The hint's input: a PVC something re-applies from Git lists its size as the field to change there; one
+        nothing re-applies has nothing to persist."""
+        if applier(pvc):
+            return {"rendered_changes": [{
+                "object": f"PersistentVolumeClaim {pvc['namespace']}/{pvc['name']}",
+                "field": "spec.resources.requests.storage",
+                "from": pvc.get("capacity"),
+                "to": size,
+            }]}
+        if owner:
+            reason = "Nothing to persist: nothing re-applies the size of a PVC that a StatefulSet's claim template created."
+        else:
+            reason = (
+                "Nothing to persist that can be named: nothing in the cluster marks this PVC as rendered from Git. If "
+                "a manifest outside the cluster sets its size, change it there too."
+            )
+        return {"rendered_changes": [], "nothing_to_persist": reason}
 
     # ------------------------------------------------------------ write
 
@@ -333,9 +356,6 @@ class ExpandPvc(ActionSpec):
         changes = []
         if pvc.get("deleting"):
             changes.append(f"PVC {name} is being deleted")
-        why, _ = eligibility(state)
-        if why:
-            changes.append(why)
         if pvc.get("phase") != "Bound":
             changes.append(f"PVC {name} is {pvc.get('phase') or 'not bound'} now, not Bound")
         sc = state.get("storage_class")
@@ -375,9 +395,15 @@ class ExpandPvc(ActionSpec):
         return {"labels": pvc.get("labels") or {}, "annotations": {}}
 
     def lifetime_notice(self, ownership, chain):
+        if (ownership or {}).get("class") not in (None, "unowned"):
+            return (
+                "This PVC is rendered from Git: the new size lasts in the cluster (a volume is never made smaller), but "
+                "its next Helm upgrade or Flux reconcile tries to set the smaller size from Git, which the API server "
+                "rejects, until Git is changed to the new size."
+            )
         return (
-            "Lasts: nothing re-applies the size of a PVC that a StatefulSet's claim template created, and a volume is "
-            "never made smaller."
+            "The new size stays in the cluster, and a volume is never made smaller. If a chart or manifest renders this "
+            "PVC (see the risks), its size must be changed there too."
         )
 
     def lifetime_risk(self, ownership):

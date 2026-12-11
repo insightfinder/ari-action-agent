@@ -1,6 +1,6 @@
-"""`restart_rollout` and `delete_pod`, end to end against the fake API, plus the StatefulSet and DaemonSet
-targets `find_workload` resolves (read only: a change to one is refused; `rollback` and every StatefulSet or
-DaemonSet change were removed on 2026-11-26).
+"""`rollout_restart` and `delete_pod`, end to end against the fake API, plus the StatefulSet and DaemonSet
+targets `find_workload` resolves. Their StatefulSet and DaemonSet forms and the other typed actions are in
+test_k8s_typed_actions.py.
 
 Uses the fake cluster of test_k8s_capabilities.py, with checkout's revision history (ReplicaSets for revisions
 1-3; revision 3 is the running one), a StatefulSet `db` with pods db-0/db-1 and a DaemonSet `agent`.
@@ -165,37 +165,30 @@ def test_delete_pod_is_not_asked_for(prompt):
 
 @pytest.mark.asyncio
 async def test_a_restart_the_request_does_not_ask_for_is_refused(cluster):
-    result = await _propose("checkout-3 restarted 9 times, what is wrong?", _change(action="restart_rollout"))
-    assert result["refusal"]["asked_for"] == "restart_rollout"
+    result = await _propose("checkout-3 restarted 9 times, what is wrong?", _change(action="rollout_restart"))
+    assert result["refusal"]["asked_for"] == "rollout_restart"
     assert "does not itself ask for a restart" in result["refusal"]["reason"]
     assert not cluster.patches
 
 
-@pytest.mark.parametrize("kind,name", [("StatefulSet", "db"), ("DaemonSet", "agent")])
 @pytest.mark.asyncio
-async def test_a_change_to_a_statefulset_or_daemonset_is_refused(cluster, kind, name):
-    llm = ScriptedLLM(_change(action="restart_rollout"))
-    result = await propose_change.run(_ctx("propose_change", f"restart {name}", results=_workload(kind, name), llm=llm))
-    assert "changes only Deployments" in result["refusal"]["reason"] and llm.prompts == [] and not cluster.patches
-
-
-@pytest.mark.asyncio
-async def test_a_statefulset_restart_proposed_before_the_removal_is_not_applied(cluster):
-    pa = await _approved(cluster, "restart checkout", _change(action="restart_rollout"))
-    pa.update({"workload_kind": "StatefulSet", "workload": "db", "deployment": None, "target": {"kind": "StatefulSet", "namespace": "shop", "name": "db"}})
-    with pytest.raises(RuntimeError, match="no longer changes a StatefulSet"):
+async def test_a_proposal_whose_target_kind_its_action_does_not_take_is_not_applied(cluster):
+    # The guard is checked with a kind rollout_restart never takes.
+    pa = await _approved(cluster, "restart checkout", _change(action="rollout_restart"))
+    pa.update({"workload_kind": "CronJob", "workload": "report", "deployment": None, "target": {"kind": "CronJob", "namespace": "shop", "name": "report"}})
+    with pytest.raises(RuntimeError, match="does not change a CronJob"):
         await _apply(pa)
     assert not cluster.patches
 
 
-# ---------------------------------------------------------------- restart_rollout
+# ---------------------------------------------------------------- rollout_restart
 
 
 @pytest.mark.asyncio
 async def test_restart_of_a_deployment_is_proposed(cluster):
-    result = await _propose("restart checkout", _change(action="restart_rollout"))
+    result = await _propose("restart checkout", _change(action="rollout_restart"))
     pa = result["pending_action"]
-    assert pa["action"] == "restart_rollout" and pa["target"] == {"kind": "Deployment", "namespace": "shop", "name": "checkout"}
+    assert pa["action"] == "rollout_restart" and pa["target"] == {"kind": "Deployment", "namespace": "shop", "name": "checkout"}
     assert pa["deployment"] == "checkout" and pa["workload_kind"] == "Deployment"
     assert pa["restarted_at"].endswith("Z") and pa["after"] == {"restarted_at": pa["restarted_at"]}
     [dry] = cluster.patches
@@ -211,20 +204,20 @@ async def test_restart_of_a_deployment_is_proposed(cluster):
 @pytest.mark.asyncio
 async def test_restart_of_a_paused_deployment_is_refused(cluster):
     _obj(cluster, "Deployment", "checkout")["spec"]["paused"] = True
-    result = await _propose("restart checkout", _change(action="restart_rollout"))
+    result = await _propose("restart checkout", _change(action="rollout_restart"))
     assert "is paused" in result["refusal"]["reason"]
 
 
 @pytest.mark.asyncio
 async def test_restart_under_recreate_is_high_risk(cluster):
     _obj(cluster, "Deployment", "checkout")["spec"]["strategy"] = {"type": "Recreate"}
-    pa = (await _propose("restart checkout", _change(action="restart_rollout")))["pending_action"]
+    pa = (await _propose("restart checkout", _change(action="rollout_restart")))["pending_action"]
     assert pa["risk_tier"] == "high" and any("Recreate" in r["message"] for r in pa["risks"])
 
 
 @pytest.mark.asyncio
 async def test_restart_apply_writes_once_and_verifies(cluster):
-    pa = await _approved(cluster, "restart checkout", _change(action="restart_rollout"))
+    pa = await _approved(cluster, "restart checkout", _change(action="rollout_restart"))
     cluster.auto_rollout = True
     result = await _apply(pa)
     assert result["status"] == "succeeded" and result["target"]["kind"] == "Deployment"
@@ -240,7 +233,7 @@ async def test_restart_apply_writes_once_and_verifies(cluster):
 @pytest.mark.asyncio
 async def test_restart_is_not_applied_after_a_rollout_replaced_the_pods(cluster):
     # Image automation or a Helm upgrade rolled the Deployment while the approval waited: its pods are new already.
-    pa = await _approved(cluster, "restart checkout", _change(action="restart_rollout"))
+    pa = await _approved(cluster, "restart checkout", _change(action="rollout_restart"))
     assert pa["snapshot"]["revision"] == "3"
     _obj(cluster, "Deployment", "checkout")["metadata"]["annotations"]["deployment.kubernetes.io/revision"] = "4"
     with pytest.raises(RuntimeError, match=r"already replaced its pods \(revision 3 -> 4\)"):
@@ -250,7 +243,7 @@ async def test_restart_is_not_applied_after_a_rollout_replaced_the_pods(cluster)
 
 @pytest.mark.asyncio
 async def test_a_retried_restart_verifies_although_its_own_rollout_moved_the_revision(cluster):
-    pa = await _approved(cluster, "restart checkout", _change(action="restart_rollout"))
+    pa = await _approved(cluster, "restart checkout", _change(action="rollout_restart"))
     cluster.auto_rollout = True
     await _apply(pa)
     _obj(cluster, "Deployment", "checkout")["metadata"]["annotations"]["deployment.kubernetes.io/revision"] = "4"
@@ -262,7 +255,7 @@ async def test_a_retried_restart_verifies_although_its_own_rollout_moved_the_rev
 
 @pytest.mark.asyncio
 async def test_restart_apply_refuses_after_someone_else_restarted(cluster):
-    pa = await _approved(cluster, "restart checkout", _change(action="restart_rollout"))
+    pa = await _approved(cluster, "restart checkout", _change(action="rollout_restart"))
     _obj(cluster, "Deployment", "checkout")["spec"]["template"]["metadata"]["annotations"] = {_RESTARTED_AT: "2026-11-24T00:00:00Z"}
     with pytest.raises(RuntimeError, match="restarted since the proposal"):
         await _apply(pa)
@@ -293,20 +286,11 @@ async def test_delete_needs_the_pod_named(cluster):
 
 
 @pytest.mark.asyncio
-async def test_delete_of_the_only_ready_pod_is_refused(cluster):
+async def test_delete_of_the_only_ready_pod_is_proposed_as_critical(cluster):
     result = await _propose("delete pod worker-1", _change(action="delete_pod", pod="worker-1"), _resolved("worker"))
-    assert "No other pod" in result["refusal"]["reason"] and not cluster.deletes
-
-
-@pytest.mark.asyncio
-async def test_delete_is_not_applied_once_the_other_pods_stopped_being_ready(cluster):
-    pa = await _approved(cluster, "delete pod checkout-1", _change(action="delete_pod", pod="checkout-1"))
-    for name in ("checkout-2", "checkout-3"):
-        for status in _obj(cluster, "Pod", name)["status"].get("containerStatuses") or []:
-            status["ready"] = False
-    with pytest.raises(RuntimeError, match="no other pod of checkout is ready now"):
-        await _apply(pa)
-    assert not cluster.deletes
+    pa = result["pending_action"]
+    assert pa["risk_tier"] == "critical" and any(r["level"] == "critical" and "No other pod" in r["message"] for r in pa["risks"])
+    assert not [d for d in cluster.deletes if not d["dry_run"]]  # only the proposal's dry run was sent
 
 
 @pytest.mark.asyncio
@@ -321,21 +305,24 @@ async def test_delete_apply_verifies_the_replacement(cluster):
 
 
 @pytest.mark.asyncio
-async def test_delete_already_done_is_verified_not_repeated(cluster):
-    """A retry (attempt 2) after the first attempt's delete landed: verified, not refused, not deleted again."""
+async def test_delete_already_done_is_not_repeated_and_not_claimed(cluster):
+    """A retry (attempt 2) after the first attempt's delete landed: not deleted again, and not reported as this
+    agent's delete either. This test used to expect `already_at_target`; a gone pod records nobody, so the retry
+    cannot tell its own delete from someone else's and reports the operation as unknown."""
     pa = await _approved(cluster, "delete pod checkout-1", _change(action="delete_pod", pod="checkout-1"))
     cluster.auto_replace = True
     await _apply(pa, attempt=1)
     cluster.deletes.clear()
     again = await _apply(pa, attempt=2)
-    assert again["applied"]["already_at_target"] is True and not cluster.deletes and again["status"] == "succeeded"
-    assert again["applied"]["changed_since_proposal"] == ["pod checkout-1 no longer exists"]
+    assert not cluster.deletes and again["status"] == "partially_applied" and "already_at_target" not in again["applied"]
+    assert again["operations"] == [{"index": 0, "verb": "delete", "target": {"kind": "Pod", "namespace": "shop", "name": "checkout-1"},
+                                    "outcome": "unknown", "now": ["pod checkout-1 no longer exists"]}]
 
 
 @pytest.mark.asyncio
 async def test_a_pod_already_gone_at_the_first_attempt_is_not_reported_as_deleted(cluster):
     """Someone else deleted the pod before the approval: this agent deleted nothing, so it is a refusal, not a
-    success (user, 2026-11-26)."""
+    success."""
     pa = await _approved(cluster, "delete pod checkout-1", _change(action="delete_pod", pod="checkout-1"))
     cluster.objects["Pod"].remove(_obj(cluster, "Pod", "checkout-1"))
     with pytest.raises(StepRefused, match="pod checkout-1 no longer exists.*Nothing was changed"):
@@ -382,7 +369,7 @@ def _reads_fail(cluster, monkeypatch, kind):
 
 @pytest.mark.asyncio
 async def test_a_delete_that_fails_before_it_is_sent_ends_the_step(cluster, monkeypatch):
-    """No retry for a delete after a failure before the DELETE (user, 2026-11-27): a retry that then found the pod
+    """No retry for a delete after a failure before the DELETE: a retry that then found the pod
     gone could not tell this agent's delete from someone else's."""
     pa = await _approved(cluster, "delete pod checkout-1", _change(action="delete_pod", pod="checkout-1"))
     _reads_fail(cluster, monkeypatch, "Pod")
@@ -403,7 +390,7 @@ async def test_a_patch_that_fails_before_it_is_sent_is_still_retried(cluster, mo
 
 @pytest.mark.asyncio
 async def test_a_scale_someone_else_already_made_is_not_reported_as_applied(cluster):
-    """The same rule for every action (user, 2026-11-26): replicas already at the approved number on the first
+    """The same rule for every action: replicas already at the approved number on the first
     attempt were set by someone else, so the approval is refused, not reported as this agent's change."""
     from k8s_agent.tools.client import PATCH_MERGE
 
@@ -429,7 +416,7 @@ async def test_a_retry_after_its_own_scale_still_verifies(cluster):
 @pytest.mark.asyncio
 async def test_a_retry_refuses_a_scale_someone_else_made_after_the_first_attempt_failed(cluster):
     """The first attempt failed before writing; someone scaled by hand before the retry. The replicas field is
-    owned by kubectl, not this agent: refused, not reported as applied (user, 2026-11-27)."""
+    owned by kubectl, not this agent: refused, not reported as applied."""
     from k8s_agent.tools.client import PATCH_MERGE
 
     pa = await _approved(cluster, "scale checkout to 5", _SCALE5)
@@ -514,13 +501,13 @@ async def test_a_write_error_keeps_its_outcome_when_the_owner_cannot_be_read(clu
 
 
 @pytest.mark.asyncio
-async def test_a_statefulset_pod_delete_proposed_before_the_removal_is_not_applied(cluster):
+async def test_an_approval_for_a_deployments_pod_that_names_another_workloads_pod_is_refused(cluster):
+    # The pod must still belong to the workload the approver saw.
     pa = await _approved(cluster, "delete pod checkout-1", _change(action="delete_pod", pod="checkout-1"))
     uid = _obj(cluster, "Pod", "db-1")["metadata"]["uid"]
-    pa.update({"workload_kind": "StatefulSet", "workload": "db", "deployment": None, "pod": "db-1", "pod_uid": uid,
-               "target": {"kind": "Pod", "namespace": "shop", "name": "db-1"}})
+    pa.update({"pod": "db-1", "pod_uid": uid, "target": {"kind": "Pod", "namespace": "shop", "name": "db-1"}})
     pa["snapshot"]["pod_uid"] = uid
-    with pytest.raises(RuntimeError, match="deletes only a Deployment's pods"):
+    with pytest.raises(RuntimeError, match="no longer a pod of Deployment checkout"):
         await _apply(pa)
     assert not cluster.deletes
 
@@ -588,7 +575,7 @@ async def test_check_health_of_a_statefulset_looks_at_its_own_pods_only(cluster)
 # ---------------------------------------------------------------- a late approval
 
 
-_SCALE5 = _change(action="scale_replicas", replicas=5, replicas_quote="to 5")
+_SCALE5 = _change(action="scale", replicas=5, replicas_quote="to 5")
 
 
 def _aged(pa, hours):
@@ -641,7 +628,7 @@ async def test_an_approval_older_than_a_day_is_not_applied(cluster):
      (86400, "24 hours"), (91800, "25.5 hours"), (3 * 86400, "3 days"), (3.5 * 86400, "3.5 days")],
 )
 def test_ages_and_limits_read_as_people_say_them(seconds, said):
-    """Not "0.0 hours" or "0.002 hours" (user, 2026-11-26)."""
+    """Not "0.0 hours" or "0.002 hours"."""
     assert apply_approved_change._duration(seconds) == said
 
 
@@ -676,7 +663,7 @@ async def test_a_scale_up_after_someone_changed_the_pods_cpu_or_memory_is_not_ap
 
 @pytest.mark.asyncio
 async def test_a_scale_down_does_not_depend_on_the_pods_cpu_or_memory(cluster):
-    pa = await _approved(cluster, "scale checkout to 2", _change(action="scale_replicas", replicas=2, replicas_quote="to 2"))
+    pa = await _approved(cluster, "scale checkout to 2", _change(action="scale", replicas=2, replicas_quote="to 2"))
     _obj(cluster, "Deployment", "checkout")["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"]["memory"] = "4Gi"
     cluster.auto_rollout = True
     assert (await _apply(pa))["status"] == "succeeded"
@@ -767,7 +754,7 @@ async def test_a_pod_whose_replicaset_another_controller_owns_is_not_deleted(clu
 async def test_a_delete_approved_before_another_controller_took_the_pod_is_refused(cluster):
     pa = await _approved(cluster, "delete pod checkout-1", _change(action="delete_pod", pod="checkout-1"))
     _rollout_owned(cluster)
-    with pytest.raises(StepRefused, match=r"not a Deployment's pod \(ReplicaSet checkout-7d9f5c6b8 \(Rollout checkout\)\)"):
+    with pytest.raises(StepRefused, match=r"no longer a pod of Deployment checkout \(now: ReplicaSet checkout-7d9f5c6b8 \(Rollout checkout\)\)"):
         await _apply(pa, attempt=1)
     assert not [d for d in cluster.deletes if not d["dry_run"]]
 
@@ -778,7 +765,7 @@ async def test_a_delete_approved_before_another_controller_took_the_pod_is_refus
 @pytest.mark.asyncio
 async def test_template_writes_carry_the_deployment_uid(cluster):
     cluster.auto_rollout = True
-    pa = await _approved(cluster, "restart checkout", _change(action="restart_rollout"))
+    pa = await _approved(cluster, "restart checkout", _change(action="rollout_restart"))
     await _apply(pa, attempt=1)
     real = [p for p in cluster.patches if not p["dry_run"]]
     assert real and real[0]["body"]["metadata"] == {"uid": "uid-checkout"}
@@ -786,17 +773,17 @@ async def test_template_writes_carry_the_deployment_uid(cluster):
 
 @pytest.mark.asyncio
 async def test_a_template_write_to_a_deployment_made_again_is_rejected(cluster, monkeypatch):
-    pa = await _approved(cluster, "restart checkout", _change(action="restart_rollout"))
+    pa = await _approved(cluster, "restart checkout", _change(action="rollout_restart"))
     # Deleted and made again between the approval-time re-read and the write: the API rejects the uid.
-    from k8s_agent.actions import restart_rollout
+    from k8s_agent.actions import rollout_restart
 
-    real_ops = restart_rollout.RestartRollout.operations
+    real_ops = rollout_restart.RolloutRestart.operations
 
     def operations(self, action):
         _obj(cluster, "Deployment", "checkout")["metadata"]["uid"] = "uid-checkout-new"
         return real_ops(self, action)
 
-    monkeypatch.setattr(restart_rollout.RestartRollout, "operations", operations)
+    monkeypatch.setattr(rollout_restart.RolloutRestart, "operations", operations)
     with pytest.raises(RuntimeError, match="metadata.uid"):
         await _apply(pa, attempt=1)
     assert not [p for p in cluster.patches if not p["dry_run"] and "uid-checkout-new" == p["body"].get("metadata", {}).get("uid")]
@@ -845,3 +832,38 @@ async def test_bounds_that_cannot_be_re_read_after_the_wait_are_noted(cluster, m
     ctx = _ctx("apply_approved_change", "", params={}, confirmed=True)
     out = await apply_approved_change._check_bounds_held(ctx, {"namespace": "shop", "deployment": "web", "min": 2, "max": 9}, verification)
     assert out["status"] == "succeeded" and "could not be re-read" in out["note"]
+
+
+
+_MEMORY_LIMIT = _change(action="set_resources", container="app", resources={"limits": {"memory": {"value": "3Gi", "quote": "memory limit to 3Gi"}}})
+
+
+@pytest.mark.asyncio
+async def test_resources_of_a_paused_deployment_are_refused_and_a_pause_since_the_proposal_refuses_the_approval(cluster):
+    _obj(cluster, "Deployment", "checkout")["spec"]["paused"] = True
+    result = await _propose("set the memory limit to 3Gi on checkout", _MEMORY_LIMIT)
+    assert "is paused" in result["refusal"]["reason"], result
+    _obj(cluster, "Deployment", "checkout")["spec"]["paused"] = False
+    pa = await _approved(cluster, "set the memory limit to 3Gi on checkout", _MEMORY_LIMIT)
+    _obj(cluster, "Deployment", "checkout")["spec"]["paused"] = True
+    with pytest.raises(StepRefused, match="paused"):
+        await _apply(pa)
+    assert not cluster.patches
+
+
+
+@pytest.mark.asyncio
+async def test_a_value_quoted_for_another_resource_side_is_refused(cluster):
+    swapped = _change(action="set_resources", container="app", resources={"requests": {"memory": {"value": "1536Mi", "quote": "memory limit to 1536Mi"}}})
+    result = await _propose("set the memory limit to 1536Mi on checkout", swapped)
+    assert "refusal" in result and "limit" in result["refusal"]["reason"], result
+    both = _change(action="set_resources", container="app", resources={"requests": {"cpu": {"value": "500m", "quote": "cpu request and limit to 500m"}},
+                                                                         "limits": {"cpu": {"value": "500m", "quote": "cpu request and limit to 500m"}}})
+    assert "pending_action" in await _propose("set the cpu request and limit to 500m on checkout", both)
+
+
+
+@pytest.mark.asyncio
+async def test_an_autoscaler_bound_quoted_from_the_other_bound_is_refused(cluster):
+    result = await _propose("set the HPA max to 3 for web", _change(action="set_autoscaler_bounds", min=3, min_quote="HPA max to 3"), _resolved("web"))
+    assert "refusal" in result and "max" in result["refusal"]["reason"], result

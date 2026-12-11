@@ -1,30 +1,56 @@
 """Works out exactly what would change, checks it, dry-runs it, and stops.
 
-The model's only job here is to read the request and say which change it
-asks for, quoting the words it took each number from. Only a Deployment (or
-one of its pods) is changed: a StatefulSet, DaemonSet, CronJob or node that
-`find_workload` resolves is refused here without asking the model (decided
-2026-11-26: nothing that could break a product environment). A change that
-takes no value (a restart, a pod delete) is proposed only when the
-request's own words ask for it (`spec.accepts`).
-The one change not on a Deployment is growing a disk (`expand_pvc`): a PVC
+Two paths (every Kubernetes operation is offered, and the caller decides
+what is allowed):
+
+- The typed actions come first. For a Deployment, StatefulSet, DaemonSet,
+  CronJob, node or Flux object `find_workload` resolved, the model's only job is to say
+  which change the request asks for among the typed actions offered for that
+  kind (`spec.workload_kinds`), quoting the words it took each value from;
+  when that is a typed action (`actions/REGISTRY`) and the request's own words
+  ask for it (`spec.accepts`), everything below is decided in code.
+- Where the generic path would be taken, the request-level typed actions
+  come first (`actions/request_level.py`): when the request's own words ask
+  for one ("delete namespace X", "create secret generic ...", "approve csr
+  Y"), the model is asked once which one and to copy out its values, and
+  code plans it; when they do not, or the model answers "other", nothing
+  changes.
+- Everything else takes the generic path (`actions/kube_operations.py`): a
+  change no typed action covers ("other"), a target no typed action is
+  offered for (a namespace, the cluster), or a request that is about no
+  workload at all ("exec 'df -h' in pod X", "add a ClusterRole from this
+  manifest"). There the model writes the Kubernetes operations out and code
+  checks, dry-runs and seals them.
+
+Every typed proposal carries the guardrail metadata a generic one does
+(`kubernetes_change`, `targets`, `verbs`, `risk_tier`, `reversible`,
+`touches_agent_itself`, `touches_secrets`), so a caller's guardrail reads one
+shape whatever the action.
+
+A typed change that takes no value (a restart, a pod delete) is proposed
+only when the request's own words ask for it; when they do not, it is
+refused, not handed to the generic path (the model's choice alone never
+proposes a change).
+The one typed change not on a Deployment is growing a disk (`expand_pvc`): a PVC
 `find_workload` resolved from a disk-resize request is planned by code alone
-(the size is read from the request's words; no model call), and only a
-StatefulSet claim-template PVC is grown (see `actions/expand_pvc.py`).
-Everything else is code: whether the Deployment is managed by KEDA/HPA (and so may only be
-changed through its autoscaler, and only on explicit request), the
-replica floor, the node-capacity cap for CPU/memory, the capacity and
+(the size is read from the request's words; no model call); what it grows
+and which risks it lists are in `actions/expand_pvc.py`.
+For a typed change everything else is code: whether the Deployment is managed
+by KEDA/HPA, what the nodes can give a container, the capacity and
 Cluster Autoscaler outlook, the pre-flight risks, the risk tier, the
 ownership/drift notice and the persistence hint. The resulting
 `pending_action` is built here from those checked values, never taken as
 JSON from the model.
 
 This capability cannot change the cluster: its tools list in
-configs/k8s/capabilities.yaml has only reads and `dry_run_patch`, which is
-always a server-side dry run. The real write is reachable only from
+configs/k8s/capabilities.yaml has only reads, `dry_run_patch` and
+`dry_run_operations`, which are always a server-side dry run (exec, attach
+and proxy, which have none, are not run at all). The real write is reachable only from
 `apply_approved_change`, and only after a person approves this proposal.
 """
 
+import json
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -32,18 +58,25 @@ from common.capabilities_base import StepContext
 from common.llm_json import extract
 
 from .. import actions
-from ..stepkit import finish, options, refusal, resolved_target
-from ..tools import capacity, persistence, policy, protection, quantities
+from ..actions import kube_operations, planned, request_level
+from ..actions.base import API_VERSIONS, CLUSTER_SCOPED
+from ..stepkit import finish, options, refusal, resolved_target, scrubbed_errors
+from ..tools import capacity, operations, persistence, policy, quantities, sealing
 from ..tools.client import api_status, safe_error
+from ..tools.flux import FLUX_KINDS
 
 _SENTINEL = "CHANGE_JSON:"
+# How the API server words a denial by a ValidatingAdmissionPolicy or an admission webhook.
+_ADMISSION_DENIAL = re.compile(r"ValidatingAdmissionPolicy|admission webhook .* denied the request", re.IGNORECASE)
 _SYSTEM = (
-    "You read a request to change a Kubernetes Deployment or one of its pods and report exactly what it asks for. You never invent or round a number. For every number you report "
+    "You read a request to change something in a Kubernetes cluster and report exactly what it asks for. You never invent or round a number. For every number you report "
     "you also give the exact words of the request it came from (a verbatim quote). If the request does not ask "
     "for a concrete change, say so."
 )
+# What the model answers when the request asks for a change none of the typed actions is: the generic path.
+_OTHER = "other"
 def _container_summary(workload: dict) -> list[dict]:
-    return [{"name": c["name"], "resources": c["resources"]} for c in workload["template"]["containers"]]
+    return [{"name": c["name"], "resources": c["resources"]} for c in (workload.get("template") or {}).get("containers") or []]
 
 
 def _probe_summary(workload: dict) -> dict:
@@ -54,26 +87,41 @@ def _probe_summary(workload: dict) -> dict:
             for kind in ("startup", "liveness", "readiness")
             if (probe := c.get(f"{kind}_probe"))
         }
-        for c in workload["template"]["containers"]
+        for c in (workload.get("template") or {}).get("containers") or []
     }
 
 
 def _images(workload: dict) -> list[str | None]:
-    return [c.get("image") for c in workload["template"]["containers"]]
+    return [c.get("image") for c in (workload.get("template") or {}).get("containers") or []]
+
+
+def _ref(workload: dict) -> str:
+    kind = workload.get("kind") or "Deployment"
+    return f"{kind} {workload['namespace']}/{workload['name']}" if workload.get("namespace") else f"{kind} {workload['name']}"
 
 
 def _offered(kind: str) -> list:
     return [spec for spec in actions.REGISTRY.values() if kind in spec.workload_kinds]
 
 
+# The fields every typed extraction asks for; an action's `extract_fields` adds only the ones not here.
+_BASE_FIELDS = (
+    '"action": "replicas": "replicas_quote": "min": "min_quote": "max": "max_quote": "container": "pod": "resources": '
+    '"startup_time_quote": "failure_threshold": "failure_threshold_quote": "period_seconds": "period_seconds_quote": '
+    '"image": "tag": "revision": "revision_quote": "reasoning":'
+)
+
+
 async def _extract(ctx: StepContext, workload: dict, autoscaler: dict | None) -> dict:
     offered = _offered(workload.get("kind") or "Deployment")
     context = {
-        "workload": f"{workload.get('kind') or 'Deployment'} {workload['namespace']}/{workload['name']}",
+        "workload": _ref(workload),
         "current_replicas": workload.get("replicas"),
         "containers": [{**c, "image": i} for c, i in zip(_container_summary(workload), _images(workload))],
         "probes": _probe_summary(workload),
         **({"paused": bool(workload.get("paused"))} if "paused" in workload else {}),
+        **({"suspend": bool(workload.get("suspend"))} if "suspend" in workload else {}),
+        **({"unschedulable": bool(workload.get("unschedulable"))} if "unschedulable" in workload else {}),
         "autoscaler": (
             {"kind": autoscaler.get("kind"), "name": autoscaler.get("name"), "min": autoscaler.get("min"), "max": autoscaler.get("max")}
             if autoscaler
@@ -84,9 +132,11 @@ async def _extract(ctx: StepContext, workload: dict, autoscaler: dict | None) ->
         f"Request:\n{ctx.prompt}\n\nCurrent state:\n{context}\n\n"
         "Which change does the request ask for?\n"
         + "".join(f"- {spec.name}: {spec.prompt_line}\n" for spec in offered)
+        + f"- {_OTHER}: a concrete change that none of the above is, to this workload or to anything else in the "
+        "cluster (another field or kind of object, creating or deleting something, running a command in a pod, ...).\n"
         + "- none: no concrete change is requested.\n"
         f"End your response with a line reading exactly '{_SENTINEL}' followed by ONLY a JSON object:\n"
-        '{"action": ' + " | ".join(f'"{n}"' for n in (*(spec.name for spec in offered), "none")) + ', '
+        '{"action": ' + " | ".join(f'"{n}"' for n in (*(spec.name for spec in offered), _OTHER, "none")) + ', '
         '"replicas": <int or null>, "replicas_quote": "<verbatim words or null>", '
         '"min": <int or null>, "min_quote": "<verbatim or null>", "max": <int or null>, "max_quote": "<verbatim or null>", '
         '"container": "<container name or null>", "pod": "<pod name exactly as written in the request, or null>", '
@@ -95,7 +145,10 @@ async def _extract(ctx: StepContext, workload: dict, autoscaler: dict | None) ->
         '"startup_time_quote": "<verbatim words stating how long the container may take to start, or null>", '
         '"failure_threshold": <int or null>, "failure_threshold_quote": "<verbatim or null>", '
         '"period_seconds": <int or null>, "period_seconds_quote": "<verbatim or null>", '
-        '"reasoning": "<one line>"}\n'
+        '"image": "<full image reference exactly as written in the request, or null>", "tag": "<tag or version as written, or null>", '
+        '"revision": <int or null>, "revision_quote": "<verbatim or null>", '
+        + planned.extraction_fields([spec.extract_fields for spec in offered if spec.extract_fields], _BASE_FIELDS)
+        + '"reasoning": "<one line>"}\n'
         "Omit resource fields the request does not name. Quantities use Kubernetes units (e.g. 500m, 2, 4Gi, 512Mi)."
     )
     raw = await ctx.tool("llm_complete")(ctx.config["llm"], _SYSTEM, user_prompt)
@@ -169,9 +222,6 @@ async def _propose_pvc(ctx: StepContext, target: dict) -> dict:
     namespace, name = target["namespace"], target["name"]
     if not policy.asks_disk_size_change(ctx.prompt, [name, namespace]):
         return refusal(spec.not_asked.format(kind="PersistentVolumeClaim", name=name, namespace=namespace), asked_for=spec.name)
-    protected = protection.why_protected(namespace, None)
-    if protected:
-        return refusal(protected, protected=True)
     try:
         state = await spec.load_state(ctx, {"kind": "PersistentVolumeClaim", "namespace": namespace, "name": name})
     except Exception as exc:  # noqa: BLE001 — a chart older than this action's RBAC: say which rule is missing
@@ -197,77 +247,92 @@ def _rbac_refusal(spec, exc: Exception) -> str:
     )
 
 
-async def _disk_hint(ctx: StepContext, target: dict) -> str:
-    """For a disk request about a StatefulSet: the PVCs its claim templates made, which can be named instead."""
-    try:
-        sts = await ctx.tool("get_workload")("StatefulSet", target["namespace"], target["name"])
-    except Exception:  # noqa: BLE001 — only a hint
-        return ""
-    names = [
-        f"{t['name']}-{sts['name']}-{i}"
-        for t in sts.get("volume_claim_templates") or []
-        if t.get("name")
-        for i in range(int(sts.get("replicas") or 0))
-    ][:10]
-    if not names:
-        return ""
-    return (
-        f" To grow one of its disks, name the PVC, e.g. \"expand pvc {names[0]} in namespace {target['namespace']} to "
-        f"<size>\". Its PVCs: {', '.join(names)}."
-    )
+async def _resolved_state(ctx: StepContext, kind: str, namespace: str | None, name: str) -> tuple[dict | None, dict | None]:
+    """`(view, autoscaler)` of the object `find_workload` resolved, as the extraction prompt and the plans read it."""
+    if kind == "Deployment":
+        return await ctx.tool("get_deployment")(namespace, name), await ctx.tool("find_autoscaler")(namespace, name)
+    if kind == "Node":
+        node = await ctx.tool("get_node_state")(name)
+        return ({**node, "kind": "Node", "namespace": None} if node else None), None
+    if kind in FLUX_KINDS:
+        return await ctx.tool("get_flux_object")(kind, namespace, name), None
+    view = await ctx.tool("get_workload")(kind, namespace, name)
+    autoscaler = await ctx.tool("find_workload_autoscaler")(namespace, name, kind) if kind == "StatefulSet" else None
+    return view, autoscaler
 
 
+async def _generic_or_request_level(ctx: StepContext, target: dict, candidates: list, exclude: list = ()) -> dict:
+    """A request no workload-level typed action takes: a request-level typed action when the request's own words ask
+    for one and the model names it (`actions/request_level.py`, which states the contract), else the generic path.
+    `exclude`: specs the model already declined for this request."""
+    planned = await request_level.propose(ctx, target, [s for s in request_level.offered(ctx.prompt) if s not in exclude])
+    return planned if planned is not None else await kube_operations.propose(ctx, target, candidates)
 
+
+async def propose_pod_delete(ctx: StepContext, namespace: str, name: str) -> dict:
+    """`delete_pod` for a pod a request-level delete names, when a Deployment, StatefulSet or DaemonSet owns it: the
+    pod is planned as that action plans it, its controller's replacement verified."""
+    spec = actions.REGISTRY["delete_pod"]
+    state = await spec.load_state(ctx, {"kind": "Pod", "namespace": namespace, "name": name})
+    planned, refused = spec.plan(ctx, state, {}, {})
+    if refused:
+        return refused
+    action, facts = planned
+    risks = list(facts.get("risks") or [])
+    risks.extend(_pdb_risks(await ctx.tool("list_pdbs")(namespace), facts.get("pod_labels") or {}, facts["pdb_message"]))
+    tier = spec.base_tier(facts)
+    for risk in risks:
+        if risk.get("level") in ("medium", "high", "critical"):
+            tier = policy.raise_tier(tier, risk["level"])
+    return await _proposal(ctx, spec, state, action, facts, tier, risks, None, None)
+
+
+@scrubbed_errors
 async def run(ctx: StepContext) -> dict:
     target = resolved_target(ctx)
     kind = target.get("kind") or "Deployment"
-    if target.get("scope") == "node":
-        # Cordon, uncordon and drain were built and then declined (user, 2026-11-25): nodes are only read.
-        return refusal(
-            f"This agent does not change nodes (cordon, uncordon, drain, labels, taints), so nothing was proposed for "
-            f"node {target.get('name')}. A health check of the node is available."
-        )
     if target.get("scope") == "pvc" and target.get("name") and target.get("namespace"):
         return await _propose_pvc(ctx, target)
-    if target.get("scope") not in ("deployment", "workload") or not target.get("name") or not target.get("namespace"):
-        candidates = (ctx.results.get("find_workload") or {}).get("candidates") or []
-        return refusal(
-            "Which workload to change is not clear" + (f"; candidates: {', '.join(candidates)}" if candidates else "."),
-            candidates=candidates,
-        )
-
-    if kind != "Deployment":
-        hint = await _disk_hint(ctx, target) if kind == "StatefulSet" and policy.names_disk(ctx.prompt) else ""
-        return refusal(
-            f"This agent changes only Deployments and their pods; {kind} {target['namespace']}/{target['name']} is "
-            "read only here (a health check or a listing works). Nothing was proposed." + hint
-        )
-
-    protected = protection.why_protected(target["namespace"], target["name"])
-    if protected:
-        return refusal(protected, protected=True)
+    resolved = bool(target.get("name")) and (bool(target.get("namespace")) or kind in CLUSTER_SCOPED)
+    if target.get("scope") not in ("deployment", "workload", "node", "flux") or not resolved or not _offered(kind):
+        # A namespace, the cluster, no workload at all, or a kind no typed action is offered for: the operations are
+        # written out and checked one by one. With nothing resolved and several workloads that could be meant, the
+        # generic path refuses with those candidates unless the request turns out to be about something else.
+        candidates = [] if target.get("name") else (ctx.results.get("find_workload") or {}).get("candidates") or []
+        return await _generic_or_request_level(ctx, target, candidates)
 
     opts = options(ctx)
     threshold = policy.high_replica_threshold(opts)
-    namespace, name = target["namespace"], target["name"]
-    workload = await ctx.tool("get_deployment")(namespace, name)
-    autoscaler = await ctx.tool("find_autoscaler")(namespace, name)
+    namespace, name = target.get("namespace"), target["name"]
+    workload, autoscaler = await _resolved_state(ctx, kind, namespace, name)
+    if workload is None:
+        return refusal(f"{kind} {name} no longer exists; nothing was proposed.")
     change = await _extract(ctx, workload, autoscaler)
     spec = actions.REGISTRY.get(change.get("action"))
     if spec is not None and kind not in spec.workload_kinds:
         spec = None
-    if spec is not None and spec.name == "set_resources" and policy.asks_in_place(ctx.prompt):
+    if spec is None and change.get("action") not in (None, "", "none"):
+        # A change the request asks for that no typed action is ("other", or a name the model made up for it). The
+        # request-level actions the model was just offered for this kind are not offered again.
+        return await _generic_or_request_level(ctx, target, [], exclude=_offered(kind))
+    if spec is not None and spec.name == "set_resources" and policy.asks_in_place(ctx.prompt) and kind in actions.REGISTRY["resize_pod"].workload_kinds:
         # Found in ARI chat (2026-11-27): "resize pod X ... in place: cpu limit 100m" extracted as set_resources
         # rolled every pod. A request that asks for an in-place change is never a template change.
         spec = actions.REGISTRY["resize_pod"]
     if spec is not None and not spec.accepts(ctx.prompt):
         if not spec.fallback:
             # The model's choice alone never proposes a change the request's own words do not ask for.
-            return refusal(spec.not_asked.format(kind=kind, name=name, namespace=namespace), asked_for=spec.name)
+            return refusal(spec.not_asked.format(kind=kind, name=name, namespace=namespace or ""), asked_for=spec.name)
         spec = actions.REGISTRY[spec.fallback]
     if spec is None:
         # Nothing is proposed without a value the requester chose; hand back what is configured now
         # so a caller (an engineer, or the on-call coordinator) can ask again with one.
+        if kind != "Deployment":
+            return refusal(
+                f"The request does not ask for a concrete change this agent can make to {_ref(workload)}. Nothing was "
+                "proposed. Ask again with the exact change, naming the object and the value.",
+                current={"kind": kind, "replicas": workload.get("replicas"), "containers": _container_summary(workload)},
+            )
         return refusal(
             "The request does not ask for a concrete change this agent can make to "
             f"{kind} {namespace}/{name}"
@@ -279,6 +344,9 @@ async def run(ctx: StepContext) -> dict:
             current={"kind": kind, "replicas": workload.get("replicas"), "containers": _container_summary(workload)},
         )
 
+    if spec.planned_for(kind):
+        # Planned as exact operations (`actions/planned.py`): the resolved object is the target.
+        return await spec.propose_request(ctx, {"kind": kind, "namespace": namespace, "name": name}, {"action": spec.name, "params": change})
     target_obj, refused = await spec.resolve_target(ctx, workload, change)
     if refused:
         return refused
@@ -310,8 +378,8 @@ async def run(ctx: StepContext) -> dict:
             tier = policy.raise_tier(tier, risk["level"])
     if facts.get("rolls_pods"):
         risks.append({"level": "medium", "message": facts.get("roll_message") or "Every pod of this workload is replaced."})
-        claims = [c for c in workload["template"]["pvc_claims"] if c]
-        if kind == "Deployment" and claims and workload["strategy"]["type"] == "RollingUpdate":
+        claims = [c for c in workload["template"]["pvc_claims"] if c] if kind == "Deployment" else []
+        if claims and workload["strategy"]["type"] == "RollingUpdate":
             pvcs = await ctx.tool("get_pvcs")(namespace, claims)
             rwo = [p["name"] for p in pvcs if "ReadWriteOnce" in (p.get("access_modes") or []) or "ReadWriteOncePod" in (p.get("access_modes") or [])]
             if rwo:
@@ -325,13 +393,13 @@ async def run(ctx: StepContext) -> dict:
                         ),
                     }
                 )
-    if facts.get("scale_down"):
+    if facts.get("scale_down") and workload.get("template"):
         risks.extend(_pdb_risks(await ctx.tool("list_pdbs")(namespace), _template_pod_labels(workload), _SCALE_DOWN_PDB))
     if facts.get("pdb_message"):
         risks.extend(_pdb_risks(await ctx.tool("list_pdbs")(namespace), facts.get("pod_labels") or {}, facts["pdb_message"]))
 
     outlook = None
-    if facts.get("new_pods", 0) > 0:
+    if facts.get("new_pods", 0) > 0 and workload.get("template"):
         nodes = nodes if nodes is not None else await ctx.tool("list_nodes")()
         pods = pods if pods is not None else await ctx.tool("list_pods")(None, None, True)
         per_pod = _per_pod_requests(workload["template"], facts.get("per_pod_override"))
@@ -356,7 +424,7 @@ async def run(ctx: StepContext) -> dict:
                 tier = policy.raise_tier(tier, "high")
 
     # Nothing restarts for an in-place resize without RestartContainer.
-    startup = None if "restart" in facts and not facts["restart"] else _startup_estimate(workload)
+    startup = None if ("restart" in facts and not facts["restart"]) or not workload.get("template") else _startup_estimate(workload)
     return await _proposal(ctx, spec, state, action, facts, tier, risks, outlook, startup)
 
 
@@ -374,23 +442,55 @@ async def _proposal(ctx: StepContext, spec, state: dict, action: dict, facts: di
     try:
         dry_run = await ctx.tool("dry_run_patch")(action)
     except RuntimeError as exc:
-        # The cluster's own guard (the chart's ValidatingAdmissionPolicy) said no: a protected namespace or workload.
-        if "ValidatingAdmissionPolicy" in str(exc):
-            return refusal(
-                f"The cluster's protection policy denies this change, so nothing was proposed. Dry-run answer: {exc}",
-                protected=True,
-            )
+        # The cluster's own admission control (a ValidatingAdmissionPolicy or an admission webhook the cluster's
+        # owners installed) said no: its answer is the reason, and nothing is proposed.
+        if _ADMISSION_DENIAL.search(str(exc)):
+            return refusal(f"The cluster's admission control denies this change, so nothing was proposed. Dry-run answer: {exc}")
         # A new image can reach a cluster before the chart that grants its RBAC does.
         if spec.rbac_rule and "HTTP 403" in str(exc):
             return refusal(_rbac_refusal(spec, exc))
+        if "HTTP 403" in str(exc):
+            return refusal(f"The agent's ServiceAccount is not allowed to do this in this cluster, so nothing was proposed. API answer: {exc}")
         raise
+
+    # The guardrail metadata a generic proposal carries, from the checked plan: what the caller decides on.
+    target = spec.target(action)
+    verbs = list(facts.get("verbs") or spec.verbs)
+    targets = facts.get("targets") or [_target_ref(target)]
+    identity = operations.self_identity()
+    touches_self = bool(facts.get("touches_agent_itself")) or any(_touches_self(t, verbs[0], identity) for t in [_target_ref(target), *targets])
+    if touches_self:
+        # `critical`, as for a generic operation, when the agent knows its own objects' names (K8S_AGENT_SELF_NAMES)
+        # or evicts its own pod. Without the names everything in its namespace counts, and that namespace is often
+        # shared with the services it looks after: the flag is set and the risk is `high`, not every change critical.
+        level = "critical" if identity.get("names") or facts.get("touches_agent_itself") else "high"
+        tier = policy.raise_tier(tier, level)
+        risks.append(
+            {
+                "level": level,
+                "message": "This change lands on the agent itself (its own namespace and objects): a mistake can stop the agent that would undo it."
+                + ("" if level == "critical" else " The agent's own object names are not configured, so everything in its namespace counts as its own."),
+            }
+        )
+    failed = (dry_run or {}).get("failed") if isinstance(dry_run, dict) else None
+    if failed:
+        tier = policy.raise_tier(tier, "high")
+        risks.append({"level": "high", "message": "The dry run could not do all of it, so the change will end incomplete: " + "; ".join(f"{f.get('pod')}: {f.get('error')}" for f in failed[:10])})
 
     pending_action = {
         "id": str(uuid.uuid4()),
         **action,
-        # Added in II-25740 beside the older `namespace`/`deployment` (which stay): the object the change is
-        # about, for actions whose target is not a Deployment. See docs/K8S_AGENT_INTERFACE.md.
-        "target": spec.target(action),
+        # Beside `namespace`/`deployment`: the object the change is about, for actions whose target is not a
+        # Deployment. See docs/K8S_AGENT_INTERFACE.md.
+        "target": target,
+        "kubernetes_change": True,
+        "targets": targets,
+        "verbs": verbs,
+        "categories": spec.categories(action, facts),
+        "operations_display": spec.display(action, facts),
+        "reversible": bool(facts.get("reversible", spec.reversible)),
+        "touches_agent_itself": touches_self,
+        "touches_secrets": bool(facts.get("touches_secrets")),
         "action_name": facts["action_name"],
         "before": facts["before"],
         "after": facts["after"],
@@ -409,4 +509,58 @@ async def _proposal(ctx: StepContext, spec, state: dict, action: dict, facts: di
         "snapshot": spec.snapshot(state),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    exact = exact_plan(pending_action, action)
+    # Every value this change executes is shown to the approver. One that redaction alters on the way (text that
+    # reads as a credential) would be approved unseen, so the change is not proposed.
+    altered = _altered(exact["action"], finish(exact["action"]))
+    if altered:
+        return refusal(
+            f"This change holds a value that cannot be shown to the approver as it is ({', '.join(altered[:5])} reads as a "
+            "credential and is redacted wherever it is shown), so nothing was proposed. Ask again without secret material "
+            "in the value."
+        )
+    if sealing.available():
+        try:
+            pending_action["sealed_action"], pending_action["action_digest"] = sealing.seal(exact, pending_action["id"])
+        except ValueError as exc:
+            return refusal(f"The change is too large for one proposal ({exc}). Nothing was proposed.")
+    elif _altered(exact, finish(exact)):
+        # Without a sealing key the proposal itself carries what is compared when it is applied, through redaction.
+        return refusal(
+            "This change cannot be proposed here: redaction would alter a value its approval is later checked against ("
+            f"{', '.join(_altered(exact, finish(exact))[:5])}), and this worker has no sealing key ({sealing.KEY_ENV}, at "
+            f"least {sealing.MIN_KEY_CHARS} characters, from a Secret) to carry the exact plan past it. Nothing was proposed."
+        )
     return finish({"pending_action": pending_action, "requires_approval": True})
+
+
+def exact_plan(pending_action: dict, action: dict) -> dict:
+    """What of a typed proposal is executed or compared when it is applied: the planned action's own values, the
+    snapshot the approval is checked against, the target and the time it was made. Sealed under the proposal's id,
+    so `apply_approved_change` runs this and not the copy that was shown and travelled through redaction."""
+    return json.loads(json.dumps({
+        "id": pending_action["id"], "action": action, "snapshot": pending_action["snapshot"],
+        "target": pending_action["target"], "created_at": pending_action["created_at"],
+    }, default=str))
+
+
+def _altered(exact, shown, path: str = "") -> list[str]:
+    """The paths at which `shown` (after redaction) no longer says what `exact` does."""
+    if isinstance(exact, dict) and isinstance(shown, dict):
+        return [p for key, item in exact.items() for p in _altered(item, shown.get(key), f"{path}.{key}" if path else str(key))]
+    if isinstance(exact, (list, tuple)) and isinstance(shown, (list, tuple)) and len(exact) == len(shown):
+        return [p for i, (a, b) in enumerate(zip(exact, shown)) for p in _altered(a, b, f"{path}[{i}]")]
+    return [] if exact == shown else [path or "the value"]
+
+
+def _target_ref(target: dict) -> dict:
+    return {"apiVersion": API_VERSIONS.get(target.get("kind"), "v1"), "kind": target.get("kind"), "namespace": target.get("namespace"), "name": target.get("name")}
+
+
+def _touches_self(target: dict, verb: str, identity: dict) -> bool:
+    """Whether the object lands on the agent itself, by the rule the generic operations use (`operations.touches_self`:
+    its namespace, or an object carrying one of its names)."""
+    op = {"verb": verb, "kind": target.get("kind"), "namespace": target.get("namespace"), "name": target.get("name"),
+          "resource": {"namespaced": target.get("namespace") is not None}}
+    return operations.touches_self(op, identity)
+

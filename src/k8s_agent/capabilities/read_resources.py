@@ -1,0 +1,154 @@
+"""Reads anything the API server serves and returns it as it is, sanitized.
+
+`query_resources` answers "list / which / how many" with a table of whitelisted columns for the kinds the
+catalog knows. This capability is for everything a table is not: one object in full ("show me the checkout
+Deployment's spec", "describe the ingress"), a kind the catalog has no view for (a custom resource, RBAC, a
+Secret), a pod's log, a short watch, or a non-resource path (/version, /healthz, /metrics, /openapi/v3).
+
+It also has the reads kubectl adds on top of the API: `describe` (the object, its events, its owner chain, a
+pod's container states), `explain` (a kind's or field's schema), `wait` / `rollout-status` (a bounded wait for a
+condition, a value, creation, deletion or a finished rollout), `diff` (what a change would do, from a server-side dry
+run, only where that dry run is known to be one), `top` (CPU and memory from metrics.k8s.io), `rollout-history`,
+and the agent's own access: `can-i`, `can-i-list`, `whoami` (never for another user: that is a proposed
+SubjectAccessReview). A wait is bounded by what is left of this step's time as well as by its own limit.
+
+A `features` read is the one that does not go through `kube_read`: "does this cluster support in-place pod resize",
+"which features are enabled" are answered by `read.get_cluster_features` (tools/features.py), the API server's and the
+kubelets' own feature-gate state (kubelets sampled), with the static table of gate stages by version as the
+fallback. It is a GET of two metrics endpoints, reduced to the gate list; nothing else of them is kept. It is the
+registered tool `get_cluster_features` (`ctx.tool`), listed on this capability in configs/k8s/capabilities.yaml: a
+bounded read like the others, which the model and the plan cannot turn into anything more.
+
+The model only says which reads the request asks for. Each one goes through `kube_read`, that is through the
+client's sanitized verbs: a Secret's values are masked ("[MASKED len<16 hmac=...]"), credentials elsewhere
+are scrubbed, logs and other free text are fenced as untrusted, and every answer is bounded. Nothing here needs
+an approval because nothing here can change the cluster or run anything in it; exec, attach and proxy are not
+reads and are proposed through `propose_change`.
+"""
+
+import json
+import time
+
+from common.capabilities_base import StepContext
+from common.llm_json import extract
+
+from ..stepkit import finish, options, refusal, scrubbed_errors
+from ..tools.client import clean_value, safe_error
+from ..tools.kube_read import fit
+
+_SENTINEL = "READS_JSON:"
+MAX_READS = 5
+# All reads of one request together, as JSON characters (each read is bounded by kube_read as well): the
+# result is an A2A artifact, a Temporal payload and part of the response step's prompt.
+_TOTAL_CHARS = 90_000
+_KEYS = ("verb", "kind", "apiVersion", "namespace", "name", "subresource", "labelSelector", "fieldSelector", "limit", "container",
+         "previous", "tailLines", "sinceSeconds", "timestamps", "timeoutSeconds", "maxEvents", "path", "query", "gate",
+         "for", "field", "operation", "sortBy", "containers", "revision", "resourceVerb", "group",
+         # Kept so that a can-i about someone else is refused by kube_read, not answered for the agent itself.
+         "as", "asGroups", "asUid", "user", "groups", "uid", "impersonate")
+_SELF_REVIEWS = ("can-i", "auth-can-i", "can-i-list", "auth-can-i-list", "rules", "whoami", "auth-whoami")
+# A step's time when the worker did not say, and what is kept back from it for the rest of the step.
+_DEFAULT_STEP_SECONDS = 240
+_STEP_MARGIN_SECONDS = 30
+_SYSTEM = (
+    "You read a request to look at something in a Kubernetes cluster and say which reads answer it. You never "
+    "invent a name: use the names the request gives. You only read; a request to change something, or to run a "
+    "command in a container, gets no reads."
+)
+
+
+async def _features(ctx: StepContext, request: dict, limit: int) -> dict:
+    """The cluster's feature map (or one gate's), bounded: the list of every gate the API server reports goes first
+    when the answer is too long."""
+    gate = request.get("gate")
+    if gate is not None and not isinstance(gate, str):
+        return {"error": "gate is a feature gate name"}
+    try:
+        result = dict(await ctx.tool("get_cluster_features")(gate))
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except Exception as exc:  # noqa: BLE001 — one failed read must not lose the others
+        return {"error": f"feature state could not be read: {safe_error(exc)}"}
+    result.pop("summary", None)
+    if len(json.dumps(result, default=str)) > limit:
+        result.pop("api_server_gates", None)
+    return fit(result, limit)
+
+
+@scrubbed_errors
+async def run(ctx: StepContext) -> dict:
+    default_ns = ctx.params.get("namespace") or options(ctx).get("namespace")
+    resolved = ((ctx.results.get("find_workload") or {}).get("resolution") or {}) if isinstance(ctx.results.get("find_workload"), dict) else {}
+    known = ""
+    if resolved.get("name"):
+        where = f"{resolved['namespace']}/" if resolved.get("namespace") else ""
+        known = f"The request was resolved to {resolved.get('kind') or 'Deployment'} {where}{resolved['name']}, which exists.\n"
+    user_prompt = (
+        f"Request:\n{ctx.prompt}\n\n{known}"
+        f"Default namespace when the request names none: {default_ns or 'none'}\n\n"
+        f"Which reads answer it (at most {MAX_READS})? End your response with a line reading exactly '{_SENTINEL}' "
+        'followed by ONLY a JSON object: {"reads": [<read>, ...]}. A read is one of\n'
+        '- {"verb": "get", "kind": "<kind, plural or short name>", "apiVersion": "<only when needed>", "namespace": "<null for a cluster-scoped kind>", "name": "<name>"}\n'
+        '- {"verb": "list", "kind": ..., "namespace": "<null for all namespaces>", "labelSelector": "<optional>", "fieldSelector": "<optional>", "limit": <max items, default 50, at most 200>}\n'
+        '- {"verb": "logs", "namespace": ..., "name": "<pod>", "container": "<optional>", "previous": true|false, "tailLines": <n>, "sinceSeconds": <n>}\n'
+        '- {"verb": "watch", "kind": ..., "namespace": ..., "name": "<optional>", "timeoutSeconds": <at most 60>, "maxEvents": <n>}\n'
+        '- {"verb": "raw", "path": "/version" | "/healthz" | "/readyz" | "/livez" | "/metrics[/...]" | "/openapi/v3[/...]" | "/api" | "/apis" | '
+        '"/.well-known/openid-configuration" | "/openid/v1/jwks"} (objects are read with get or list; control-plane logs, /debug and '
+        'other paths are not read here: they are proposed as a change)\n'
+        '- {"verb": "api-resources"} for the kinds the API server serves.\n'
+        '- {"verb": "describe", "kind": ..., "namespace": ..., "name": ...} for an object with its events, owners and (a pod) container states.\n'
+        '- {"verb": "explain", "kind": ..., "field": "<optional dotted path, as spec.template.spec.containers.resources>"} for a schema.\n'
+        '- {"verb": "wait", "kind": ..., "namespace": ..., "name": "<or labelSelector>", "for": "condition=Ready" | "condition=Available=False" | '
+        '"jsonpath={.status.phase}=Running" | "delete" | "create" | "rollout", "timeoutSeconds": <at most 300>} '
+        '({"verb": "rollout-status", ...} waits for a rollout).\n'
+        '- {"verb": "diff", "operation": {"verb": "create" | "update" | "patch" | "apply", "kind", "namespace", "name", "body", "patch_type"}} '
+        'for what a change would do (a dry run; nothing is changed).\n'
+        '- {"verb": "top", "kind": "pods" | "nodes", "namespace": ..., "sortBy": "cpu" | "memory", "containers": true|false} for CPU and memory use.\n'
+        '- {"verb": "rollout-history", "kind": "Deployment" | "StatefulSet" | "DaemonSet", "namespace": ..., "name": ..., "revision": <optional>}\n'
+        '- {"verb": "can-i", "resourceVerb": "<get, create, delete, ...>", "kind": "<kind or *>", "namespace": ..., "name": "<optional>", '
+        '"subresource": "<optional>"} or {"verb": "can-i", "resourceVerb": "get", "path": "/healthz"}: what the agent itself may do; '
+        '{"verb": "can-i-list", "namespace": ...} lists it; {"verb": "whoami"} is the agent\'s identity.\n'
+        '- {"verb": "features"} for which Kubernetes features this cluster supports (in-place pod resize, sidecars, user '
+        'namespaces, ...), or {"verb": "features", "gate": "<FeatureGateName>"} for one feature gate, as the API server and the kubelets report them.\n'
+        'Use {"reads": []} when the request asks for no read.'
+    )
+    raw = await ctx.tool("llm_complete")(ctx.config["llm"], _SYSTEM, user_prompt)
+    try:
+        parsed = extract(raw, _SENTINEL)
+    except RuntimeError:
+        parsed = {}
+    wanted = parsed.get("reads") if isinstance(parsed, dict) else None
+    wanted = [r for r in wanted if isinstance(r, dict)][:MAX_READS] if isinstance(wanted, list) else []
+    if not wanted:
+        return refusal(
+            "The request does not name something to read from the cluster. Nothing was read. Ask again naming the "
+            "kind and, for one object, its name and namespace (for example 'show configmap app-config in namespace shop')."
+        )
+    reads, gaps = [], []
+    started = time.monotonic()
+    budget = (ctx.step_deadline_seconds or _DEFAULT_STEP_SECONDS) - _STEP_MARGIN_SECONDS
+    for request in wanted:
+        verb = str(request.get("verb") or "").strip().lower().replace("_", "-").replace(" ", "-")
+        if verb in _SELF_REVIEWS:
+            # Every field the model wrote reaches kube_read, which refuses what a self review does not take (an
+            # impersonation field under any spelling) instead of answering for the agent itself.
+            request = {k: v for k, v in request.items() if isinstance(k, str) and v is not None}
+        else:
+            request = {k: request[k] for k in _KEYS if request.get(k) is not None}
+        if str(request.get("verb") or "").strip().lower().replace("_", "-") in ("wait", "rollout-status"):
+            # A wait cannot outlast the step: what is left of it (less a margin for the rest) caps its own limit.
+            left = max(1, int(budget - (time.monotonic() - started)))
+            asked = request.get("timeoutSeconds")
+            request["timeoutSeconds"] = min(asked, left) if isinstance(asked, int) and not isinstance(asked, bool) and asked > 0 else min(30, left)
+        limit = _TOTAL_CHARS // len(wanted)
+        result = await _features(ctx, request, limit) if request.get("verb") == "features" else fit(await ctx.tool("kube_read")(request), limit)
+        shown = clean_value({k: v for k, v in request.items() if k != "operation"})
+        if "operation" in request:
+            # A diff's operation is echoed as a proposal displays it (a Secret's values as [SET ...]), never as written.
+            op = request["operation"] if isinstance(request["operation"], dict) else {}
+            shown["operation"] = result["operation"] if isinstance(result, dict) and isinstance(result.get("operation"), dict) else clean_value(
+                {k: op.get(k) for k in ("verb", "apiVersion", "kind", "namespace", "name", "subresource") if isinstance(op.get(k), str)})
+        if isinstance(result, dict) and result.get("error"):
+            gaps.append(f"{shown.get('verb')} {shown.get('kind') or shown.get('path') or ''} {shown.get('name') or ''}".strip() + f": {result['error']}")
+        reads.append({"request": shown, "result": result})
+    return finish({"resources": {"reads": reads, "gaps": gaps}})
