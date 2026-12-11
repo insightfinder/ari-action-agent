@@ -79,6 +79,9 @@ class AgentMeta:
     # What the response step's prompt gets of the step results, when that is not all of them: a function from the
     # results (after `prompt_redacted_fields`) to a copy that fits a prompt. None: the results as they are.
     prompt_view: Optional[Callable[[dict], dict]] = None
+    # The Agent Card's `version`: the version of this kind's contract with its callers. Raised when what a caller
+    # sends or reads changes (action names, artifacts, statuses, confirmation rules).
+    version: str = "0.1.0"
 
 
 def _agent_package(agent_kind: str) -> str:

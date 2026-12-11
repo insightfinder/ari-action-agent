@@ -56,3 +56,32 @@ def test_agent_card_defaults_to_oncall_for_an_unknown_agent_kind():
     card = build_agent_card(Settings(agent_kind="something-typoed"))
 
     assert {s.id for s in card.skills} == {"code_analysis_fix"}
+
+
+def test_agent_card_version_is_the_agent_kinds_contract_version():
+    assert build_agent_card(Settings(agent_kind="oncall")).version == "0.1.0"
+    assert build_agent_card(Settings(agent_kind="k8s")).version == "0.2.0"
+
+
+def test_agent_card_states_signed_approvals_only_when_approval_keys_are_configured():
+    from common.a2a_server.agent_card import SIGNED_APPROVALS_EXTENSION_URI
+
+    assert list(build_agent_card(Settings(agent_kind="k8s")).capabilities.extensions) == []
+
+    card = build_agent_card(
+        Settings(
+            agent_kind="k8s",
+            agent_public_url="https://k8s.example.com",
+            agent_approval_public_keys="placeholder-public-key",
+            agent_approval_max_lifetime_seconds=120,
+        )
+    )
+    (extension,) = card.capabilities.extensions
+    assert extension.uri == SIGNED_APPROVALS_EXTENSION_URI
+    assert extension.required is False
+    assert "approval_token" in extension.description
+    params = dict(extension.params)
+    assert params["field"] == "confirm_pending_action.approval_token"
+    assert list(params["algorithms"]) == ["EdDSA"]
+    assert params["max_lifetime_seconds"] == 120
+    assert params["audience"] == "https://k8s.example.com"

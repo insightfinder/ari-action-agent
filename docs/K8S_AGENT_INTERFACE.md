@@ -26,6 +26,7 @@ abbreviated, `...` marks what was left out.
 9. [Kubernetes version support](#9-kubernetes-version-support)
 10. [Worked examples](#10-worked-examples)
 11. [Limits](#11-limits)
+12. [Contract versions](#12-contract-versions)
 
 ## 1. Overview
 
@@ -162,7 +163,9 @@ A request is one message with the prompt as a text part and one data part with t
 - The agent has no LLM of its own: `llm` goes with every message, confirmations included. It is never returned, and it
   is encrypted in the worker's workflow history when the deployment sets a payload encryption key.
 - `configuration.return_immediately: true` returns the task at once (state `TASK_STATE_SUBMITTED`); poll it or register a
-  webhook. Without it the call blocks until the task is paused or terminal.
+  webhook. Without it the call blocks until the task is paused or terminal. This holds for a confirmation too, valid or
+  not: with `return_immediately` its answer is `TASK_STATE_SUBMITTED` even when the API process refused it, and the
+  refusal shows on the next read of the task ([section 2.7](#27-proposals-pause-confirm-decline)).
 - No cluster credential is ever sent.
 
 The config data part:
@@ -271,7 +274,9 @@ data part with `llm` and `confirm_pending_action`:
   and ignored otherwise.
 - Text such as "yes" without `confirm_pending_action` confirms nothing.
 - The confirmation is a fresh run on the same task, with the confirming message's `options` (its own
-  `pipeline_budget_seconds` and `proposal_max_age_hours`).
+  `pipeline_budget_seconds` and `proposal_max_age_hours`). An approval token covers the proposal's content only, not
+  these options: whoever sends the confirmation chooses them, so a confirmation with `proposal_max_age_hours: 0` is
+  accepted for a proposal of any age.
 
 **Decline.** `POST /tasks/{id}:cancel` on the paused task. Nothing changes; the task ends `TASK_STATE_CANCELED`. No token is
 needed.
@@ -280,9 +285,16 @@ needed.
 or reused token, a pending action already confirmed, or the writes switch off: the task stays
 `TASK_STATE_INPUT_REQUIRED` with its `pending_action` artifact, nothing is recorded as used, and only the status message
 changes, to one of the texts of [section 3.9](#39-refusal-texts) followed by "The proposal is unchanged and still
-waiting: confirm it again with a valid confirmation, or ask again for a fresh proposal." The same proposal can then be
+waiting for approval." The same proposal can then be
 confirmed with a valid confirmation. (A confirmation sent on a task that never paused on a proposal ends that task
 `TASK_STATE_FAILED`; there is nothing to keep.)
+
+How a caller sees the refusal: a blocking send (no `return_immediately`) answers with the task already back in
+`TASK_STATE_INPUT_REQUIRED`; with `return_immediately` the answer is `TASK_STATE_SUBMITTED` and a read of the task
+shows `TASK_STATE_INPUT_REQUIRED` as soon as the API process has recorded the refusal. Either way the
+task's `pending_action` artifact has the same `id` as the one confirmed, and the status message starts with one of the
+texts of [section 3.9](#39-refusal-texts). A new proposal on the task would carry a new `id`. What each refusal leaves
+the caller able to do is in the same section.
 
 **A valid confirmation is used once**, with signed approvals or without. It is recorded on the task before the change
 starts (`metadata["approval_consumed:<pending action id>"]`: `{pending_action_id, consumed_at}`, plus `approver`,
@@ -356,20 +368,24 @@ failed before writing; with both attempts a confirmation can take about 1,900 s,
 |---|---|---|
 | 401 | `{"detail": "Invalid or missing x-api-key"}` on a key-only deployment; `{"detail": "Invalid or missing credentials"}` with `WWW-Authenticate: Bearer` on a deployment that accepts JWTs | missing or invalid credential; the reason is only in the agent's audit log |
 | 429 | `{"detail": "Too many failed authentication attempts; try again later"}` with `Retry-After: <seconds>` | the client address is locked out ([section 3.8](#38-lockout-and-trusted-proxies)); a valid credential is refused too until it ends |
-| 400 `VERSION_NOT_SUPPORTED` | A2A error | missing or wrong `A2A-Version` |
+| 400 `VERSION_NOT_SUPPORTED` | A2A error with `status: "FAILED_PRECONDITION"` | missing or wrong `A2A-Version` |
 | 400 `UNSUPPORTED_OPERATION` | A2A error with `status: "FAILED_PRECONDITION"`, message "Task `<id>` is in terminal state: TASK_STATE_..." | a message for a completed, failed or cancelled task |
 | 400 `TASK_NOT_CANCELABLE` | A2A error | cancel of a task in a terminal state |
 | 404 `TASK_NOT_FOUND` | A2A error | an unknown task id |
 
 On REST an A2A error is `{"error": {"code", "status", "message", "details": [{"reason", "domain": "a2a-protocol.org", ...}]}}`;
-on JSON-RPC it is the JSON-RPC error object. A refused confirmation is not an HTTP error: the call succeeds and the
-task is returned, still `TASK_STATE_INPUT_REQUIRED`, with the refusal as its status message. A message without a data
-part is HTTP 400 `INVALID_PARAMS` ([section 2.3](#23-sending-a-request)).
+on JSON-RPC it is the JSON-RPC error object. The names in the first column are the `reason`, which is what to match on;
+`status` is the gRPC-style status (`FAILED_PRECONDITION`, `INVALID_ARGUMENT`, `NOT_FOUND`, ...). A refused
+confirmation is not an HTTP error: the call succeeds and the task is returned (`TASK_STATE_SUBMITTED` with
+`return_immediately`, otherwise already `TASK_STATE_INPUT_REQUIRED` with the refusal as its status message;
+[section 2.7](#27-proposals-pause-confirm-decline)). A message without a data part is HTTP 400 `INVALID_PARAMS`
+(`status: "INVALID_ARGUMENT"`; [section 2.3](#23-sending-a-request)).
 
 ## 3. Authentication and approval
 
 Each control below is turned on by the operator, and each can be on independently. A caller integrates
-with all of them; the agent card says which are on for a deployment. This agent's API does not start with the
+with all of them. The agent card shows how calls authenticate (its `securitySchemes`) and whether signed approvals are
+on (an extension in `capabilities.extensions`); the writes switch and the lockout show only when they refuse. This agent's API does not start with the
 development API key or with no API key, and does not start without approval keys unless the operator set
 `AGENT_ALLOW_UNSIGNED_APPROVALS=true`: a deployment that accepts a bare confirmation has said so explicitly. The settings themselves (names, defaults,
 start-up checks) are in DEVELOPER_GUIDE section 11.
@@ -381,7 +397,7 @@ start-up checks) are in DEVELOPER_GUIDE section 11.
 | API keys | `securitySchemes.apiKeyAuth` (header `x-api-key`) in the agent card | send `x-api-key` |
 | Signed request tokens | `securitySchemes.bearerAuth` (HTTP Bearer, format JWT) in the agent card; its description states the algorithms, the audience and the maximum lifetime | send a fresh `Authorization: Bearer <JWT>` on every call |
 | Both (moving callers over) | both schemes, each listed as an alternative in `securityRequirements` | send either |
-| Signed approvals | not in the agent card; `metadata.digest` appears on every published artifact | put `approval_token` in every confirmation |
+| Signed approvals | the agent card's `capabilities.extensions` lists `urn:insightfinder:ari:a2a:signed-approvals:v1`, with `params`: `field` (`confirm_pending_action.approval_token`), `algorithms`, `max_lifetime_seconds`, `audience`, `digest`; `metadata.digest` appears on every published artifact | put `approval_token` in every confirmation |
 | Writes switch | not visible until a confirmation is refused with its text | nothing; show the refusal |
 | Lockout | 429 with `Retry-After` | wait `Retry-After` seconds |
 
@@ -409,6 +425,10 @@ needs depends on how the deployment authenticates calls (`AGENT_AUTH_MODE`, show
   that component (a leaked key, a compromised worker, a model steered by injected text) could propose a change and
   approve it without a person. Keep the approval key only in the component that handles a person's approval, and sign
   there, after the person approved what they saw.
+- The agent cannot see which component minted a token: one valid signature is all it checks. Where one process both
+  runs a model and receives a person's answer, a token minted on a path the model can reach (for example a tool call
+  whose arguments the model writes, such as `decision: "approve"`) is an approval the model gave, signed as if a person
+  had. Only a token minted on the person's own action, read by code, carries a person's approval.
 - The simplest setup that keeps this protection: authenticate calls with an API key and hold one Ed25519 approval key.
   Request tokens add short-lived, single-use call credentials (a captured one is useless within minutes) at the cost of
   a second key pair.
@@ -470,7 +490,7 @@ proposal is shown can expire before the person decides.
 | `task_id` | yes | The A2A task id of the paused task. |
 | `pending_action_id` | yes | The `id` of the `pending_action` being approved. |
 | `digest` | yes | `sha256:<hex>` over the `pending_action` artifact's data ([section 3.5](#35-the-approval-digest)). |
-| `approver` | yes | Who approved, for example a login or an email address (at most 256 characters). It reaches the run and comes back in `action_result.approval.approver`. |
+| `approver` | yes | Who approved, for example a login or an email address (at most 256 characters). It reaches the run and comes back in `action_result.approval.approver`. The agent records it as given and cannot tell a person from an automatic approval: a token from an approving service's own policy is accepted like any other, and `approver` is the only place that can say so (for example `auto:<policy name>`). |
 | `iat`, `exp` | yes | `exp - iat` at most 300 s by default; the same clock skew as request tokens (30 s). |
 | `jti` | yes | Unique per approval. Comes back as `action_result.approval.approval_id`. |
 | `aud` | no | When present, it must be the agent's audience. |
@@ -487,8 +507,18 @@ What the agent checks, in this order, before anything runs:
    expired, `nbf` has passed;
 6. neither this pending action nor this `jti` was used before ([section 3.6](#36-single-use)).
 
-The digest binds the signature to what the person saw: the agent computes it from the artifact it stored when it made
-the proposal, and takes nothing about it from the confirming request.
+The digest binds the signature to the proposal's content: the agent computes it from the artifact it stored when it
+made the proposal, and takes nothing about it from the confirming request. The token does not cover the confirming
+message's `options` ([section 2.7](#27-proposals-pause-confirm-decline)).
+
+**What the digest covers, and what it does not.** It covers the `pending_action` artifact's data and nothing else. The
+task's status message is written by the agent's model from that data and is not covered: it can leave things out or
+word them loosely. A signature means "this content" only as far as the person was shown that content. The fields that
+describe the change for a person, all in the hashed data, are `action_name`, `target` and `targets`, `verbs` and
+`categories`, `before`/`after` (typed actions), `operations_display` with each operation's `executes` (what runs),
+`risk_tier`, `risks`, `reversible`, `touches_secrets`, `touches_agent_itself`, `dry_run`, `notes` and, on
+directly applied actions, `capacity_outlook` and `drift_notice` ([section 6](#6-what-every-proposal-carries)). A person
+shown only the status message has not seen everything the token signs; a person shown these fields has.
 
 A verified approval comes back in `action_result.approval`: `{"approver", "approval_id", "approved_at"}`, where
 `approval_id` is the token's `jti` and `approved_at` its `iat` (ISO 8601, UTC). Without approval keys the field is
@@ -551,6 +581,12 @@ With approvals on, each published artifact carries `metadata.digest`, the value 
 it to check your own computation; a signer that copies it into the token instead of hashing what it showed the person
 signs something it did not check.
 
+A digest that differs from `metadata.digest` means one of two things: the caller's canonical form differs from the
+recipe above (a bug on the caller's side), or the data the caller hashed is not the data the agent published (changed
+on the way, or by the caller's own processing, such as rewriting strings for display). A token over such a digest is
+refused ("does not match the content of the proposal this agent published"), and nothing changes. Hash the data as
+received, before any rewriting for display.
+
 ### 3.6 Single use
 
 - A pending action is confirmed at most once, and an approval token's `jti` is accepted once.
@@ -586,33 +622,37 @@ left. Counts are in memory per API replica and reset when the API restarts.
 **HTTP refusals** (the request does not reach the agent): see [section 2.11](#211-http-errors).
 
 **Confirmation refusals by the API process.** Nothing changed. On a task paused on a proposal the task stays
-`TASK_STATE_INPUT_REQUIRED` and its status message is the text below followed by "The proposal is unchanged and still waiting: confirm it again with a valid confirmation, or ask again for a fresh proposal."
+`TASK_STATE_INPUT_REQUIRED` and its status message is the text below followed by "The proposal is unchanged and still waiting for approval."
 On a task that never paused, the task ends `TASK_STATE_FAILED` with the text followed by "Ask again and a fresh proposal
 is made." The third row always ends the task (the confirmation was valid).
 
-| Text | Meaning |
-|---|---|
-| "Changes are disabled on this agent by its operator, so this confirmation was refused and nothing was changed. Reading and proposing still work." | The writes switch is off. |
-| "Could not find a pending action with id '`<id>`' to confirm in this conversation — it may be stale, already handled, or this isn't the right conversation; nothing was changed." | No artifact of this task has that `id` (also a malformed `confirm_pending_action`). |
-| "This confirmation was refused and nothing was changed: it could not be recorded as used. Ask again and a fresh proposal is made." | The single-use record could not be written within 5 s. The task ends `TASK_STATE_FAILED`. |
-| "This confirmation was refused and nothing was changed: this pending action has already been confirmed once." | Without signed approvals: this pending action was confirmed before (the task paused again on a later proposal). |
-| "This confirmation was refused and nothing was changed: `<detail>`. This agent applies a change only with an approval signed by the approving service." | The approval token was refused; `<detail>` is one of the lines below. |
+The texts are written to be shown to a person as they are, and they are fixed: a program can tell them apart by how
+they start. The trailing sentence describes the task when the refusal was made; once a caller cancels the task, it no
+longer holds.
+
+| Text | Meaning | What still works |
+|---|---|---|
+| "Changes are disabled on this agent by its operator, so this confirmation was refused and nothing was changed. Reading and proposing still work." | The writes switch is off. | The same proposal and the same token, once the operator turns writes back on and while the token has not expired. |
+| "Could not find a pending action with id '`<id>`' to confirm in this conversation — it may be stale, already handled, or this isn't the right conversation; nothing was changed." | No artifact of this task has that `id` (also a malformed `confirm_pending_action`). | A confirmation that names the task's `pending_action.id` on that task. |
+| "This confirmation was refused and nothing was changed: it could not be recorded as used. Ask again and a fresh proposal is made." | The single-use record could not be written within 5 s. The task ends `TASK_STATE_FAILED`. | Only a fresh proposal (a new request). |
+| "This confirmation was refused and nothing was changed: this pending action has already been confirmed once." | Without signed approvals: this pending action was confirmed before (the task paused again on a later proposal). | The task's later proposal, by its own `id`. |
+| "This confirmation was refused and nothing was changed: `<detail>`. This agent applies a change only with an approval signed by the approving service." | The approval token was refused; `<detail>` is one of the lines below. | See the detail. |
 
 `<detail>` in the last row:
 
-| Detail | Cause |
-|---|---|
-| "it carries no approval_token" | `approval_token` missing or empty. |
-| "its approval token was issued for a different task" | `task_id` claim differs. |
-| "its approval token was issued for a different pending action" | `pending_action_id` claim differs. |
-| "its approval token does not match the content of the proposal this agent published" | `digest` claim differs from the digest of the stored artifact. |
-| "its approval token has expired" | Past `exp` plus the clock skew. |
-| "its approval token is valid for longer than this agent accepts" | `exp - iat` above the limit. |
-| "its approval token is dated in the future" | `iat` later than now plus the clock skew. |
-| "this pending action has already been confirmed once" | This pending action was confirmed before. |
-| "its approval token has already been used" | This `jti` was used before. |
-| "its approval token is signed with the request-signing key, not the approval key" | Signed by a request key. |
-| "its approval token is not valid" | Anything else: not a compact JWS, a disallowed `alg`, a `crit` header, a bad signature or unknown key, a missing `approver`, `jti`, `iat` or `exp`, `exp` not after `iat`, `nbf` in the future, a wrong `aud`. |
+| Detail | Cause | What still works |
+|---|---|---|
+| "it carries no approval_token" | `approval_token` missing or empty. | The same proposal with a token. |
+| "its approval token was issued for a different task" | `task_id` claim differs. | A token minted for this task. |
+| "its approval token was issued for a different pending action" | `pending_action_id` claim differs. | A token minted for this `pending_action.id`. |
+| "its approval token does not match the content of the proposal this agent published" | `digest` claim differs from the digest of the stored artifact. | A token over the digest of the artifact as published. What the person approved was not that artifact, so whether the approval itself still stands is the approving service's call. |
+| "its approval token has expired" | Past `exp` plus the clock skew. | The same proposal with a new token (new `jti`, fresh `iat`/`exp`). The proposal's content is unchanged, so the person's approval covers it as before. |
+| "its approval token is valid for longer than this agent accepts" | `exp - iat` above the limit. | A new token within the limit (the card's extension gives `max_lifetime_seconds`). |
+| "its approval token is dated in the future" | `iat` later than now plus the clock skew. | A new token from a signer with a correct clock. |
+| "this pending action has already been confirmed once" | This pending action was confirmed before. | Nothing on this proposal: it ran (or is running). Read the task for its result. |
+| "its approval token has already been used" | This `jti` was used before. | A new token with a new `jti`. |
+| "its approval token is signed with the request-signing key, not the approval key" | Signed by a request key. | A token signed with the approval key (a configuration fault of the signer). |
+| "its approval token is not valid" | Anything else: not a compact JWS, a disallowed `alg`, a `crit` header, a bad signature or unknown key, a missing `approver`, `jti`, `iat` or `exp`, `exp` not after `iat`, `nbf` in the future, a wrong `aud`. | A well-formed token signed with a key the agent holds; usually a configuration fault of the signer. |
 
 **Refusals of the apply step** (after the checks above passed): the task ends FAILED and its status message is written
 by the agent's model from the step's reason, so its wording varies. The reasons are listed in
@@ -941,8 +981,9 @@ depends on moved since the proposal, writes once, and verifies. Its output is `a
 
 ### 5.1 Every action
 
-`action` in a proposal and its result is one of these names (`src/k8s_agent/actions/__init__.py`, `ACTIONS`). A
-confirmation of a proposal whose `action` is not one of them is refused.
+`action` in a proposal and its result is one of these names. A confirmation of a proposal whose `action` is not one of
+them is refused. Names change only with the contract version ([section 12](#12-contract-versions)). (For maintainers:
+the list is `ACTIONS` in `src/k8s_agent/actions/__init__.py`.)
 
 | `action` | kubectl equivalent | Targets | Apply path | `verbs` |
 |---|---|---|---|---|
@@ -1755,7 +1796,7 @@ agent acts on none of them itself beyond what this document describes.
 |---|---|
 | per-action fields | spread beside the common ones: see each action in [section 5](#5-changes-typed-actions-and-generic-operations) (for example `replicas`; `workload_kind`, `workload`, `restarted_at`; `pod`, `pod_uid`; `pvc`, `storage`). Informational: the agent rebuilds the write from its stored copy. |
 | `requested` | the values the request asked for (resources, a computed disk size), or null |
-| `clamped` | always an empty list (values are written as requested) |
+| `clamped` | always an empty list (values are written as requested); kept so the proposal shape is stable |
 | `node_cap` | what the largest eligible node can give a container (resources), or null |
 | `capacity_outlook` | for a change that adds pods or makes them larger: `{new_pods, candidate_nodes, fit_now, nodes_needed, unplaced, exceeds_every_node, estimate}` and Cluster Autoscaler's recent behaviour (scheduling and autoscaler messages fenced) |
 | `estimated_seconds_per_pod_to_ready` | how long one new pod took to become ready, from the workload's current pods, or null |
@@ -1954,7 +1995,9 @@ the step was cut off: it may have been applied); `not_run` (after a stop).
 
 The per-action lists are in [section 5](#5-changes-typed-actions-and-generic-operations). A Flux source chain's per-source
 `outcome` in `applied.operations[]` can also be `unreadable` (the source could not be read). Every status means the change
-reached the API server (wholly or in part): an approval that changed nothing ends the task FAILED instead
+was sent to the API server, wholly or in part, or may have been (a retried attempt that finds the approved result in
+place and sends nothing reports `partially_applied` with `unknown` operations; [section 7.7](#77-retries-and-done-by-someone-else));
+the status says whether it took effect. An approval refused before anything was sent ends the task FAILED instead
 ([section 7.5](#75-refused-at-apply-time)).
 
 ### 7.5 Refused at apply time
@@ -2359,13 +2402,14 @@ Approve as in 10.2 (the digest covers `sealed_operations` and `operations_digest
 ### 10.4 A refused confirmation
 
 The approving service signed a digest of a copy it had changed (or of another proposal). The confirmation is sent as in
-10.2. The call succeeds, and the task:
+10.2, with `return_immediately`. The call succeeds and answers `TASK_STATE_SUBMITTED`, as every confirmation does.
+The next read of the task (`GET /tasks/{id}`):
 
 ```json
 {
   "id": "7d2c...",
   "status": {"state": "TASK_STATE_INPUT_REQUIRED",
-             "message": {"role": "ROLE_AGENT", "parts": [{"text": "This confirmation was refused and nothing was changed: its approval token does not match the content of the proposal this agent published. This agent applies a change only with an approval signed by the approving service. The proposal is unchanged and still waiting: confirm it again with a valid confirmation, or ask again for a fresh proposal."}]}},
+             "message": {"role": "ROLE_AGENT", "parts": [{"text": "This confirmation was refused and nothing was changed: its approval token does not match the content of the proposal this agent published. This agent applies a change only with an approval signed by the approving service. The proposal is unchanged and still waiting for approval."}]}},
   "artifacts": [{"name": "pending_action", "...": "..."}]
 }
 ```
@@ -2402,3 +2446,30 @@ What the agent does not do, and why (every kubectl command is mapped in [K8S_CAP
 - **Secret values are never returned**, so nothing that needs one shown (reading Helm release values, copying a pod spec
   that holds a masked value) is offered.
 - **Nothing in Git**: the agent never commits; `persistence` says where the change belongs.
+
+## 12. Contract versions
+
+The agent card's `version` is the version of this contract: it is raised when what a caller sends or reads changes
+(action names, artifacts and their fields, task states, confirmation rules). A caller can compare it with the version it
+was built against and refuse to run, or warn, on a version it does not know. This document describes **0.2.0**.
+
+**0.2.0** (changes from 0.1.0; a caller built for 0.1.0 needs at least the first four):
+
+| Change | Sections |
+|---|---|
+| Actions renamed in kubectl word order, with no aliases: `scale_replicas` is `scale`, `restart_rollout` is `rollout_restart`. A proposal made under an old name cannot be confirmed after the upgrade. | [5.1](#51-every-action) |
+| Signed approvals: with approval keys configured (the default; the card's extension says so), every `confirm_pending_action` carries `approval_token`. | [3.4](#34-signed-approval-tokens), [3.5](#35-the-approval-digest) |
+| A confirmation that is not valid (wrong id, bad or missing token, writes switch off) leaves the task `TASK_STATE_INPUT_REQUIRED` on the same proposal with a fixed refusal text; it used to end the task `TASK_STATE_FAILED`. A valid confirmation is used once. | [2.7](#27-proposals-pause-confirm-decline), [3.6](#36-single-use), [3.9](#39-refusal-texts) |
+| Every Kubernetes operation can be proposed: new typed actions (rollout, CronJob, node, Flux, kubectl convenience and request-level actions) and `kube_operations`. Changes the agent used to refuse (StatefulSet and DaemonSet writes, image changes, rollbacks, ...) are now proposed, with their risks. | [5](#5-changes-typed-actions-and-generic-operations) |
+| New proposal fields: `targets`, `verbs`, `categories`, `reversible`, `touches_secrets`, `touches_agent_itself`, `operations_display` (with `executes`), `notes`, sealing fields. | [6](#6-what-every-proposal-carries) |
+| New artifact `resources` (full objects, logs, non-resource reads). | [4.5](#45-read_resources-full-reads) |
+| `action_result`: new `status` values `applied_unverified`, `partially_applied`, `job_failed`, `job_missing`, `node_gone`, `drain_incomplete`, `reconcile_failed`, `not_handled`, `no_ready_condition`, `suspended`, `object_missing`; sealed results have `operations[]` with a per-operation `outcome` and `applied` as counts ([7.3](#73-sealed-result-fields)), and `deployment` is null on sealed results. | [7](#7-results-action_result) |
+| Signed request tokens (`Authorization: Bearer`) beside `x-api-key`, per deployment. | [3.3](#33-signed-request-tokens) |
+
+**Reading a status a caller does not know.** Every `action_result.status`, known or not, means the change was or may
+have been sent to the API server, wholly or in part ([section 7.4](#74-status-values)); a confirmed change refused before
+anything was sent ends the task `TASK_STATE_FAILED` instead. So an unknown status is safe to report as "sent (or
+possibly sent); outcome: <status>", with the status message as the words for people. It is not safe to report it as
+"not applied". Future versions add statuses on the same rule.
+
+**0.1.0**: the contract before 0.2.0 (Deployment changes, `expand_pvc` and `set_startup_probe`; bare confirmations).
