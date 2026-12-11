@@ -457,6 +457,13 @@ async def test_exec_and_attach_run_over_a_bounded_stream(kube, monkeypatch):
     result = await kube_.attach("shop", "checkout-1", timeout_seconds=30)
     assert calls[-1][0] == "connect_get_namespaced_pod_attach" and "command" not in calls[-1][2]
     assert result["timed_out"] is True and hung.closed and hung.updates <= 2 and result["timeout_seconds"] == 30
+
+    # An attach's stdin is the container's own: written, never closed (the process would read end of input).
+    attached = _Stream([], never_ends=True)
+    streams.append(attached)
+    await kube_.attach("shop", "checkout-1", stdin="hello\n", timeout_seconds=30)
+    assert attached.stdin == ["hello\n"]
+    assert result["timed_out"] is True and hung.closed and hung.updates <= 2 and result["timeout_seconds"] == 30
     assert (await _capped(kube_, streams, 10_000))["timeout_seconds"] == client.MAX_STREAM_SECONDS
 
     with pytest.raises(ValueError):

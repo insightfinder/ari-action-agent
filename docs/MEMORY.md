@@ -7594,3 +7594,11 @@ changed a fixture. The nine, each rerun alone:
   retry wrote first) and 8 s on the rerun, which passed.
 Also verified: the new mcp-service API key authenticates (auth scenario). Not verified: cluster-scope scenarios, signed
 approvals, the three agent fixes live.
+
+Follow-up the same day, images 2612111054-test (3c0f645): read_diff and health_probe_kills passed live (the slowstart
+fixtures had been crash-looping for over 40 minutes; both kills named, e2e-slowstart's from an earlier run). attach now
+carried its stdin and was approved, but nothing came back: the client closed stdin (channel 0) after writing it, for
+attach as for exec, and the line had no newline, so the fixture's `while read line` loop read end of input and ended for
+good (later attaches got nothing; the pod was recreated). Fixed: stdin is closed only for an exec, never an attach (it is
+the container process's own stdin), and the operations format says a line ends with \n. Unit-tested
+(tests/test_k8s_client.py); not yet verified live.

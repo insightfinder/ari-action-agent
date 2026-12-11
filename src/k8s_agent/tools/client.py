@@ -737,11 +737,13 @@ class Kube:
         try:
             if stdin:
                 ws.write_stdin(stdin)
-                # End of input: a command that reads its stdin to the end (cat, sh) otherwise never finishes and
-                # is reported as timed out. Channel 0 is stdin; closing a channel needs the v5 protocol, which
-                # the helper only does when the server agreed to it.
+                # End of input for an exec: a command that reads its stdin to the end (cat, sh) otherwise never
+                # finishes and is reported as timed out. Channel 0 is stdin; closing a channel needs the v5
+                # protocol, which the helper only does when the server agreed to it. Never for an attach: that
+                # stdin belongs to the container's own process, which would read end of input and could stop
+                # reading for good (found on test: a shell loop reading lines ended, and later attaches got no echo).
                 close_stdin = getattr(ws, "close_channel", None)
-                if callable(close_stdin):
+                if mode == "exec" and callable(close_stdin):
                     close_stdin(0)
             while ws.is_open() and not truncated:
                 if time.monotonic() >= deadline:
