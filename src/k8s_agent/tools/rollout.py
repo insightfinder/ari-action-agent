@@ -154,6 +154,19 @@ def moved_away(dep: dict, target: dict) -> str | None:
     Deployment (a GitOps reconcile, a Helm upgrade, a person) can put its own value back while the
     rollout is watched; the rollout then never completes, and that is not "still in progress"."""
     kind = target.get("kind")
+    if kind == "paused":
+        if bool(dep.get("paused")) != bool(target.get("paused")):
+            return f"the Deployment is {'paused' if dep.get('paused') else 'not paused'} again"
+        return None
+    if kind == "images":
+        # An image change or a rollback: image automation or a Helm upgrade rolling forward puts its own image back.
+        current = {c.get("name"): c.get("image") for c in (dep.get("template") or {}).get("containers") or []}
+        for container, image in (target.get("images") or {}).items():
+            if container not in current:
+                return f"container {container} is no longer in the pod template"
+            if current.get(container) != image:
+                return f"container {container} runs image {current.get(container)} again, not the approved {image}"
+        return None
     if kind == "replicas":
         if dep.get("replicas") != target.get("replicas"):
             return f"spec.replicas is {dep.get('replicas')} again, not the approved {target.get('replicas')}"
@@ -268,9 +281,10 @@ async def wait_rollout(
     target: dict,
     applied_at: str,
     max_wait_seconds: float,
-    poll_seconds: float = POLL_SECONDS,
+    poll_seconds: float | None = None,
 ) -> dict:
     """Poll until `assess` is done or `max_wait_seconds` elapse."""
+    poll_seconds = POLL_SECONDS if poll_seconds is None else poll_seconds
     applied = _parse(applied_at)
     started = time.monotonic()
     stable_since: float | None = None
@@ -380,7 +394,7 @@ async def wait_resize(
     uid: str | None,
     max_wait_seconds: float,
     restarts_before: int | None = None,
-    poll_seconds: float = POLL_SECONDS,
+    poll_seconds: float | None = None,
 ) -> dict:
     """Poll one pod after an in-place resize until the kubelet reports the approved values as applied.
 
@@ -392,6 +406,7 @@ async def wait_resize(
     still reporting ready is never taken as the result. Infeasible ends the wait at once; Deferred
     (the node has the room only once other pods shrink or leave) is waited for until the window ends.
     """
+    poll_seconds = POLL_SECONDS if poll_seconds is None else poll_seconds
     started = time.monotonic()
     stable_since: float | None = None
     baseline = 0
@@ -487,6 +502,9 @@ def _pod_ready(pod: dict) -> bool:
 
 
 def desired_pods(view: dict) -> int:
+    """How many pods the workload's controller keeps: a DaemonSet's is one per eligible node (its status)."""
+    if view.get("kind") == "DaemonSet":
+        return (view.get("status") or {}).get("desired") or 0
     return view.get("replicas") or 0
 
 
@@ -509,7 +527,7 @@ async def wait_pod_replaced(
     workload: str,
     applied_at: str | None,
     max_wait_seconds: float,
-    poll_seconds: float = POLL_SECONDS,
+    poll_seconds: float | None = None,
 ) -> dict:
     """Poll after a pod was deleted until its controller has replaced it.
 
@@ -519,6 +537,7 @@ async def wait_pod_replaced(
     stay up without a restart for STABILITY_SECONDS. The workload's other pods are reported (`ready` of
     `desired`) but not waited for: one deleted pod does not mend a sibling that is itself failing.
     """
+    poll_seconds = POLL_SECONDS if poll_seconds is None else poll_seconds
     applied = _parse(applied_at)
     started = time.monotonic()
     stable_since: float | None = None
@@ -586,7 +605,7 @@ async def wait_pvc_expanded(
     uid: str,
     storage: str,
     max_wait_seconds: float,
-    poll_seconds: float = POLL_SECONDS,
+    poll_seconds: float | None = None,
 ) -> dict:
     """Poll after a PVC's size was raised until the volume reports it.
 
@@ -596,6 +615,7 @@ async def wait_pvc_expanded(
     the size is asked for and the volume grows on its own (a volume no pod mounts grows its filesystem when next
     mounted). The same PVC (uid) throughout, or `pvc_replaced`.
     """
+    poll_seconds = POLL_SECONDS if poll_seconds is None else poll_seconds
     target = quantities.memory_bytes(storage)
     started = time.monotonic()
     while True:
@@ -639,3 +659,361 @@ async def wait_pvc_expanded(
                 ),
             }
         await asyncio.sleep(poll_seconds)
+
+
+# ---------------------------------------------------------------- StatefulSets and DaemonSets
+
+
+def workload_rolled_out(view: dict) -> bool:
+    """A StatefulSet or DaemonSet has finished rolling out its current template, by its controller's own counts."""
+    status = view.get("status") or {}
+    if (view.get("observed_generation") or 0) < (view.get("generation") or 0):
+        return False
+    desired = desired_pods(view)
+    if view.get("kind") == "StatefulSet":
+        partition = (view.get("strategy") or {}).get("partition") or 0
+        updated_ok = (status.get("updated") or 0) >= max(desired - partition, 0)
+        revision_ok = partition > 0 or status.get("current_revision") == status.get("update_revision")
+        return updated_ok and revision_ok and (status.get("ready") or 0) == desired
+    return all((status.get(k) or 0) == desired for k in ("updated", "ready", "available"))
+
+
+def replicas_reached(view: dict, replicas: int) -> bool:
+    """A StatefulSet runs exactly `replicas` ready pods for its current spec. A scale is judged on the counts
+    alone, not on the template revision: a StatefulSet whose own rollout is pending (OnDelete, a partition, a stuck
+    update) scales all the same. `status.replicas` still counts a removed pod while it terminates."""
+    status = view.get("status") or {}
+    return (
+        (view.get("observed_generation") or 0) >= (view.get("generation") or 0)
+        and view.get("replicas") == replicas
+        and status.get("replicas") == replicas
+        and status.get("ready") == replicas
+    )
+
+
+def _statefulset_pace(view: dict, target: dict | None) -> str:
+    if view.get("kind") != "StatefulSet":
+        return ""
+    if (target or {}).get("kind") != "replicas":
+        return "; a StatefulSet replaces its pods one at a time"
+    if view.get("pod_management_policy") == "Parallel":
+        return ""
+    return "; a StatefulSet (OrderedReady) adds or removes its pods one at a time"
+
+
+async def wait_workload_rollout(
+    kind: str,
+    namespace: str,
+    name: str,
+    applied_at: str | None,
+    max_wait_seconds: float,
+    poll_seconds: float | None = None,
+    target: dict | None = None,
+) -> dict:
+    """Poll a StatefulSet or DaemonSet after a change until its controller reports it done, then watch the new pods
+    for STABILITY_SECONDS. A template change (a restart, an image, resources, a probe) is done at
+    `workload_rolled_out`; a `{"kind": "replicas", "replicas": n}` target (a StatefulSet scaled) at
+    `replicas_reached`. With a `target` whose approved value is put back while watched (`moved_away`), it ends
+    `reverted`. A StatefulSet replaces one pod at a time and waits for each to be ready, so a long one often ends
+    `in_progress`: not a failure."""
+    poll_seconds = POLL_SECONDS if poll_seconds is None else poll_seconds
+    applied = _parse(applied_at)
+    started = time.monotonic()
+    stable_since: float | None = None
+    baseline: dict = {}
+    while True:
+        view = await read.get_workload(kind, namespace, name)
+        moved = moved_away(view, target) if target else None
+        if moved:
+            return {
+                "done": True,
+                "status": "reverted",
+                "detail": (
+                    f"The change was applied, then undone: {moved}. Something that manages this {kind}, most "
+                    "likely a GitOps reconcile or a Helm upgrade, restored its own value."
+                ),
+                "waited_seconds": round(time.monotonic() - started),
+            }
+        pods = await read.list_pods(namespace, selector=view.get("label_selector") or view.get("selector") or None, active_only=True)
+        new = _new_pods([p for p in pods if governance.owned_by(p, kind, name)], applied)
+        elapsed = round(time.monotonic() - started)
+        counts = {"desired": desired_pods(view), **{k: (view.get("status") or {}).get(k) for k in ("updated", "ready")}}
+        base = {"replicas": counts, "waited_seconds": elapsed}
+        failing = _failing(new)
+        if failing:
+            return {**base, "done": True, "status": "new_pods_failing", "failing": failing[:10]}
+        scheduling = await _scheduling(namespace, _pending(new))
+        if scheduling and scheduling.get("stop_waiting"):
+            return {**base, "done": True, "status": "unschedulable", "scheduling": scheduling}
+        if stable_since is not None:
+            restarted = _restarted_since(baseline, new)
+            if restarted:
+                return {
+                    **base,
+                    "done": True,
+                    "status": "new_pods_failing",
+                    "failing": restarted[:10],
+                    "detail": f"new pods restarted within {round(time.monotonic() - stable_since)}s of becoming ready",
+                }
+        done = replicas_reached(view, target["replicas"]) if (target or {}).get("kind") == "replicas" else workload_rolled_out(view)
+        if done and (target or {}).get("kind") == "resources":
+            done = _resources_match(new or pods, target.get("container"), target.get("resources"))
+        if done:
+            if stable_since is None:
+                stable_since, baseline = time.monotonic(), _restart_counts(new)
+            observed = time.monotonic() - stable_since
+            if observed >= STABILITY_SECONDS:
+                return {**base, "done": True, "status": "succeeded", "stable_for_seconds": round(observed)}
+        else:
+            stable_since = None
+        if elapsed >= max_wait_seconds:
+            if scheduling and scheduling.get("cause") == "failed_scheduling":
+                return {**base, "done": True, "status": "unschedulable", "scheduling": scheduling}
+            return {
+                **base,
+                "done": True,
+                "status": "in_progress",
+                "note": (
+                    f"The change is applied but the {kind} had not finished rolling out when the wait window "
+                    f"({int(max_wait_seconds)}s) ended" + _statefulset_pace(view, target) + ". This is not a failure; check it again later."
+                ),
+            }
+        await asyncio.sleep(min(poll_seconds, max(1.0, max_wait_seconds - elapsed)))
+
+
+# ---------------------------------------------------------------- values nothing acknowledges
+
+
+async def wait_paused(
+    namespace: str,
+    name: str,
+    paused: bool,
+    max_wait_seconds: float,
+    poll_seconds: float | None = None,
+) -> dict:
+    """Poll after `spec.paused` was set until the Deployment controller has acted on it: it has observed the new
+    generation and its Progressing condition says `DeploymentPaused` (or, resumed, no longer does). A Deployment
+    whose rollout had already timed out keeps `ProgressDeadlineExceeded` through a pause (the controller never
+    overwrites it; seen on test, 2026-11-25), so that counts too. The value must then hold for STABILITY_SECONDS:
+    something that manages the Deployment may put its own back. A resume that has a template change to roll out
+    is verified by `wait_rollout` instead."""
+    poll_seconds = POLL_SECONDS if poll_seconds is None else poll_seconds
+    started = time.monotonic()
+    held_since: float | None = None
+    while True:
+        dep = await read.get_deployment(namespace, name)
+        elapsed = round(time.monotonic() - started)
+        progressing = next((c for c in dep.get("conditions") or [] if c.get("type") == "Progressing"), None) or {}
+        base = {"paused": bool(dep.get("paused")), "progressing_reason": progressing.get("reason"), "waited_seconds": elapsed}
+        if bool(dep.get("paused")) != paused:
+            return {
+                **base,
+                "done": True,
+                "status": "reverted",
+                "detail": (
+                    f"spec.paused was set to {str(paused).lower()}, then changed back. Something that manages this "
+                    "Deployment, a person or a GitOps reconcile, restored its own value."
+                ),
+            }
+        observed = (dep.get("observed_generation") or 0) >= (dep.get("generation") or 0)
+        reason = progressing.get("reason")
+        acted = observed and (reason in ("DeploymentPaused", "ProgressDeadlineExceeded", None) if paused else reason != "DeploymentPaused")
+        if acted:
+            held_since = held_since if held_since is not None else time.monotonic()
+            held = time.monotonic() - held_since
+            if held >= STABILITY_SECONDS:
+                return {**base, "done": True, "status": "succeeded", "stable_for_seconds": round(held)}
+        else:
+            held_since = None
+        if elapsed >= max_wait_seconds:
+            return {
+                **base,
+                "done": True,
+                "status": "in_progress",
+                "note": (
+                    f"spec.paused is {str(paused).lower()}, but when the wait window ({int(max_wait_seconds)}s) ended "
+                    "the Deployment controller had not reported it yet. This is not a failure; check again later."
+                ),
+            }
+        await asyncio.sleep(min(poll_seconds, max(1.0, max_wait_seconds - elapsed)))
+
+
+async def wait_cronjob_suspend(
+    namespace: str,
+    name: str,
+    suspend: bool,
+    max_wait_seconds: float,
+    poll_seconds: float | None = None,
+) -> dict:
+    """Poll after a CronJob's `spec.suspend` was set until it has held for STABILITY_SECONDS. No controller
+    acknowledges a suspend, so holding is the evidence: a GitOps reconcile or a person may put the old value back.
+    Jobs already running are reported (`active_jobs`); a suspend does not stop them. A resume may start a run at
+    once for a schedule missed while suspended; it shows here as an active Job."""
+    poll_seconds = POLL_SECONDS if poll_seconds is None else poll_seconds
+    started = time.monotonic()
+    while True:
+        cj = await read.get_workload("CronJob", namespace, name)
+        elapsed = round(time.monotonic() - started)
+        status = cj.get("status") or {}
+        base = {
+            "suspend": bool(cj.get("suspend")),
+            "active_jobs": status.get("active_jobs") or [],
+            "last_schedule_time": status.get("last_schedule_time"),
+            "waited_seconds": elapsed,
+        }
+        if bool(cj.get("suspend")) != suspend:
+            return {
+                **base,
+                "done": True,
+                "status": "reverted",
+                "detail": (
+                    f"spec.suspend was set to {str(suspend).lower()}, then changed back. Something that manages this "
+                    "CronJob, most likely a GitOps reconcile or a Helm upgrade, restored its own value."
+                ),
+            }
+        if elapsed >= min(STABILITY_SECONDS, max_wait_seconds):
+            return {**base, "done": True, "status": "succeeded", "stable_for_seconds": elapsed}
+        await asyncio.sleep(min(poll_seconds, max(1.0, STABILITY_SECONDS - elapsed)))
+
+
+async def wait_job(
+    namespace: str,
+    name: str,
+    uid: str | None,
+    max_wait_seconds: float,
+    poll_seconds: float | None = None,
+) -> dict:
+    """Poll after `create_job_from_cronjob` created Job `name` until it finishes. `succeeded`: its Complete condition.
+    `job_failed`: its Failed condition (backoffLimit or activeDeadlineSeconds reached). A pod of it failing to start
+    (CrashLoopBackOff, an image that cannot be pulled) is `new_pods_failing`, one that cannot be scheduled
+    `unschedulable`. Still running when the wait ends is `in_progress` with `started` (a pod of it ran): not a
+    failure, the run goes on without the agent. `job_missing`: the Job (that uid) is gone, deleted or pruned."""
+    poll_seconds = POLL_SECONDS if poll_seconds is None else poll_seconds
+    started = time.monotonic()
+    while True:
+        job = await read.get_job(namespace, name)
+        elapsed = round(time.monotonic() - started)
+        if job is None or (uid and job.get("uid") != uid):
+            return {
+                "done": True,
+                "status": "job_missing",
+                "job": name,
+                "waited_seconds": elapsed,
+                "detail": f"Job {namespace}/{name} " + ("no longer exists" if job is None else "was replaced (new uid)") + " while it was watched.",
+            }
+        status = job.get("status") or {}
+        conditions = {c.get("type"): c for c in job.get("conditions") or [] if c.get("status") == "True"}
+        base = {
+            "job": name,
+            "active": status.get("active"),
+            "succeeded": status.get("succeeded"),
+            "failed": status.get("failed"),
+            "start_time": status.get("start_time"),
+            "waited_seconds": elapsed,
+        }
+        if "Complete" in conditions or "SuccessCriteriaMet" in conditions:
+            return {**base, "done": True, "status": "succeeded", "completion_time": status.get("completion_time")}
+        if "Failed" in conditions or "FailureTarget" in conditions:
+            cond = conditions.get("Failed") or conditions.get("FailureTarget") or {}
+            return {**base, "done": True, "status": "job_failed", "detail": cluster_message(cond.get("message") or cond.get("reason"))}
+        pods = await read.list_pods(namespace, selector=f"job-name={name}")
+        failing = _failing(pods)
+        if failing:
+            return {**base, "done": True, "status": "new_pods_failing", "failing": failing[:10]}
+        scheduling = await _scheduling(namespace, _pending(pods))
+        if scheduling and scheduling.get("stop_waiting"):
+            return {**base, "done": True, "status": "unschedulable", "scheduling": scheduling}
+        if elapsed >= max_wait_seconds:
+            ran = bool(status.get("start_time")) and any(p.get("phase") in ("Running", "Succeeded", "Failed") for p in pods)
+            return {
+                **base,
+                "done": True,
+                "status": "in_progress",
+                "started": ran,
+                "note": (
+                    ("The Job started and was still running" if ran else "The Job was created but no pod of it had started")
+                    + f" when the wait window ({int(max_wait_seconds)}s) ended. This is not a failure; check the Job again later."
+                ),
+            }
+        await asyncio.sleep(min(poll_seconds, max(1.0, max_wait_seconds - elapsed)))
+
+
+# ---------------------------------------------------------------- nodes
+
+
+def _node_gone(node: dict | None, uid: str | None) -> bool:
+    return node is None or bool(uid and node.get("uid") != uid)
+
+
+async def wait_node_schedulable(
+    node: str,
+    uid: str | None,
+    unschedulable: bool,
+    max_wait_seconds: float,
+    poll_seconds: float | None = None,
+) -> dict:
+    """Poll after a cordon or uncordon until `spec.unschedulable` has held for STABILITY_SECONDS (nothing
+    acknowledges it). A node removed meanwhile (Cluster Autoscaler, a spot interruption) is `node_gone`."""
+    poll_seconds = POLL_SECONDS if poll_seconds is None else poll_seconds
+    started = time.monotonic()
+    while True:
+        view = await read.get_node_state(node)
+        elapsed = round(time.monotonic() - started)
+        if _node_gone(view, uid):
+            return {"done": True, "status": "node_gone", "node": node, "waited_seconds": elapsed,
+                    "detail": f"Node {node} was removed (or replaced) while watched."}
+        base = {"node": node, "unschedulable": bool(view.get("unschedulable")), "ready": view.get("ready"), "waited_seconds": elapsed}
+        if bool(view.get("unschedulable")) != unschedulable:
+            return {**base, "done": True, "status": "reverted",
+                    "detail": f"spec.unschedulable was set to {str(unschedulable).lower()}, then changed back by something else."}
+        if elapsed >= min(STABILITY_SECONDS, max_wait_seconds):
+            return {**base, "done": True, "status": "succeeded", "stable_for_seconds": elapsed}
+        await asyncio.sleep(min(poll_seconds, max(1.0, STABILITY_SECONDS - elapsed)))
+
+
+async def wait_drain(
+    node: str,
+    uid: str | None,
+    max_wait_seconds: float,
+    poll_seconds: float | None = None,
+) -> dict:
+    """Poll after a drain until no pod it evicts is left on the node (DaemonSet and mirror pods stay), read live.
+    Evicted pods take their termination grace period to go, so only those (already deleting) are waited for: a pod
+    still running and not deleting was not evicted (a budget held it to the end, or the eviction failed), and this
+    read-only check never evicts, so it ends `drain_incomplete` at once. The node uncordoned meanwhile is
+    `reverted`; removed meanwhile (Cluster Autoscaler takes empty nodes) is `node_gone`. `succeeded` means the
+    node is empty of them, not that their replacements already run elsewhere."""
+    poll_seconds = POLL_SECONDS if poll_seconds is None else poll_seconds
+    started = time.monotonic()
+    while True:
+        view = await read.get_node_state(node)
+        elapsed = round(time.monotonic() - started)
+        if _node_gone(view, uid):
+            return {"done": True, "status": "node_gone", "node": node, "waited_seconds": elapsed,
+                    "detail": f"Node {node} was removed (or replaced) while watched; nothing of the drain is left to check there."}
+        if not view.get("unschedulable"):
+            return {"done": True, "status": "reverted", "node": node, "waited_seconds": elapsed,
+                    "detail": "The node was uncordoned while the drain was watched: new pods may land on it again."}
+        on_node = await read.list_node_pods(node)
+        left = governance.drain_plan(on_node)["evict"]
+        terminating = [p for p in on_node if p.get("deleting") and p.get("owner_kind") != "DaemonSet"]
+        base = {"node": node, "waited_seconds": elapsed, "remaining": sorted(f"{p['namespace']}/{p['name']}" for p in left)[:30],
+                "terminating": len(terminating)}
+        if left:
+            return {
+                **base,
+                "done": True,
+                "status": "drain_incomplete",
+                "note": "Pods a disruption budget held back (or that could not be evicted) remain on the node; it stays "
+                "cordoned. Nothing was forced.",
+            }
+        if not terminating:
+            return {**base, "done": True, "status": "succeeded"}
+        if elapsed >= max_wait_seconds:
+            return {
+                **base,
+                "done": True,
+                "status": "in_progress",
+                "note": "Every pod was evicted; some were still shutting down when the wait window ended. This is not a failure.",
+            }
+        await asyncio.sleep(min(poll_seconds, max(1.0, max_wait_seconds - elapsed)))

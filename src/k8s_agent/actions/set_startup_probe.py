@@ -1,22 +1,25 @@
-"""`set_startup_probe`: give one container of a Deployment more time to start (II-25740, 2026-11-27, user decision).
+"""`set_startup_probe`: give one container of a Deployment, StatefulSet or DaemonSet more time to start (a
+StatefulSet's or DaemonSet's change is bound to its uid and verified by `rollout.wait_workload_rollout`).
 
 A container whose start takes longer than its probes allow (an index rebuild, a Java service's warm-up) is
 restarted by the kubelet before it is up, forever. A startup probe holds the liveness and readiness probes off
 until it passes once, so the fix is a startup probe with enough time; after the start nothing changes.
 
-- A container without a startup probe gets one whose check is a copy of its liveness probe's. Without a liveness
-  probe it is refused: no probe restarts it while it starts (a readiness probe does not), so more time changes
-  nothing, and this agent never makes up a check (user decision, 2026-11-27: not the readiness check either). The
-  check is copied from the live Deployment when the change runs (`build_operations`), never carried in the
-  proposal (an exec command can hold a password); the proposal holds its fingerprint, and the copy is refused
-  when the check changed since.
-- A container with a startup probe gets a larger failureThreshold (and periodSeconds when the request states
-  one). Its check is left as it is.
-- Only ever more time: the result must allow longer than the container is allowed now (its startup probe, or,
-  without one, its liveness probe), at most `MAX_STARTUP_SECONDS`.
-- The time comes from the request's own words: a duration ("10 minutes", "600s", "10分钟"), or failureThreshold
-  and/or periodSeconds. Liveness and readiness probes are never changed: loosening them affects the running
-  service (a hung pod restarted later, a broken pod serving longer).
+- A container without a startup probe gets one whose check is a copy of its liveness probe's. A container with
+  neither is refused: nothing restarts it while it
+  starts today, so a startup probe cannot give it more time; it only adds a way to be restarted (a readiness copy
+  would also restart it whenever a dependency is down during the start). The refusal is "ineffective", not a
+  safety rule: a startup probe the request spells out is a generic operation. The check is copied from the live Deployment when the change runs (`build_operations`), never
+  carried in the proposal (an exec command can hold a password); the proposal holds its fingerprint, and the copy
+  is refused when the check changed since.
+- A container with a startup probe gets the failureThreshold (and periodSeconds when the request states one) it
+  asks for. Its check is left as it is.
+- The result is applied as asked. A start time shorter than the container is allowed now (its startup probe, or,
+  without one, its liveness probe) is a `high` risk (a container that needs longer is restarted before it is
+  up), and so is one longer than `LONG_STARTUP_SECONDS` (a container that hangs while starting is restarted
+  only after that long). Refused only when the startup probe already holds those values.
+- The time comes from the request's own words: a duration ("10 minutes", "600s"), or failureThreshold and/or
+  periodSeconds. Liveness and readiness probes are never changed here.
 """
 
 import math
@@ -24,14 +27,13 @@ import math
 from common.capabilities_base import StepRefused
 
 from ..stepkit import refusal
-from ..tools import ownership, policy, views
+from ..tools import governance, ownership, policy, views
 from .base import DeploymentAction, Operation, extracted_int, with_uid
-from .restart_rollout import rollout_blocked, rollout_effects
+from .rollout_restart import rollout_blocked, rollout_effects
 from .set_resources import pick_container
 
-# The longest start a proposal allows: past it a container that hangs while starting is restarted only after
-# that long. Never configurable here; a longer one is set where the workload is defined.
-MAX_STARTUP_SECONDS = 3600  # one hour (user decision, 2026-11-27)
+# A start time past this is a `high` risk: a container that hangs while starting is restarted only after that long.
+LONG_STARTUP_SECONDS = 3600
 _PATH = ["f:spec", "f:template", "f:spec", "f:containers"]
 
 
@@ -48,15 +50,25 @@ def _fmt(seconds: int) -> str:
     return f"{seconds}s"
 
 
+def _kind(action: dict) -> str:
+    return action.get("workload_kind") or "Deployment"
+
+
+def _name(action: dict) -> str | None:
+    return action.get("workload") or action.get("deployment")
+
+
 def _probes_of(container: dict) -> dict:
     return {kind: container.get(f"{kind}_probe") for kind in ("startup", "liveness", "readiness")}
 
 
 class SetStartupProbe(DeploymentAction):
     name = "set_startup_probe"
+    workload_kinds = governance.WORKLOAD_KINDS
+    target_kinds = governance.WORKLOAD_KINDS
     prompt_line = (
-        "give one container more time to start: add a startup probe (copying its liveness check) or give its "
-        "existing startup probe more time. Only when the request asks about the startup probe or how long the "
+        "change how long one container may take to start: add a startup probe (copying its liveness check) or "
+        "change the time its existing startup probe allows. Only when the request asks about the startup probe or how long the "
         "container may take to start. Report `startup_time_quote` (the verbatim words stating how long it may take "
         "to start, with their unit), or `failure_threshold` / `period_seconds` with their quotes."
     )
@@ -69,10 +81,23 @@ class SetStartupProbe(DeploymentAction):
     def accepts(self, prompt):
         return policy.asks_startup_change(prompt)
 
+    async def load_state(self, ctx, target):
+        if target["kind"] == "Deployment":
+            return await super().load_state(ctx, target)
+        return {"workload": await ctx.tool("get_workload")(target["kind"], target["namespace"], target["name"])}
+
+    def target(self, action):
+        return {"kind": _kind(action), "namespace": action.get("namespace"), "name": _name(action)}
+
+    def changed_object(self, action, state):
+        w = state["workload"]
+        return {"labels": w.get("labels") or {}, "annotations": w.get("annotations") or {}}
+
     # ------------------------------------------------------------ plan
 
     def plan(self, ctx, state, change, env):
-        dep = state["deployment"]
+        dep = state["workload"]
+        kind = dep.get("kind") or "Deployment"
         containers = {c["name"]: c for c in dep["template"]["containers"]}
         name, refused = pick_container(change, containers)
         if refused:
@@ -84,13 +109,13 @@ class SetStartupProbe(DeploymentAction):
         startup = probes["startup"]
         source = None if startup else ("liveness" if probes["liveness"] else None)
         if not startup and source is None:
-            # No startup or liveness probe: nothing restarts it while it starts (a readiness probe only marks it not
-            # ready). A startup probe would add restarts it does not have, and copying the readiness check would
-            # restart a container that is only slow to be ready (user decision, 2026-11-27).
+            # Ineffective, not unsafe: nothing restarts it while it starts today.
             return None, refusal(
-                f"Container {name} of Deployment {dep['namespace']}/{dep['name']} has no liveness or startup probe: no "
-                "probe restarts it while it starts, so more time to start would change nothing, and this agent never makes up "
-                "a check for a new probe. Nothing was proposed."
+                f"Container {name} of {kind} {dep['namespace']}/{dep['name']} has no liveness or startup probe: "
+                "nothing restarts it while it starts today, so it already has all the time it needs, and a startup probe "
+                "would only add a way for it to be restarted (a copy of its readiness check would restart it whenever "
+                "a dependency is down while it starts). Nothing was proposed. To add a startup probe anyway, ask for "
+                "it with its check spelled out (it is then proposed as a generic operation)."
             )
         if source and not probes[source].get("handler"):
             return None, refusal(f"The {source} probe of container {name} has no check to copy. Nothing was proposed.")
@@ -105,31 +130,44 @@ class SetStartupProbe(DeploymentAction):
         if refused:
             return None, refused
         new_allowance = (startup or {}).get("initial_delay_seconds", 0) * bool(startup) + threshold * period
-        # What restarts it while starting today: its startup probe, or without one its liveness probe.
+        # What restarts it while starting today: its startup probe, or without one its liveness probe (None: nothing).
         now = allowance(startup) if startup else allowance(probes["liveness"])
-        if new_allowance > MAX_STARTUP_SECONDS:
+        if startup and threshold == startup["failure_threshold"] and period == startup["period_seconds"]:
             return None, refusal(
-                f"That would let container {name} take {_fmt(new_allowance)} to start, more than this agent sets "
-                f"({_fmt(MAX_STARTUP_SECONDS)}): a container that hangs while starting would be restarted only after "
-                "that long. Nothing was proposed."
+                f"Container {name} already has a startup probe with failureThreshold {startup['failure_threshold']} x "
+                f"periodSeconds {startup['period_seconds']}"
+                f"{', initialDelaySeconds ' + str(startup['initial_delay_seconds']) if startup['initial_delay_seconds'] else ''}"
+                f" ({_fmt(now)}); nothing to change."
             )
-        if startup and (threshold < startup["failure_threshold"] or (now is not None and new_allowance <= now)):
-            return None, refusal(
-                f"Container {name} already has a startup probe allowing {_fmt(now)} "
-                f"(failureThreshold {startup['failure_threshold']} x periodSeconds {startup['period_seconds']}"
-                f"{', initialDelaySeconds ' + str(startup['initial_delay_seconds']) if startup['initial_delay_seconds'] else ''}). "
-                "This agent only gives a container more time to start, never less. Nothing was proposed."
+        now_text = _fmt(now) if now is not None else "never: no probe restarts it while it starts"
+        guardrail_risks = []
+        if new_allowance > LONG_STARTUP_SECONDS:
+            guardrail_risks.append(
+                {
+                    "level": "high",
+                    "message": (
+                        f"This lets container {name} take {_fmt(new_allowance)} to start (over {_fmt(LONG_STARTUP_SECONDS)}): "
+                        "a container that hangs while starting is restarted only after that long."
+                    ),
+                }
             )
-        if not startup and now is not None and new_allowance <= now:
-            return None, refusal(
-                f"Its liveness probe already lets container {name} run {_fmt(now)} before restarting it; a startup probe "
-                f"allowing {_fmt(new_allowance)} would not give it more time. Ask for longer. Nothing was proposed."
+        if now is not None and new_allowance < now:
+            guardrail_risks.append(
+                {
+                    "level": "high",
+                    "message": (
+                        f"This shortens the time container {name} may take to start from {_fmt(now)} to {_fmt(new_allowance)}"
+                        + ("" if startup else " (what its liveness probe allows now)")
+                        + ": a container that needs longer than that is restarted before it is up, again and again."
+                    ),
+                }
             )
 
         action = {
             "action": "set_startup_probe",
             "namespace": dep["namespace"],
-            "deployment": dep["name"],
+            "deployment": dep["name"] if kind == "Deployment" else None,
+            **({} if kind == "Deployment" else {"workload_kind": kind, "workload": dep["name"]}),
             "container": name,
             "failure_threshold": threshold,
             "period_seconds": period,
@@ -146,17 +184,18 @@ class SetStartupProbe(DeploymentAction):
         after_text = f"failureThreshold {threshold} x periodSeconds {period} ({_fmt(new_allowance)})"
         after = {"startupProbe": after_text if startup else f"{probes[source]['handler']} check copied from the {source} probe, {after_text}"}
         risks, notes = rollout_effects(dep)
+        risks.extend(guardrail_risks)
         risks.append(
             {
                 "level": "info",
                 "message": (
                     f"While starting, container {name} is restarted only after {_fmt(new_allowance)} without passing the "
-                    f"check (now: {_fmt(now)}); after it starts, its liveness and readiness probes work as before."
+                    f"check (now: {now_text}); after it starts, its liveness and readiness probes work as before."
                 ),
             }
         )
         deadline = dep.get("progress_deadline_seconds") or 600
-        if new_allowance > deadline:
+        if kind == "Deployment" and new_allowance > deadline:
             risks.append(
                 {
                     "level": "medium",
@@ -169,7 +208,7 @@ class SetStartupProbe(DeploymentAction):
             )
         rendered = [
             {
-                "object": f"Deployment {dep['namespace']}/{dep['name']} container {name}",
+                "object": f"{kind} {dep['namespace']}/{dep['name']} container {name}",
                 "field": f"startupProbe.{field}",
                 "from": str((startup or {}).get(key)) if startup else None,
                 "to": str(value),
@@ -181,7 +220,7 @@ class SetStartupProbe(DeploymentAction):
             rendered.insert(
                 0,
                 {
-                    "object": f"Deployment {dep['namespace']}/{dep['name']} container {name}",
+                    "object": f"{kind} {dep['namespace']}/{dep['name']} container {name}",
                     "field": "startupProbe",
                     "from": None,
                     "to": f"the same check as its {source}Probe",
@@ -195,13 +234,13 @@ class SetStartupProbe(DeploymentAction):
             "high_replicas": False,
             "new_pods": 0,
             "rolls_pods": True,
-            "roll_message": "Changing a probe triggers a rolling restart of every pod of this Deployment.",
+            "roll_message": f"Changing a probe triggers a rolling restart of every pod of this {kind}.",
             "risks": risks,
             "notes": notes,
-            "changed_object": {"kind": "Deployment", "name": dep["name"], "labels": dep["labels"], "annotations": dep["annotations"]},
+            "changed_object": {"kind": kind, "name": dep["name"], "labels": dep.get("labels") or {}, "annotations": dep.get("annotations") or {}},
             "rendered_changes": rendered,
             "action_name": (
-                f"{'Set' if startup else 'Add'} startupProbe on {dep['namespace']}/{dep['name']} ({name}): "
+                f"{'Set' if startup else 'Add'} startupProbe on {'' if kind == 'Deployment' else kind + ' '}{dep['namespace']}/{dep['name']} ({name}): "
                 f"up to {_fmt(new_allowance)} to start"
             ),
         }
@@ -265,7 +304,7 @@ class SetStartupProbe(DeploymentAction):
         probe = {"failureThreshold": int(action["failure_threshold"]), "periodSeconds": int(action["period_seconds"])}
         source = action.get("copy_check_from")
         if source:
-            raw = await kube.get("Deployment", action["deployment"], action.get("namespace"))
+            raw = await kube.get(_kind(action), _name(action), action.get("namespace"))
             containers = ((((raw.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers")) or []
             container = next((c for c in containers if c.get("name") == action["container"]), None)
             copied = (container or {}).get(source)
@@ -280,13 +319,13 @@ class SetStartupProbe(DeploymentAction):
         return [
             Operation(
                 verb="patch",
-                kind="Deployment",
-                resource="Deployment",
-                name=action["deployment"],
+                kind=_kind(action),
+                resource=_kind(action),
+                name=_name(action),
                 namespace=action.get("namespace"),
                 body=with_uid(
                     {"spec": {"template": {"spec": {"containers": [{"name": action["container"], "startupProbe": probe}]}}}},
-                    action.get("deployment_uid"),
+                    action.get("deployment_uid") or action.get("uid"),
                 ),
                 patch_type="strategic",
             )
@@ -299,36 +338,44 @@ class SetStartupProbe(DeploymentAction):
         return {**super().summarize(op, raw, action), "container": action.get("container"), "startup_probe": probe}
 
     def patch_action(self, proposal):
-        return {
+        action = {
             **{k: proposal.get(k) for k in ("action", "namespace", "deployment", "container", "copy_check_from", "check_digest", "timeout_seconds")},
             "failure_threshold": int(proposal["failure_threshold"]),
             "period_seconds": int(proposal["period_seconds"]),
             "deployment_uid": (proposal.get("snapshot") or {}).get("deployment_uid"),
         }
+        if _kind(proposal) != "Deployment":
+            action.update(workload_kind=_kind(proposal), workload=proposal.get("workload"), uid=(proposal.get("snapshot") or {}).get("uid"))
+        return action
 
     # ------------------------------------------------------------ approval-time checks
 
     def snapshot(self, state):
-        snap = super().snapshot(state)
-        dep = state["deployment"]
+        dep = state["workload"]
+        snap = super().snapshot(state) if (dep.get("kind") or "Deployment") == "Deployment" else {"uid": dep.get("uid")}
         snap["container_probes"] = {c["name"]: _probes_of(c) for c in dep["template"]["containers"]}
         return snap
 
     def drift(self, proposal, state):
-        changes = super().drift(proposal, state)
+        w = state["workload"]
+        if (w.get("kind") or "Deployment") == "Deployment":
+            changes = super().drift(proposal, state)
+        else:
+            uid = proposal["snapshot"].get("uid")
+            changes = [f"{w['kind']} {w['name']} was deleted and created again (new uid)"] if uid and w.get("uid") != uid else []
         container = proposal.get("container")
-        now = next((_probes_of(c) for c in state["deployment"]["template"]["containers"] if c["name"] == container), None)
+        now = next((_probes_of(c) for c in w["template"]["containers"] if c["name"] == container), None)
         then = (proposal["snapshot"].get("container_probes") or {}).get(container)
         if now is None:
             changes.append(f"container {container} is no longer in the pod template")
         elif _comparable(now) != _comparable(then):
             changes.append(f"container {container} probes changed since the proposal")
-        if state["deployment"].get("paused"):
+        if w.get("paused"):
             changes.append("the Deployment is paused now")
         return changes
 
     def at_target(self, action, state):
-        container = next((c for c in state["deployment"]["template"]["containers"] if c["name"] == action["container"]), None)
+        container = next((c for c in state["workload"]["template"]["containers"] if c["name"] == action["container"]), None)
         startup = (container or {}).get("startup_probe")
         if not startup:
             return False
@@ -343,7 +390,7 @@ class SetStartupProbe(DeploymentAction):
             for field, key in (("failureThreshold", "failure_threshold"), ("periodSeconds", "period_seconds"))
             if then.get(key) != int(action[key])
         ]
-        return {"kind": "Deployment", "namespace": action.get("namespace"), "name": action["deployment"], "paths": paths}
+        return {"kind": _kind(action), "namespace": action.get("namespace"), "name": _name(action), "paths": paths}
 
     def verify_target(self, action):
         return {
@@ -352,6 +399,13 @@ class SetStartupProbe(DeploymentAction):
             "failure_threshold": int(action["failure_threshold"]),
             "period_seconds": int(action["period_seconds"]),
         }
+
+    async def verify(self, ctx, action, proposal, before, applied_at, max_wait):
+        if _kind(action) == "Deployment":
+            return await super().verify(ctx, action, proposal, before, applied_at, max_wait)
+        return await ctx.tool("wait_workload_rollout")(
+            _kind(action), action["namespace"], _name(action), applied_at, max_wait, target=self.verify_target(action)
+        )
 
     def base_tier(self, facts):
         return "medium"  # every probe change restarts pods

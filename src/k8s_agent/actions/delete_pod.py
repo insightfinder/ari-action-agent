@@ -1,12 +1,17 @@
-"""`delete_pod`: delete ONE pod of a Deployment, so its controller replaces it from the unchanged template (a
-stuck or misbehaving pod). The only delete this agent makes.
+"""`delete_pod`: delete ONE pod of a Deployment, StatefulSet or DaemonSet, so its controller replaces it from the
+unchanged template (a stuck or misbehaving pod). The typed delete this agent makes; a pod no workload owns (a bare
+pod, a Job's pod, a static pod's mirror) is deleted through a generic operation.
 
 - Proposed only when the request itself asks for a pod to be deleted (`policy.asks_delete_pod`) and names the
   pod exactly; there is no "the only pod" shortcut, as there is for an in-place resize.
-- Only a Deployment's pod (through its ReplicaSet). A StatefulSet's or DaemonSet's pod, a bare pod, a Job's pod
-  or a static (mirror) pod is refused: nothing that could break a product environment (2026-11-26).
-- Refused when no other pod of the Deployment is ready, at proposal and again at approval: the Deployment would
-  serve nothing until the replacement is ready.
+- Only a workload's pod: a Deployment's (through its ReplicaSet, confirmed by the ReplicaSet's controller), a
+  StatefulSet's or a DaemonSet's. A bare pod, a Job's pod or a static
+  (mirror) pod is refused here, not for being unsafe: nothing would replace it, and a generic operation deletes it.
+- A StatefulSet's pod comes back under the same name with the same PersistentVolumeClaims, and a clustered
+  application is a member short until it rejoins (`high`); a DaemonSet's pod leaves its node without that agent
+  until it is recreated there (`high`).
+- Deleting the only ready pod of the Deployment is a `critical` risk (it serves nothing until the replacement is
+  ready), not a refusal. It is not re-checked at approval.
 - The delete carries a uid precondition, so it removes exactly the approved pod, not a later one.
 - A pod already gone or terminating when the approval arrives was deleted by someone else (or evicted): refused,
   never reported as this agent's delete (apply_approved_change, first attempt). A failure before the DELETE is
@@ -26,10 +31,12 @@ from .base import ActionSpec, Operation
 
 class DeletePod(ActionSpec):
     name = "delete_pod"
-    workload_kinds = ("Deployment",)
+    workload_kinds = governance.WORKLOAD_KINDS
     target_kinds = ("Pod",)
     # A gone pod records nobody: a retry could not tell this agent's delete from someone else's.
     retry_before_write = False
+    verbs = ("delete",)
+    reversible = False
     prompt_line = (
         "delete ONE pod so its controller replaces it — also what restarting one named pod means. Only when the "
         "request asks for a pod to be deleted or restarted; report the pod name exactly as written in the request."
@@ -68,7 +75,16 @@ class DeletePod(ActionSpec):
             # The ReplicaSet's own controller, not its name, says whose pod it is.
             confirmed, held_by = await governance.confirmed_deployment_of(ctx, pod)
             owner = ("Deployment", confirmed) if confirmed else None
-        workload = await ctx.tool("get_workload")(owner[0], target["namespace"], owner[1]) if owner else None
+        workload = None
+        if owner:
+            try:
+                workload = await ctx.tool("get_workload")(owner[0], target["namespace"], owner[1])
+            except RuntimeError as exc:
+                # An owner that does not exist (the pod was taken over, or its workload deleted) is a fact about the
+                # pod, not a failed read.
+                if "HTTP 404" not in str(exc):
+                    raise
+                held_by = f"{owner[0]} {owner[1]}, which does not exist"
         siblings = []
         if workload:
             pods = await ctx.tool("list_pods")(target["namespace"], workload.get("label_selector") or workload.get("selector") or None, True)
@@ -93,23 +109,43 @@ class DeletePod(ActionSpec):
         ref = f"pod {pod['namespace']}/{pod['name']}"
         if pod.get("deleting"):
             return None, refusal(f"{ref} is already being deleted.")
-        if w is None or w.get("kind") != "Deployment":
+        if w is None or w.get("kind") not in governance.WORKLOAD_KINDS:
             return None, refusal(
-                f"{ref} is not a Deployment's pod (owner: {state.get('held_by') or pod.get('owner_kind') or 'none'}); this agent deletes only "
-                "pods a Deployment recreates."
+                f"{ref} is not a Deployment's, StatefulSet's or DaemonSet's pod (owner: {state.get('held_by') or pod.get('owner_kind') or 'none'}); "
+                "nothing would replace it, so the typed delete_pod action does not take it, and a generic operation deletes "
+                "it. Nothing was proposed."
             )
         kind, wref = w["kind"], f"{w['kind']} {w['namespace']}/{w['name']}"
-        if not _ready_others(pod["name"], state.get("siblings") or []):
-            return None, refusal(
-                f"No other pod of {wref} is ready, so deleting {ref} would leave it serving nothing until the "
-                "replacement is ready. Nothing was proposed."
-            )
         risks: list[dict] = []
+        if kind == "StatefulSet":
+            risks.append(
+                {
+                    "level": "high",
+                    "message": f"{wref} recreates {pod['name']} under the same name with the same PersistentVolumeClaims. A "
+                    "clustered application (a database, a broker, a quorum service) is a member short until it rejoins, "
+                    "which cannot be checked from here.",
+                }
+            )
+        elif kind == "DaemonSet":
+            risks.append(
+                {
+                    "level": "high",
+                    "message": f"Node {pod.get('node_name')} runs without {wref}'s pod (a node-level agent) until it is "
+                    "recreated there.",
+                }
+            )
+        if kind != "DaemonSet" and not _ready_others(pod["name"], state.get("siblings") or []):
+            risks.append(
+                {
+                    "level": "critical",
+                    "message": f"No other pod of {wref} is ready: deleting {ref} leaves it serving nothing until the replacement is ready.",
+                }
+            )
         notes = [f"{wref} recreates the pod from its unchanged template."]
         action = {
             "action": "delete_pod",
             "namespace": pod["namespace"],
-            "deployment": w["name"],
+            "deployment": w["name"] if kind == "Deployment" else None,
             "workload_kind": kind,
             "workload": w["name"],
             "pod": pod["name"],
@@ -167,13 +203,13 @@ class DeletePod(ActionSpec):
             return [f"pod {name} was already replaced (new uid)"]
         if pod.get("deleting"):
             return [f"pod {name} is already being deleted"]
-        # A proposal made before only Deployment pods were deleted (2026-11-26) may name another kind's pod.
-        owner = (state.get("workload") or {}).get("kind")
-        if owner != "Deployment" or (proposal.get("workload_kind") or "Deployment") != "Deployment":
-            held_by = state.get("held_by") or (f"a {owner} pod" if owner else "a bare pod")
-            return [f"pod {name} is not a Deployment's pod ({held_by}); this agent deletes only a Deployment's pods"]
-        if not _ready_others(name, state.get("siblings") or []):
-            return [f"no other pod of {proposal.get('workload')} is ready now"]
+        # Owned by the workload the approver saw; one that is not any more (a proposal can be hours old) is not the
+        # pod that was approved.
+        w = state.get("workload") or {}
+        then = (proposal.get("workload_kind") or "Deployment", proposal.get("workload") or proposal.get("deployment"))
+        if (w.get("kind"), w.get("name")) != then:
+            held_by = state.get("held_by") or (f"{w.get('kind')} {w.get('name')}" if w else "no workload")
+            return [f"pod {name} is no longer a pod of {then[0]} {then[1]} (now: {held_by})"]
         return []
 
     def at_target(self, action, state):

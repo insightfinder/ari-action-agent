@@ -174,6 +174,9 @@ async def run(ctx: StepContext) -> dict:
         getattr(meta, "prompt_redacted_fields", ()),
     )
     fact = execution_fact(meta, step_results)
+    prompt_view = getattr(meta, "prompt_view", None)
+    if prompt_view is not None:
+        step_results = prompt_view(step_results)
 
     user_prompt = (
         f"User's message: {ctx.prompt}\n\n"

@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 from common.capabilities_base import StepContext
 
-from ..stepkit import cluster_message, finish, options, resolved_target, untrusted_block
+from ..stepkit import cluster_message, finish, options, resolved_target, untrusted_block, scrubbed_errors
 from ..tools import capacity, event_context, governance, health_rules, policy, quantities
 
 _FINDINGS_LIMIT = {"deployment": 40, "workload": 40, "node": 40, "namespace": 40, "cluster": 30}
@@ -207,7 +207,7 @@ def _flagged_keys(findings: list[dict], pods: list[dict]) -> set[tuple[str, str]
     return keys
 
 
-# An OOM-killed container's suggested memory limit: this many times its current limit (user decision, 2026-11-27).
+# An OOM-killed container's suggested memory limit: this many times its current limit.
 # The peak it needed is not on record (metrics-server samples before the kill, and a crash loop leaves few), so
 # this is a first step, capped by what the largest eligible node can give; still killed, raise it again.
 OOM_LIMIT_FACTOR = 2
@@ -287,6 +287,7 @@ async def _oom_suggestions(ctx: StepContext, findings: list[dict], pods: list[di
         made[key] = finding["suggestion"] = suggestion
 
 
+@scrubbed_errors
 async def run(ctx: StepContext) -> dict:
     found = ctx.results.get("find_workload")
     if found is not None and not found.get("resolution"):

@@ -10,37 +10,95 @@ and never blocks the Temporal worker's event loop.
 There is no kubeconfig fallback and no credential in any request. The
 agent only ever runs inside the cluster it manages, with
 `automountServiceAccountToken: true` on its worker; its authority is
-exactly the RBAC bound to that ServiceAccount (see
-docs/examples/k8s-rbac.yaml). The token is read by the client from the
-projected volume and is never logged, returned or copied anywhere.
+exactly the RBAC bound to that ServiceAccount. The token is read by the
+client from the projected volume and is never logged, returned or copied
+anywhere.
 
 Everything else in this package talks to the cluster only through
-`Kube` below, by kind name, and only ever sees plain camelCase dicts (the
-API's own JSON shape) — which is also what the tests' fake implements.
-A kind name resolves to its REST path through `catalog.py`, so there is no
-per-kind dispatch table here: one generic request path serves every kind,
-subresource (`scale`, `resize`) and verb.
+`Kube` below and only ever sees plain camelCase dicts (the API's own JSON
+shape) — which is also what the tests' fake implements. One generic
+request path serves every kind, subresource and verb.
+
+Two families of methods, and which one a caller uses decides what it may
+do with the answer:
+
+- The sanitized verbs (`get_clean`, `list_clean`, `watch`, `create`, `update`,
+`patch_clean`, `delete_clean`, `delete_collection`, `pod_logs`, `exec`, `attach`,
+`proxy`, `raw_get`) serve any kind API discovery knows. Every
+  answer leaves through ONE function, `clean()`: managedFields and the
+  kubectl last-applied annotation are dropped, a Secret's values and a
+  TokenRequest's token are masked, everything else is scrubbed, and text
+  (logs, exec/attach/proxy output) is scrubbed and fenced as untrusted.
+  There is no argument that turns this off. Whatever is shown to a person
+  or a model, stored in an artifact or written to a log comes from here.
+- The raw verbs (`get`, `list`, `patch`, `delete`, `pod_log`) predate that and
+  stay for code that reduces the answer itself before anything leaves the
+  process: `read.py` keeps only whitelisted view fields (`views.py`) and
+  needs managedFields to tell who wrote a field, and a typed action copies
+  a probe from the live object into its patch. They accept catalog kinds
+  only: a Secret or a kind found through discovery is refused, so nothing
+  without a whitelisted view can come back unsanitized.
+
+`secret_value` is the single read that returns a Secret's value: it
+resolves a `$secretRef` while an approved operation executes, in memory,
+and its caller passes the value back as `scrub` so that no answer or error
+can carry it out again.
 """
 
 import asyncio
+import base64
+import contextlib
+import contextvars
+import hashlib
+import hmac
 import json
 import os
+import re
 import threading
+import time
 
 from kubernetes import client as k8s
 from kubernetes import config as k8s_config
 from kubernetes.client.exceptions import ApiException
+from kubernetes.stream import stream as _k8s_stream
+from kubernetes.stream import portforward as _k8s_portforward
 
-from . import catalog
+from ..stepkit import untrusted_block
+from . import catalog, discovery, sealing
 from .catalog import Kind
-from .redact import bounded, redact_text
+from .redact import REDACTED, bounded, names_secret_column, redact_obj, redact_text
 
 FIELD_MANAGER = "ari-k8s-agent"
 _TIMEOUT_SECONDS = float(os.getenv("K8S_API_TIMEOUT_SECONDS", "15"))
 _PAGE_SIZE = 500
+# Server-side printing: the API server answers a list as a Table (its own columns for the kind, a custom
+# resource's additionalPrinterColumns included). A server that cannot (an aggregated API) answers a plain list.
+_TABLE_ACCEPT = "application/json;as=Table;g=meta.k8s.io;v=v1,application/json"
 
 PATCH_MERGE = "application/merge-patch+json"
 PATCH_STRATEGIC = "application/strategic-merge-patch+json"
+PATCH_JSON = "application/json-patch+json"
+PATCH_APPLY = "application/apply-patch+yaml"
+
+# Bounds of the calls that stream or return free text. A caller may ask for less, never for more.
+MAX_WATCH_SECONDS = 60
+MAX_WATCH_EVENTS = 200
+MAX_STREAM_SECONDS = 120
+MAX_TEXT_BYTES = 64_000
+MAX_LOG_LINES = 2000
+
+_LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration"
+_AGGREGATED_ACCEPT = (
+    "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,"
+    "application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,application/json"
+)
+# Non-resource paths `raw_get` serves. Resource paths (/api/v1/..., /apis/<group>/...) are not among them:
+# a raw GET of one would answer with objects whose kind this client was never told, Secrets included.
+_RAW_ROOTS = ("version", "healthz", "livez", "readyz", "metrics", "openapi", "api", "apis", ".well-known", "openid")
+_RAW_SEGMENT = re.compile(r"[A-Za-z0-9._~:@+=,-]{1,253}")
+_PROXY_KINDS = {"Pod": "pods", "Service": "services", "Node": "nodes"}
+_PROXY_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+_DELETE_OPTIONS = ("gracePeriodSeconds", "propagationPolicy", "preconditions", "orphanDependents", "ignoreStoreReadErrorWithClusterBreakingPotential")
 
 # Flux source kind -> kinds to try, newest API version first.
 FLUX_SOURCES = {
@@ -65,18 +123,368 @@ def _kind(kind: str | Kind) -> Kind:
     return kind if isinstance(kind, Kind) else catalog.get(kind)
 
 
+def _raw_kind(kind: str | Kind) -> Kind:
+    """The kind of a raw verb: a catalog kind, whose answer the caller reduces to a whitelisted view. A Secret
+    has no such view and a discovered kind has none either, so both go through the sanitized verbs only."""
+    k = _kind(kind)
+    if k.discovered or k.name == "Secret" or k.plural == "secrets":
+        raise ValueError(f"{k.name} is read and written through the sanitized verbs only")
+    return k
+
+
+# ---------------------------------------------------------------- the one way out
+
+
+MASK_PREFIX = "[MASKED"
+# What stands for a value the *request* supplied (a proposal's Secret body, a dry run's answer to it): the
+# length bucket only. A fingerprint there would be an oracle: whoever may ask for a proposal could put guesses
+# in it and compare their fingerprints with the one a read shows for the real value.
+SET_PREFIX = "[SET len"
+MASK = re.compile(r"\[(?:MASKED len(?:<16|<64|>=64) hmac=[0-9a-f]{8}|SET len(?:<16|<64|>=64))\]")
+_no_fingerprints: contextvars.ContextVar = contextvars.ContextVar("k8s_agent_no_fingerprints", default=False)
+
+
+@contextlib.contextmanager
+def without_fingerprints():
+    """Inside this block `mask` writes `[SET len<16]` instead of a keyed fingerprint. Everything a proposal
+    shows of what the request itself supplied is produced in it (the display of its bodies, the answers of its
+    dry runs), so nothing a requester controls is ever fingerprinted under the key that fingerprints the
+    cluster's own values."""
+    token = _no_fingerprints.set(True)
+    try:
+        yield
+    finally:
+        _no_fingerprints.reset(token)
+
+
+def mask(value) -> str:
+    """What stands in for a secret value: `[MASKED len<16 hmac=1a2b3c4d]`. Enough to see that a value is set
+    and whether two reads, or a before and an after, hold the same one; never the value. The fingerprint is the
+    first 8 hex digits of an HMAC-SHA256 under a key no reader holds (`sealing.fingerprint_key`), so a guess
+    of a short password cannot be checked against it, and the length is only a bucket (under 16 bytes, under
+    64, or more)."""
+    data = value if isinstance(value, bytes) else str(value).encode("utf-8")
+    size = "<16" if len(data) < 16 else ("<64" if len(data) < 64 else ">=64")
+    if _no_fingerprints.get():
+        return f"{SET_PREFIX}{size}]"
+    return f"[MASKED len{size} hmac={hmac.new(sealing.fingerprint_key(), data, hashlib.sha256).hexdigest()[:8]}]"
+
+
+def mask_values(values, encoded: bool):
+    """A Secret's `data` (`encoded`: base64, masked as the bytes it decodes to) or `stringData`, every value masked."""
+    if not isinstance(values, dict):
+        return values
+    out = {}
+    for key, value in values.items():
+        if value is None:  # a merge patch removing the key
+            out[key] = None
+            continue
+        raw = value
+        if encoded and isinstance(value, str):
+            try:
+                raw = base64.b64decode(value, validate=True)
+            except ValueError:
+                raw = value
+        out[key] = mask(raw if isinstance(raw, (bytes, str)) else json.dumps(raw, sort_keys=True))
+    return out
+
+
+def _names_a_secret(name) -> bool:
+    """Whether `name` (an env var, a flag) is one `redact_obj` treats as naming a secret."""
+    return isinstance(name, str) and bool(name) and redact_obj({name: "x"})[name] == REDACTED
+
+
+def _scrub_pairs(obj):
+    """What `redact_obj` cannot see because the name and the value are siblings, not a key and its value:
+    `{"name": "DB_PASSWORD", "value": ...}` (a container's env, a Helm parameter) and `["--token", ...]`
+    (args, a command)."""
+    if isinstance(obj, dict):
+        out = {key: _scrub_pairs(value) for key, value in obj.items()}
+        if isinstance(out.get("value"), (str, int, float)) and not isinstance(out.get("value"), bool) and _names_a_secret(out.get("name")):
+            out["value"] = REDACTED
+        return out
+    if isinstance(obj, list):
+        out = [_scrub_pairs(item) for item in obj]
+        for i in range(1, len(out)):
+            flag = out[i - 1]
+            if isinstance(out[i], str) and isinstance(flag, str) and flag.startswith("-") and "=" not in flag and _names_a_secret(flag.lstrip("-")):
+                out[i] = REDACTED
+        return out
+    return obj
+
+
+def _replace_literals(obj, literals: tuple):
+    if isinstance(obj, str):
+        for literal in literals:
+            obj = obj.replace(literal, REDACTED)
+        return obj
+    if isinstance(obj, dict):
+        return {(_replace_literals(k, literals) if isinstance(k, str) else k): _replace_literals(v, literals) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_replace_literals(v, literals) for v in obj]
+    return obj
+
+
+def clean_value(value):
+    """A value that is not an API object (a patch body, a command line, a query) scrubbed the way `clean` scrubs
+    the inside of an object."""
+    return _scrub(value)
+
+
+def scrub_literals(values) -> tuple:
+    """The forms a secret value can come back in: as it is, base64-encoded (a Secret's `data`), and escaped the
+    way an API error or a log line quotes it (JSON, and Go's `%q`: quotes, backslashes, newlines, non-ASCII).
+    Longest first, so a value that contains another is replaced whole."""
+    forms = set()
+    for value in values or ():
+        if not isinstance(value, str) or not value:
+            continue
+        forms.add(value)
+        forms.add(base64.b64encode(value.encode("utf-8")).decode("ascii"))
+        for escaped in (json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]):
+            forms.add(escaped)
+            # The same once more inside a JSON string (an error body quoting a quoted value).
+            forms.add(json.dumps(escaped, ensure_ascii=False)[1:-1])
+    return tuple(sorted((f for f in forms if f), key=len, reverse=True))
+
+
+# A string with an unbroken run this long is an encoded blob (a certificate bundle, a ConfigMap's binary data, an
+# embedded archive), not text a person reads. It is masked whole: nothing in it could be scrubbed reliably, and
+# the scrubbing patterns take time quadratic in the length of such a run.
+_MAX_UNBROKEN_CHARS = 1024
+_UNBROKEN = re.compile(r"\S{%d,}" % (_MAX_UNBROKEN_CHARS + 1))
+
+
+def _mask_blobs(obj):
+    if isinstance(obj, str):
+        return mask(obj) if len(obj) > _MAX_UNBROKEN_CHARS and _UNBROKEN.search(obj) else obj
+    if isinstance(obj, dict):
+        return {key: _mask_blobs(value) for key, value in obj.items()}
+    if isinstance(obj, list):
+        return [_mask_blobs(value) for value in obj]
+    return obj
+
+
+def _scrub(obj):
+    """Everything `clean` does to a value that is not a Secret's own data: blobs masked, the shared patterns,
+    the sibling name/value pairs; a mask marker put in on the way is kept as it is."""
+    blobless = _mask_blobs(obj)
+    return _keep_masks(blobless, _scrub_pairs(redact_obj(blobless)))
+
+
+def _keep_masks(original, scrubbed):
+    if isinstance(original, str):
+        return original if MASK.fullmatch(original) else scrubbed
+    if isinstance(original, dict) and isinstance(scrubbed, dict):
+        return {key: _keep_masks(original.get(key), value) for key, value in scrubbed.items()}
+    if isinstance(original, list) and isinstance(scrubbed, list) and len(original) == len(scrubbed):
+        return [_keep_masks(o, s) for o, s in zip(original, scrubbed)]
+    return scrubbed
+
+
+def _clean_object(name: str | None, obj: dict) -> dict:
+    out = dict(obj)
+    kind = out.get("kind") if isinstance(out.get("kind"), str) else None
+    meta = out.get("metadata")
+    if isinstance(meta, dict):
+        meta = {k: v for k, v in meta.items() if k != "managedFields"}
+        if isinstance(meta.get("annotations"), dict):
+            meta["annotations"] = {k: v for k, v in meta["annotations"].items() if k != _LAST_APPLIED}
+        out["metadata"] = meta
+    held = {}
+    # Keyed on what was asked for as well as on what came back: the items of a SecretList and the objects of
+    # watch events carry no `kind` of their own. A Status (the answer to a delete) has no data to mask.
+    if (name == "Secret" or kind == "Secret") and kind != "Status":
+        for key, encoded in (("data", True), ("stringData", False)):
+            if key in out:
+                held[key] = mask_values(out.pop(key), encoded)
+    if name == "TokenRequest" or kind == "TokenRequest":
+        status = out.get("status")
+        if isinstance(status, dict) and isinstance(status.get("token"), str):
+            del out["status"]
+            held["status"] = {**redact_obj({k: v for k, v in status.items() if k != "token"}), "token": mask(status["token"])}
+    out = _scrub(out)
+    out.update(held)
+    return out
+
+
+def clean(kind, obj, scrub: tuple = ()):
+    """Every answer of a sanitized verb passes through here, and nothing else decides what may leave. `kind` is
+    what was asked for (a Kind, a kind name, or None for a non-resource path); `scrub` are literal values
+    (resolved `$secretRef`s) replaced wherever they appear, since no pattern recognises an arbitrary one.
+
+    A richer sanitizer plugs in here: this is the only place that has to change."""
+    name = kind.name if isinstance(kind, Kind) else kind
+    if isinstance(obj, Listing):
+        out = Listing(clean(kind, item, scrub) for item in obj)
+        out.incomplete = obj.incomplete
+        return out
+    if isinstance(obj, list):
+        return [clean(kind, item, scrub) for item in obj]
+    if isinstance(obj, str):
+        out = _scrub(obj)
+    elif not isinstance(obj, dict):
+        return obj
+    elif isinstance(obj.get("items"), list) and "metadata" in obj and str(obj.get("kind") or "List").endswith("List"):
+        item_kind = name or str(obj.get("kind") or "")[: -len("List")] or None
+        out = {**_scrub({k: v for k, v in obj.items() if k != "items"}), "items": [clean(item_kind, item) for item in obj["items"]]}
+    else:
+        out = _clean_object(name, obj)
+    return _replace_literals(out, scrub) if scrub else out
+
+
+# A Table as this agent keeps it: at most these columns, whatever a custom resource declares.
+MAX_TABLE_COLUMNS = 40
+_TABLE_COLUMN_FIELDS = ("name", "type", "priority")
+_ROW_METADATA = (("name", "name"), ("namespace", "namespace"), ("creationTimestamp", "created_at"))
+
+
+def clean_table(kind, raw: dict, scrub: tuple = ()) -> dict:
+    """`Kube.list_table`'s answer after the one choke point. A Table is not an API object, so what `clean` would
+    see in it is a list of cells and nothing it could judge by name; this reduces it first:
+
+    - a row keeps its object's name, namespace and creation time and nothing else: the embedded metadata holds
+      `managedFields` and the last-applied annotation (a Secret's last-applied configuration is its data in
+      clear), which `clean` removes only from the top level of an object;
+    - a column's description (text the cluster wrote, long, never needed) is dropped, its name and the cells'
+      count are bounded;
+    - every cell of a column whose header names a secret (`Password`, `Token`) is masked: cells are positional,
+      so no pattern of `clean` can tell what a cell is the value of.
+
+    Then `clean` scrubs every cell and header like any other text."""
+    if raw.get("columns") is None:
+        return {"columns": None, "rows": [], "items": clean(kind, raw.get("items") or Listing(), scrub), "incomplete": raw.get("incomplete", False)}
+    definitions = [d for d in raw["columns"][:MAX_TABLE_COLUMNS] if isinstance(d, dict)]
+    # "API Key" is a header, not a key of an object: it is judged as the name it would be written as (`API_Key`).
+    secret = [names_secret_column(str(d.get("name") or "")) for d in definitions]
+    rows = []
+    for row in raw.get("rows") or []:
+        if not isinstance(row, dict):
+            continue
+        cells = row.get("cells") if isinstance(row.get("cells"), list) else []
+        cells = [REDACTED if secret[i] and cell is not None else cell for i, cell in enumerate(cells[: len(definitions)])]
+        meta = ((row.get("object") or {}).get("metadata") if isinstance(row.get("object"), dict) else None) or {}
+        rows.append({**{out: meta.get(src) if isinstance(meta.get(src), str) else None for src, out in _ROW_METADATA}, "cells": cells})
+    columns = [{key: d.get(key) for key in _TABLE_COLUMN_FIELDS} for d in definitions]
+    cleaned = clean(kind, {"columns": columns, "rows": rows}, scrub)
+    return {"columns": cleaned["columns"], "rows": cleaned["rows"], "items": Listing(), "incomplete": raw.get("incomplete", False)}
+
+
+def clean_text(text: str | None, scrub: tuple = (), limit: int = MAX_TEXT_BYTES, log: bool = True) -> str:
+    """Free text from inside the cluster (a log, exec/attach or proxy output, a metrics page): bounded,
+    scrubbed, and fenced so no model that reads it can take it for the agent's own words. `log` picks the
+    fence: a container's own output (a log, exec, attach), or any other text from inside the cluster (a proxied
+    answer, a metrics page)."""
+    out = _replace_literals(text or "", scrub) if scrub else (text or "")
+    out = _UNBROKEN.sub(lambda m: f"[OMITTED {len(m.group(0))} unbroken characters]", bounded(out, limit) or "")
+    return untrusted_block(redact_text(out), message=not log)
+
+
+def _cap(value, limit: int, default: int) -> int:
+    try:
+        number = int(value) if value is not None and not isinstance(value, bool) else default
+    except (TypeError, ValueError):
+        number = default
+    return max(1, min(number, limit))
+
+
+def sub_path(path: str | None) -> str:
+    """A path below a proxy or a non-resource root, from the model: every segment checked, nothing that could
+    climb out ("..") or smuggle a query ("?", "%", "#") into the request. One leading and one trailing "/" are
+    dropped; an empty segment in between ("//") is refused."""
+    segments = str(path or "").split("/")
+    if segments and segments[0] == "":
+        segments = segments[1:]
+    if segments and segments[-1] == "":
+        segments = segments[:-1]
+    for seg in segments:
+        if not _RAW_SEGMENT.fullmatch(seg) or ".." in seg or seg == ".":
+            raise ValueError(f"invalid path {path!r}")
+    return "/".join(segments)
+
+
+# Subresources that open a connection into a container or to a backend instead of reading or writing an API
+# object. The API server lists get/create/update/patch for them, but none of those is a read or has a dry run
+# (a proxied POST with ?dryRun=All is simply forwarded), so they are reachable only through `exec`, `attach` and
+# `proxy` below, which only an approved operation calls.
+CONNECT_SUBRESOURCES = frozenset({"exec", "attach", "portforward", "proxy"})
+
+
+def object_subresource(subresource: str | None) -> str | None:
+    """`subresource` when it is one of an API object (status, scale, eviction, token, ...); ValueError for a connect
+    subresource."""
+    if subresource and str(subresource).split("/", 1)[0].lower() in CONNECT_SUBRESOURCES:
+        raise ValueError(f"the {subresource} subresource is a connection, not an object: it is used through the {'proxy' if subresource == 'proxy' else 'exec or attach'} operation only")
+    return subresource
+
+
+def raw_path(path: str | None) -> str:
+    """`path` as a non-resource path `raw_get` may read, or ValueError."""
+    sub = sub_path(path)
+    segments = sub.split("/") if sub else []
+    if not segments or segments[0] not in _RAW_ROOTS:
+        raise ValueError(f"{path!r} is not a non-resource path this agent reads ({', '.join('/' + r for r in _RAW_ROOTS)})")
+    # Below /api and /apis only the discovery documents are non-resource: /api, /api/v1, /apis,
+    # /apis/<group>, /apis/<group>/<version>. One segment more is a resource, read by kind instead.
+    if (segments[0] == "api" and len(segments) > 2) or (segments[0] == "apis" and len(segments) > 3):
+        raise ValueError(f"{path!r} is a resource path: read it by kind (get or list), not as a raw path")
+    return sub
+
+
+# What a component reports about its own feature gates: `kubernetes_feature_enabled{name="X",stage="BETA"} 1` (the
+# stage label of a GA gate is empty). Read by feature detection (tools/features.py); the metrics body never leaves
+# this module, only the gates parsed out of it.
+_FEATURE_STAGES = {"": "ga", "ALPHA": "alpha", "BETA": "beta", "DEPRECATED": "deprecated"}
+_FEATURE_LABEL = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="([^"]*)"')
+_FEATURE_GATE_NAME = re.compile(r"[A-Za-z0-9]{1,100}")
+_MAX_FEATURE_GATES = 2000
+_FEATURE_METRICS_TIMEOUT_SECONDS = float(os.getenv("K8S_FEATURE_METRICS_TIMEOUT_SECONDS", "30"))
+# A kubelet's page is small; a node whose proxy does not answer should not hold a request for the API server's allowance.
+_KUBELET_METRICS_TIMEOUT_SECONDS = float(os.getenv("K8S_KUBELET_METRICS_TIMEOUT_SECONDS", "10"))
+# `<prefix>/<group>/<version>` of an OpenAPI v3 document (`api/v1` is the core group).
+_OPENAPI_GROUP_VERSION = re.compile(r"api/v1|apis/[a-z0-9][a-z0-9.-]{0,252}/v[0-9]+(?:(?:alpha|beta)[0-9]+)?")
+_OPENAPI_HASH = re.compile(r"[?&]hash=([A-Za-z0-9]{1,128})")
+
+
+def parse_feature_metrics(text: str) -> dict:
+    """`{gate: {"enabled": bool, "stage": "alpha" | "beta" | "ga" | "deprecated"}}` from a Prometheus text exposition,
+    reading only the `kubernetes_feature_enabled` lines (an API server's /metrics is several MB; a kubelet's a few
+    hundred KB). Anything that does not parse is skipped, not guessed."""
+    gates: dict = {}
+    for line in text.splitlines():
+        if not line.startswith("kubernetes_feature_enabled{"):
+            continue
+        labels, _, value = line[len("kubernetes_feature_enabled{"):].partition("}")
+        labels = dict(_FEATURE_LABEL.findall(labels))
+        name, stage = labels.get("name", ""), _FEATURE_STAGES.get(labels.get("stage", "?"))
+        try:
+            enabled = float(value.split()[0]) if value.split() else None
+        except ValueError:
+            enabled = None
+        if stage is None or enabled not in (0.0, 1.0) or not _FEATURE_GATE_NAME.fullmatch(name):
+            continue
+        gates[name] = {"enabled": enabled == 1.0, "stage": stage}
+        if len(gates) >= _MAX_FEATURE_GATES:
+            break
+    return gates
+
+
 class Kube:
-    """Async, dict-in/dict-out access to the Kubernetes API by kind name (or a `catalog.Kind` for a custom
-    resource found at run time). Verbs: get, list, patch, delete; plus pod_log."""
+    """Async, dict-in/dict-out access to the Kubernetes API. See the module docstring for the two families of
+    verbs; `kind` is a catalog kind name or a `catalog.Kind` (`discovery.resolve` builds one for any kind
+    the API server serves)."""
 
     def __init__(self, api_client: k8s.ApiClient):
         self._api = api_client
         self._core = k8s.CoreV1Api(api_client)
+        # Replaced by tests: exec and attach are a websocket, not a request the stubbed transport sees.
+        self._stream = _k8s_stream
 
     # ------------------------------------------------------------ one request path
 
-    def _request(self, method: str, path: str, query: list | None = None, body=None, content_type: str | None = None) -> dict:
-        headers = {"Accept": "application/json"}
+    def _send(self, method: str, path: str, query: list | None = None, body=None, content_type: str | None = None,
+              accept: str = "application/json", timeout: float | None = None) -> str:
+        headers = {"Accept": accept}
         if body is not None:
             headers["Content-Type"] = content_type or "application/json"
         method, url, headers, body, _ = self._api.param_serialize(
@@ -87,39 +495,62 @@ class Kube:
             body=body,
             auth_settings=["BearerToken"],
         )
-        response = self._api.call_api(method, url, header_params=headers, body=body, _request_timeout=_TIMEOUT_SECONDS)
+        response = self._api.call_api(method, url, header_params=headers, body=body, _request_timeout=timeout or _TIMEOUT_SECONDS)
         response.read()
-        text = response.data.decode("utf-8") if response.data else ""
+        text = response.data.decode("utf-8", errors="replace") if response.data else ""
         if not 200 <= response.status <= 299:
             raise ApiException.from_response(http_resp=response, body=text, data=None)
+        return text
+
+    def _request(self, method: str, path: str, query: list | None = None, body=None, content_type: str | None = None,
+                 accept: str = "application/json") -> dict:
+        text = self._send(method, path, query, body, content_type, accept)
         return json.loads(text) if text else {}
 
     @staticmethod
-    def _write_query(dry_run: bool) -> list:
-        query = [("fieldManager", FIELD_MANAGER)]
+    def _write_query(dry_run: bool, field_manager: str | None = None, force: bool | None = None) -> list:
+        query = [("fieldManager", catalog.segment(field_manager, "field manager") if field_manager else FIELD_MANAGER)]
         if dry_run:
             query.append(("dryRun", "All"))
+        if force is not None:
+            query.append(("force", "true" if force else "false"))
         return query
+
+    @staticmethod
+    def _selector_query(label_selector, field_selector) -> list:
+        query = []
+        if label_selector:
+            query.append(("labelSelector", str(label_selector)))
+        if field_selector:
+            query.append(("fieldSelector", str(field_selector)))
+        return query
+
+    @staticmethod
+    def _delete_body(dry_run: bool, options: dict | None) -> dict:
+        # Every option goes in the DeleteOptions body, dryRun included. With a body present the API server
+        # reads DeleteOptions from it and ignores the query string, so `?dryRun=All` beside a body deletes
+        # for real (found live on test, 2026-11-24); kubectl's --dry-run=server sends it in the body too.
+        body: dict = {"kind": "DeleteOptions", "apiVersion": "v1", "propagationPolicy": "Background"}
+        for key, value in (options or {}).items():
+            if key in _DELETE_OPTIONS and value is not None:
+                body[key] = int(value) if key == "gracePeriodSeconds" else (dict(value) if key == "preconditions" else value)
+        if dry_run:
+            body["dryRun"] = ["All"]
+        return body
 
     # ------------------------------------------------------------ sync verbs
 
-    def _get_sync(self, kind, name, namespace) -> dict:
-        k = _kind(kind)
-        return self._request("GET", k.path(namespace, name))
+    def _get_sync(self, kind, name, namespace, subresource=None) -> dict:
+        return self._request("GET", kind.path(namespace, name, subresource))
 
     def _list_sync(self, kind, namespace, label_selector, field_selector, max_items) -> Listing:
-        k = _kind(kind)
         items = Listing()
         token = None
         while True:
-            query = [("limit", _PAGE_SIZE)]
-            if label_selector:
-                query.append(("labelSelector", label_selector))
-            if field_selector:
-                query.append(("fieldSelector", field_selector))
+            query = [("limit", min(_PAGE_SIZE, max(1, max_items))), *self._selector_query(label_selector, field_selector)]
             if token:
                 query.append(("continue", token))
-            page = self._request("GET", k.path(namespace if k.namespaced else None), query)
+            page = self._request("GET", kind.path(namespace if kind.namespaced else None), query)
             items.extend(page.get("items") or [])
             token = (page.get("metadata") or {}).get("continue")
             if not token or len(items) >= max_items:
@@ -127,25 +558,80 @@ class Kube:
                 out.incomplete = bool(token) or len(items) > max_items
                 return out
 
-    def _patch_sync(self, kind, name, namespace, body, content_type, dry_run, subresource) -> dict:
-        k = _kind(kind)
-        return self._request("PATCH", k.path(namespace, name, subresource), self._write_query(dry_run), body, content_type)
+    def _list_table_sync(self, kind, namespace, label_selector, field_selector, max_items) -> dict:
+        """`{"columns", "rows", "items", "incomplete"}`: the Table's column definitions and rows, or (a server that
+        does not print one) `columns` None and the plain items. `includeObject=Metadata` is what the server sends
+        by default: each row carries its object's metadata, annotations and managedFields included, which
+        `clean_table` reduces before anything leaves."""
+        columns, rows, items = None, [], Listing()
+        accept, token = _TABLE_ACCEPT, None
+        while True:
+            query = [("limit", min(_PAGE_SIZE, max(1, max_items))), *self._selector_query(label_selector, field_selector)]
+            if accept == _TABLE_ACCEPT:
+                query.append(("includeObject", "Metadata"))
+            if token:
+                query.append(("continue", token))
+            try:
+                page = self._request("GET", kind.path(namespace if kind.namespaced else None), query, accept=accept)
+            except ApiException as exc:
+                if exc.status != 406 or accept != _TABLE_ACCEPT:
+                    raise
+                accept = "application/json"  # a server that insists on one representation: a plain list
+                continue
+            if page.get("kind") == "Table":
+                columns = columns if columns is not None else (page.get("columnDefinitions") or [])
+                rows.extend(page.get("rows") or [])
+            else:
+                items.extend(page.get("items") or [])
+            token = (page.get("metadata") or {}).get("continue")
+            count = len(rows) if columns is not None else len(items)
+            if not token or count >= max_items:
+                return {
+                    "columns": columns,
+                    "rows": rows[:max_items],
+                    "items": Listing(items[:max_items]),
+                    "incomplete": bool(token) or count > max_items,
+                }
 
-    def _delete_sync(self, kind, name, namespace, dry_run, grace_period_seconds, preconditions) -> dict:
-        k = _kind(kind)
-        # Every option goes in the DeleteOptions body, dryRun included. With a body present the API server
-        # ignores the query string, so `?dryRun=All` beside a body deletes for real (found live on test,
-        # 2026-11-24); kubectl's --dry-run=server sends it in the body too.
-        body: dict = {"kind": "DeleteOptions", "apiVersion": "v1", "propagationPolicy": "Background"}
-        if dry_run:
-            body["dryRun"] = ["All"]
-        if grace_period_seconds is not None:
-            body["gracePeriodSeconds"] = int(grace_period_seconds)
-        if preconditions:
-            # The API server deletes only the object with this uid: an object made again under the same
-            # name answers 409 instead of being deleted.
-            body["preconditions"] = dict(preconditions)
-        return self._request("DELETE", k.path(namespace, name), [], body)
+    def _watch_sync(self, kind, namespace, name, label_selector, field_selector, resource_version, timeout_seconds, max_events) -> dict:
+        if name:
+            field_selector = ",".join(filter(None, [field_selector, f"metadata.name={catalog.segment(name)}"]))
+        query = [("watch", "true"), ("timeoutSeconds", timeout_seconds), *self._selector_query(label_selector, field_selector)]
+        if resource_version:
+            query.append(("resourceVersion", str(resource_version)))
+        # The server ends the stream after `timeoutSeconds`, so reading the whole answer is the bounded watch.
+        text = self._send("GET", kind.path(namespace if kind.namespaced else None), query, timeout=timeout_seconds + _TIMEOUT_SECONDS)
+        events = []
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                events.append({"type": event.get("type"), "object": event.get("object")})
+        return {"events": events[:max_events], "truncated": len(events) > max_events, "timeout_seconds": timeout_seconds}
+
+    def _create_sync(self, kind, namespace, body, dry_run, subresource, name, field_manager) -> dict:
+        path = kind.path(namespace, name, subresource) if subresource else kind.path(namespace)
+        return self._request("POST", path, self._write_query(dry_run, field_manager), body)
+
+    def _update_sync(self, kind, name, namespace, body, dry_run, subresource, field_manager) -> dict:
+        return self._request("PUT", kind.path(namespace, name, subresource), self._write_query(dry_run, field_manager), body)
+
+    def _patch_sync(self, kind, name, namespace, body, content_type, dry_run, subresource, field_manager=None, force=None) -> dict:
+        query = self._write_query(dry_run, field_manager, force if content_type == PATCH_APPLY else None)
+        return self._request("PATCH", kind.path(namespace, name, subresource), query, body, content_type)
+
+    def _delete_sync(self, kind, name, namespace, dry_run, options) -> dict:
+        return self._request("DELETE", kind.path(namespace, name), [], self._delete_body(dry_run, options))
+
+    def _delete_collection_sync(self, kind, namespace, label_selector, field_selector, dry_run, options) -> dict:
+        # The selectors are list options and travel in the query string (the API server reads them from there
+        # whatever the body holds, as client-go sends them); the delete options, dryRun included, in the body.
+        path = kind.path(namespace if kind.namespaced else None)
+        return self._request("DELETE", path, self._selector_query(label_selector, field_selector), self._delete_body(dry_run, options))
 
     # Fixed paths only: neither takes a value that could become part of a request path.
     def _server_version_sync(self) -> dict:
@@ -155,7 +641,53 @@ class Kube:
         """Resource names the API server serves under /api/v1, subresources included ("pods/resize")."""
         return [r.get("name") for r in self._request("GET", "/api/v1").get("resources") or [] if r.get("name")]
 
-    def _log_sync(self, namespace, pod, container, previous, tail_lines, limit_bytes, since_seconds) -> str:
+    def _api_resources_sync(self) -> list[dict]:
+        """Everything the API server serves, as `discovery.py` records it. Aggregated discovery is two requests;
+        a server without it is walked group by group, and a group that does not answer (an aggregated API whose
+        backend is down) is left out instead of failing the rest."""
+        try:
+            docs = [self._request("GET", root, accept=_AGGREGATED_ACCEPT) for root in ("/api", "/apis")]
+        except ApiException as exc:
+            if exc.status != 406:
+                raise
+            docs = [{}, {}]
+        if all(doc.get("kind") == "APIGroupDiscoveryList" for doc in docs):
+            return [r for doc in docs for r in discovery.parse_aggregated(doc)]
+        resources = []
+        core = self._request("GET", "/api")
+        for version in core.get("versions") or []:
+            resources += discovery.parse_legacy("", version, True, self._request("GET", f"/api/{catalog.segment(version, 'API version')}"))
+        for group in self._request("GET", "/apis").get("groups") or []:
+            preferred = (group.get("preferredVersion") or {}).get("version")
+            versions = [v.get("version") for v in group.get("versions") or [] if v.get("version")]
+            for version in sorted(versions, key=lambda v: v != preferred):
+                try:
+                    path = f"/apis/{catalog.segment(group.get('name'), 'API group')}/{catalog.segment(version, 'API version')}"
+                    resources += discovery.parse_legacy(group["name"], version, version == preferred, self._request("GET", path))
+                except (ApiException, ValueError):
+                    continue
+        return resources
+
+    def _feature_gates_sync(self, node) -> dict:
+        """The gates the API server (node None) or one node's kubelet (through the API server's node proxy) reports.
+        Two fixed GET paths; the node name is validated as a path segment."""
+        path = "/metrics" if node is None else f"/api/v1/nodes/{catalog.segment(node, 'node')}/proxy/metrics"
+        timeout = _FEATURE_METRICS_TIMEOUT_SECONDS if node is None else _KUBELET_METRICS_TIMEOUT_SECONDS
+        return parse_feature_metrics(self._send("GET", path, accept="text/plain, */*", timeout=timeout))
+
+    def _openapi_sync(self, group_version) -> dict:
+        """The OpenAPI v3 document of one group version. The path is built here from a validated group version; only
+        the document's content hash is taken from the index."""
+        if not isinstance(group_version, str) or not _OPENAPI_GROUP_VERSION.fullmatch(group_version):
+            raise ValueError(f"invalid group version {group_version!r} for an OpenAPI document")
+        entry = ((self._request("GET", "/openapi/v3").get("paths") or {}).get(group_version)) or {}
+        if not entry:
+            raise ValueError(f"the API server publishes no OpenAPI document for {group_version}")
+        found = _OPENAPI_HASH.search(str(entry.get("serverRelativeURL") or ""))
+        text = self._send("GET", f"/openapi/v3/{group_version}", [("hash", found.group(1))] if found else None, timeout=_FEATURE_METRICS_TIMEOUT_SECONDS)
+        return json.loads(text)
+
+    def _log_sync(self, namespace, pod, container, previous, tail_lines, limit_bytes, since_seconds, timestamps=False) -> str:
         kwargs = {"tail_lines": tail_lines, "limit_bytes": limit_bytes, "_request_timeout": _TIMEOUT_SECONDS}
         if container:
             kwargs["container"] = container
@@ -163,23 +695,180 @@ class Kube:
             kwargs["previous"] = True
         if since_seconds:
             kwargs["since_seconds"] = int(since_seconds)
+        if timestamps:
+            kwargs["timestamps"] = True
         return self._core.read_namespaced_pod_log(pod, namespace, **kwargs)
 
-    # ------------------------------------------------------------ async API
+    def _stream_sync(self, mode, namespace, pod, container, command, stdin, timeout_seconds, max_bytes) -> dict:
+        # The stream helper swaps the ApiClient's `call_api` while it connects, so it gets a client of its own:
+        # on the shared one, a request from another thread in that moment would go to the websocket.
+        core = k8s.CoreV1Api(k8s.ApiClient(self._api.configuration))
+        connect = core.connect_get_namespaced_pod_exec if mode == "exec" else core.connect_get_namespaced_pod_attach
+        kwargs = {"stderr": True, "stdout": True, "stdin": bool(stdin), "tty": False, "_preload_content": False}
+        if container:
+            kwargs["container"] = container
+        if mode == "exec":
+            kwargs["command"] = [str(part) for part in command]
+        try:
+            ws = self._stream(connect, catalog.segment(pod), catalog.segment(namespace, "namespace"), **kwargs)
+        except ApiException as exc:
+            core.api_client.close()
+            # The stream helper reports a refused websocket handshake as status 0 with the HTTP status in its
+            # text ("Handshake status 403 Forbidden"). Nothing ran in the container: give it its real status,
+            # so a caller can tell "refused" from "broke off".
+            refused = re.search(r"Handshake status (\d{3})", str(exc.reason or "")) if not exc.status else None
+            if refused:
+                raise ApiException(status=int(refused.group(1)), reason=bounded(str(exc.reason), 300)) from None
+            raise
+        out: dict = {"stdout": "", "stderr": ""}
+        size, truncated, timed_out, exit_code = 0, False, False, None
+        deadline = time.monotonic() + timeout_seconds
+
+        def take() -> None:
+            nonlocal size, truncated
+            for channel, peek, read in (("stdout", ws.peek_stdout, ws.read_stdout), ("stderr", ws.peek_stderr, ws.read_stderr)):
+                if peek():
+                    chunk = read() or ""
+                    room = max_bytes - size
+                    out[channel] += chunk[:room]
+                    size += len(chunk[:room])
+                    truncated = truncated or len(chunk) > room
+
+        try:
+            if stdin:
+                ws.write_stdin(stdin)
+                # End of input: a command that reads its stdin to the end (cat, sh) otherwise never finishes and
+                # is reported as timed out. Channel 0 is stdin; closing a channel needs the v5 protocol, which
+                # the helper only does when the server agreed to it.
+                close_stdin = getattr(ws, "close_channel", None)
+                if callable(close_stdin):
+                    close_stdin(0)
+            while ws.is_open() and not truncated:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                ws.update(timeout=1)
+                take()
+            take()
+            if not ws.is_open():
+                try:
+                    exit_code = ws.returncode
+                except Exception:  # noqa: BLE001 — the status channel was empty or not the usual shape
+                    exit_code = None
+        finally:
+            ws.close()
+            core.api_client.close()
+        return {**out, "exit_code": exit_code, "truncated": truncated, "timed_out": timed_out}
+
+    def _proxy_sync(self, kind, name, namespace, path, method, query, body, max_bytes, port, scheme) -> dict:
+        if kind.group or kind.plural not in _PROXY_KINDS.values():
+            raise ValueError(f"proxy is served for pods, services and nodes, not {kind.name}")
+        method = str(method or "GET").upper()
+        if method not in _PROXY_METHODS:
+            raise ValueError(f"invalid proxy method {method!r}")
+        target = ":".join(str(part) for part in (scheme, name, port) if part not in (None, ""))
+        base = kind.path(namespace, target) + "/proxy"
+        sub = sub_path(path)
+        pairs = [(str(k), str(v)) for k, v in (query.items() if isinstance(query, dict) else query or [])]
+        text = self._send(method, f"{base}/{sub}" if sub else base, pairs, body, accept="*/*")
+        encoded = text.encode("utf-8")
+        return {"body": encoded[:max_bytes].decode("utf-8", errors="replace"), "truncated": len(encoded) > max_bytes}
+
+    def _raw_get_sync(self, path, query, max_bytes):
+        sub = raw_path(path)
+        pairs = [(str(k), str(v)) for k, v in (query.items() if isinstance(query, dict) else query or [])]
+        text = self._send("GET", "/" + sub, pairs, accept="application/json, */*")
+        encoded = text.encode("utf-8")
+        truncated = len(encoded) > max_bytes
+        if not truncated:
+            try:
+                return {"json": json.loads(text), "truncated": False}
+            except ValueError:
+                pass
+        return {"text": encoded[:max_bytes].decode("utf-8", errors="replace"), "truncated": truncated}
+
+    def _secret_value_sync(self, namespace, name, key) -> str:
+        path = f"/api/v1/namespaces/{catalog.segment(namespace, 'namespace')}/secrets/{catalog.segment(name)}"
+        data = self._request("GET", path).get("data") or {}
+        if key not in data:
+            raise KeyError(f"Secret {namespace}/{name} has no key {key!r}")
+        try:
+            return base64.b64decode(data[key]).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            raise ValueError(f"key {key!r} of Secret {namespace}/{name} is not UTF-8 text and cannot be referenced") from None
+
+    def _namespace_secret_values_sync(self, namespace) -> list:
+        """Values of the Secrets of a namespace that a command would plausibly print (no Helm release archives,
+        nothing long), a bounded number of pages. Best effort: whatever fails, what was gathered is kept."""
+        return self._namespace_secrets_sync(namespace)[0]
+
+    def _namespace_secrets_sync(self, namespace) -> tuple:
+        """`(values, complete)`: `_namespace_secret_values_sync`'s values, and whether every Secret of the namespace
+        was read (no page failed, none was left unread)."""
+        values: list[str] = []
+        token = None
+        for _ in range(_NAMESPACE_SECRET_PAGES):
+            query = [("limit", MAX_NAMESPACE_SECRETS), ("fieldSelector", "type!=helm.sh/release.v1")]
+            if token:
+                query.append(("continue", token))
+            try:
+                page = self._request("GET", f"/api/v1/namespaces/{catalog.segment(namespace, 'namespace')}/secrets", query)
+            except Exception:  # noqa: BLE001 — a timeout or a 403 here must not cost what is already known
+                return values, False
+            for item in page.get("items") or []:
+                values += namespace_secret_texts(item)
+            token = (page.get("metadata") or {}).get("continue")
+            if not token:
+                return values, True
+        return values, False
+
+    def _pod_secret_values_sync(self, namespace, pod) -> tuple:
+        ns = catalog.segment(namespace, "namespace")
+        values: list[str] = []
+        complete = True
+        gone = False
+        try:
+            spec = self._request("GET", f"/api/v1/namespaces/{ns}/pods/{catalog.segment(pod)}").get("spec") or {}
+        except Exception as exc:  # noqa: BLE001 — each stage on its own: a transport error is not an ApiException
+            # No such pod: nothing will run in it, but what it wrote while it lived (an event's message) is still
+            # read, and it could hold any Secret of its namespace. Anything else: what it references is not known.
+            spec, complete = {}, api_status(exc) == 404
+            gone = complete
+        refs = pod_secret_refs(spec)
+        complete = complete and len(refs) <= MAX_POD_SECRETS
+        for name, keys in list(refs.items())[:MAX_POD_SECRETS]:
+            try:
+                data = self._request("GET", f"/api/v1/namespaces/{ns}/secrets/{catalog.segment(name)}").get("data") or {}
+            except Exception as exc:  # noqa: BLE001
+                # A Secret that does not exist is not in the pod either (an optional reference); one that could
+                # not be read is in the pod and cannot be scrubbed.
+                complete = complete and api_status(exc) == 404
+                continue
+            values += secret_texts(data, keys)
+        # And the other Secrets of the pod's namespace: what runs in a pod can also print a Secret it fetched
+        # itself, and a pod only ever sees Secrets of its own namespace this way.
+        others, all_read = self._namespace_secrets_sync(namespace)
+        values += others
+        if gone:
+            complete = all_read
+        return list(dict.fromkeys(values))[:MAX_SCRUBBED_VALUES], complete
+
+    # ------------------------------------------------------------ raw verbs (catalog kinds, reduced by the caller)
 
     async def get(self, kind, name: str, namespace: str | None = None) -> dict:
-        return await asyncio.to_thread(self._get_sync, kind, name, namespace)
+        return await asyncio.to_thread(self._get_sync, _raw_kind(kind), name, namespace)
 
     async def list(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=5000) -> Listing:
-        return await asyncio.to_thread(self._list_sync, kind, namespace, label_selector, field_selector, max_items)
+        return await asyncio.to_thread(self._list_sync, _raw_kind(kind), namespace, label_selector, field_selector, max_items)
 
     async def patch(self, kind, name: str, namespace: str | None, body: dict, content_type: str, dry_run: bool, subresource: str | None = None) -> dict:
-        return await asyncio.to_thread(self._patch_sync, kind, name, namespace, body, content_type, dry_run, subresource)
+        return await asyncio.to_thread(self._patch_sync, _raw_kind(kind), name, namespace, body, content_type, dry_run, subresource)
 
     async def delete(
         self, kind, name: str, namespace: str | None, dry_run: bool, grace_period_seconds: int | None = None, preconditions: dict | None = None
     ) -> dict:
-        return await asyncio.to_thread(self._delete_sync, kind, name, namespace, dry_run, grace_period_seconds, preconditions)
+        options = {"gracePeriodSeconds": grace_period_seconds, "preconditions": preconditions}
+        return await asyncio.to_thread(self._delete_sync, _raw_kind(kind), name, namespace, dry_run, options)
 
     async def pod_log(self, namespace, pod, container=None, previous=True, tail_lines=40, limit_bytes=8000, since_seconds=None) -> str:
         return await asyncio.to_thread(self._log_sync, namespace, pod, container, previous, tail_lines, limit_bytes, since_seconds)
@@ -191,6 +880,494 @@ class Kube:
     # at import on Python 3.12, which evaluates annotations eagerly (the worker image's version).
     async def core_resources(self) -> "list[str]":
         return await asyncio.to_thread(self._core_resources_sync)
+
+    async def api_resources(self) -> "list[dict]":
+        return await asyncio.to_thread(self._api_resources_sync)
+
+    async def feature_gates(self, node: str | None = None) -> dict:
+        """Feature gates (`{gate: {"enabled", "stage"}}`) the API server, or the kubelet of node `node`, reports about
+        itself. Internal to feature detection: GET only, the metrics body is reduced to the gate list here, and nothing
+        in it is returned to a model or stored."""
+        return await asyncio.to_thread(self._feature_gates_sync, node)
+
+    async def openapi_document(self, group_version: str) -> dict:
+        """The OpenAPI v3 document of `group_version` (`api/v1`, `apis/apps/v1`). Internal to feature detection, which
+        keeps only whether a field exists; the document is never returned to a model."""
+        return await asyncio.to_thread(self._openapi_sync, group_version)
+
+    # ------------------------------------------------------------ sanitized verbs (any kind)
+
+    async def get_clean(self, kind, name: str, namespace: str | None = None, subresource: str | None = None, scrub: tuple = ()) -> dict:
+        k = _kind(kind)
+        raw = await asyncio.to_thread(self._get_sync, k, name, namespace, object_subresource(subresource))
+        return clean(None if subresource else k, raw, scrub)
+
+    async def list_clean(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=500, scrub: tuple = ()) -> Listing:
+        k = _kind(kind)
+        return clean(k, await asyncio.to_thread(self._list_sync, k, namespace, label_selector, field_selector, max_items), scrub)
+
+    async def list_table(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=5000, scrub: tuple = ()) -> dict:
+        """A list of any kind as the API server prints it (`kubectl get`'s columns), sanitized:
+        `{"columns": [{"name", "type", "priority"}], "rows": [{"name", "namespace", "created_at", "cells"}], "items": [], "incomplete"}`,
+        or, when the server prints no Table, `columns` None and `items` the cleaned objects (`list_clean`'s answer)."""
+        k = _kind(kind)
+        raw = await asyncio.to_thread(self._list_table_sync, k, namespace, label_selector, field_selector, max_items)
+        return clean_table(k, raw, scrub)
+
+    async def watch(self, kind, namespace=None, name=None, label_selector=None, field_selector=None, resource_version=None,
+                    timeout_seconds=10, max_events=50) -> dict:
+        k = _kind(kind)
+        seconds, events = _cap(timeout_seconds, MAX_WATCH_SECONDS, 10), _cap(max_events, MAX_WATCH_EVENTS, 50)
+        raw = await asyncio.to_thread(self._watch_sync, k, namespace, name, label_selector, field_selector, resource_version, seconds, events)
+        return {**raw, "events": [{"type": e["type"], "object": clean(None if e["type"] == "ERROR" else k, e["object"])} for e in raw["events"]]}
+
+    async def create(self, kind, namespace: str | None, body: dict, dry_run: bool, subresource: str | None = None,
+                     name: str | None = None, field_manager: str | None = None, scrub: tuple = ()) -> dict:
+        k = _kind(kind)
+        raw = await asyncio.to_thread(self._create_sync, k, namespace, body, dry_run, object_subresource(subresource), name, field_manager)
+        return clean(_answer_kind(k, subresource), raw, scrub)
+
+    async def update(self, kind, name: str, namespace: str | None, body: dict, dry_run: bool, subresource: str | None = None,
+                     field_manager: str | None = None, scrub: tuple = ()) -> dict:
+        k = _kind(kind)
+        raw = await asyncio.to_thread(self._update_sync, k, name, namespace, body, dry_run, object_subresource(subresource), field_manager)
+        return clean(_answer_kind(k, subresource), raw, scrub)
+
+    async def patch_clean(self, kind, name: str, namespace: str | None, body, content_type: str, dry_run: bool,
+                          subresource: str | None = None, field_manager: str | None = None, force: bool | None = None, scrub: tuple = ()) -> dict:
+        k = _kind(kind)
+        raw = await asyncio.to_thread(self._patch_sync, k, name, namespace, body, content_type, dry_run, object_subresource(subresource), field_manager, force)
+        return clean(_answer_kind(k, subresource), raw, scrub)
+
+    async def delete_clean(self, kind, name: str, namespace: str | None, dry_run: bool, options: dict | None = None, scrub: tuple = ()) -> dict:
+        k = _kind(kind)
+        return clean(k, await asyncio.to_thread(self._delete_sync, k, name, namespace, dry_run, options), scrub)
+
+    async def delete_collection(self, kind, namespace: str | None, dry_run: bool, label_selector=None, field_selector=None,
+                                options: dict | None = None, scrub: tuple = ()) -> dict:
+        k = _kind(kind)
+        raw = await asyncio.to_thread(self._delete_collection_sync, k, namespace, label_selector, field_selector, dry_run, options)
+        return clean(k, raw, scrub)
+
+    async def pod_logs(self, namespace, pod, container=None, previous=False, tail_lines=200, limit_bytes=MAX_TEXT_BYTES,
+                   since_seconds=None, timestamps=False, scrub: tuple = ()) -> str:
+        """A container's log, scrubbed. `scrub` are the pod's Secret values (`scrub_literals` of
+        `pod_secret_values`): a container can print what it mounts, and no pattern recognises an arbitrary value.
+        The caller reads them first and does not ask for the log when they cannot all be read."""
+        lines, size = _cap(tail_lines, MAX_LOG_LINES, 200), _cap(limit_bytes, MAX_TEXT_BYTES, MAX_TEXT_BYTES)
+        catalog.segment(namespace, "namespace"), catalog.segment(pod)
+        text = await asyncio.to_thread(self._log_sync, namespace, pod, container, bool(previous), lines, size, since_seconds, bool(timestamps))
+        return clean_text(text, scrub, limit=size)
+
+    async def _streamed(self, mode, namespace, pod, container, command, stdin, timeout_seconds, max_output_bytes, scrub) -> dict:
+        seconds, size = _cap(timeout_seconds, MAX_STREAM_SECONDS, 30), _cap(max_output_bytes, MAX_TEXT_BYTES, MAX_TEXT_BYTES)
+        raw = await asyncio.to_thread(self._stream_sync, mode, namespace, pod, container, command, stdin, seconds, size)
+        return {**raw, "stdout": clean_text(raw["stdout"], scrub, size), "stderr": clean_text(raw["stderr"], scrub, size), "timeout_seconds": seconds}
+
+    async def exec(self, namespace, pod, command, container=None, stdin=None, timeout_seconds=30, max_output_bytes=MAX_TEXT_BYTES, scrub: tuple = ()) -> dict:
+        """Run `command` (an argv list, no shell) in a container: at most `timeout_seconds` and
+        `max_output_bytes` of output, then the stream is closed whether or not the command has ended."""
+        if not isinstance(command, (list, tuple)) or not command:
+            raise ValueError("exec needs a command as a non-empty list of arguments")
+        return await self._streamed("exec", namespace, pod, container, command, stdin, timeout_seconds, max_output_bytes, scrub)
+
+    async def attach(self, namespace, pod, container=None, stdin=None, timeout_seconds=30, max_output_bytes=MAX_TEXT_BYTES, scrub: tuple = ()) -> dict:
+        return await self._streamed("attach", namespace, pod, container, None, stdin, timeout_seconds, max_output_bytes, scrub)
+
+    async def proxy(self, kind, name: str, namespace: str | None = None, path: str | None = None, method: str = "GET", query=None,
+                    body=None, port=None, scheme: str | None = None, max_bytes=MAX_TEXT_BYTES, scrub: tuple = ()) -> dict:
+        """One request through the API server's proxy to a pod, a service or a node (what a port-forward is used
+        for): one bounded answer, no connection kept open."""
+        k, size = _kind(kind), _cap(max_bytes, MAX_TEXT_BYTES, MAX_TEXT_BYTES)
+        raw = await asyncio.to_thread(self._proxy_sync, k, name, namespace, path, method, query, body, size, port, scheme)
+        return {"body": clean_text(raw["body"], scrub, size, log=False), "truncated": raw["truncated"]}
+
+    async def raw_get(self, path: str, query=None, max_bytes=MAX_TEXT_BYTES) -> dict:
+        """A non-resource GET (/version, /healthz, /metrics, /openapi/v3, discovery documents)."""
+        size = _cap(max_bytes, MAX_TEXT_BYTES, MAX_TEXT_BYTES)
+        raw = await asyncio.to_thread(self._raw_get_sync, path, query, size)
+        if "json" in raw:
+            return {"json": clean(None, raw["json"]), "truncated": False}
+        return {"text": clean_text(raw["text"], limit=size, log=False), "truncated": raw["truncated"]}
+
+    async def pod_secret_values(self, namespace: str, pod: str) -> "tuple[list[str], bool]":
+        """`(values, complete)`: the values of every Secret a pod references (env, envFrom, secret and projected
+        volumes) and of the other Secrets of its namespace (a few pages, short values, best effort), as text;
+        `complete` is False when the pod or a Secret it references could not be read, so that its output could
+        show a value nothing here can scrub. Only for the scrub list of an approved exec, attach or proxy into
+        that pod: what runs there can print a mounted Secret, and no pattern recognises an arbitrary value.
+        Never returned or logged by the caller."""
+        return await asyncio.to_thread(self._pod_secret_values_sync, namespace, pod)
+
+    async def namespace_secret_values(self, namespace: str) -> "list[str]":
+        """The namespace part of `pod_secret_values` alone, for a proxied request to a Service: which pods answer
+        it is not known, but they are in this namespace. Best effort."""
+        return list(dict.fromkeys(await asyncio.to_thread(self._namespace_secret_values_sync, namespace)))[:MAX_SCRUBBED_VALUES]
+
+    async def secret_value(self, namespace: str, name: str, key: str) -> str:
+        """One key of a Secret, as text. Only for resolving a `$secretRef` while an approved operation executes;
+        the caller passes the value to that operation's `scrub` and never returns or logs it."""
+        return await asyncio.to_thread(self._secret_value_sync, namespace, name, key)
+
+    async def csr_request(self, name: str) -> str:
+        """The PEM request of a CertificateSigningRequest, which `get_clean` masks as a blob when it is long (an RSA
+        key's). It is not secret (a public key and the subject asked for); the caller parses the subject from it and
+        returns nothing else of it."""
+        kind = catalog.custom("certificates.k8s.io", "v1", "certificatesigningrequests", "CertificateSigningRequest", False)
+        raw = await asyncio.to_thread(self._get_sync, kind, name, None)
+        return base64.b64decode(((raw.get("spec") or {}).get("request")) or "").decode("utf-8")
+
+    # ------------------------------------------------------------ reads that are POSTs, any non-resource GET, port-forward
+
+    # Replaced by tests, like `_stream`: a port-forward is a websocket, not a request the stubbed transport sees.
+    _portforward = staticmethod(_k8s_portforward)
+
+    async def self_review(self, review: str, spec: dict | None = None) -> dict:
+        """One of the reviews the API server answers about the caller itself: `access` (SelfSubjectAccessReview,
+        "can I"), `rules` (SelfSubjectRulesReview, "what can I do here"), `whoami` (SelfSubjectReview). A POST on
+        the wire that stores nothing and changes nothing, so it is a read. The path is fixed here and the body is
+        built here around `spec`; nothing in it can name another user (no Impersonate headers, no user or groups
+        field: those belong to a SubjectAccessReview, which is a proposed operation). Sanitized like every answer,
+        and a SelfSubjectReview's credential id (a token's JTI, a certificate's fingerprint) is masked."""
+        if review not in SELF_REVIEWS:
+            raise ValueError(f"unknown self review {review!r} (one of {', '.join(SELF_REVIEWS)})")
+        api_version, kind, path = SELF_REVIEWS[review]
+        body = {"apiVersion": api_version, "kind": kind, "spec": dict(spec or {})}
+        raw = await asyncio.to_thread(self._request, "POST", path, [], body)
+        return clean(kind, mask_credential_ids(raw))
+
+    async def raw_get_any(self, path: str, query=None, max_bytes=MAX_TEXT_BYTES, scrub: tuple = ()) -> dict:
+        """A GET of any non-resource path the API server serves (`nonresource_path`): /logs/..., /debug/..., /flagz.
+        Only an approved get operation calls this: such answers are not objects and can hold anything, so no read
+        fetches them unapproved. Resource paths stay refused, so every object still comes through get and list, where a
+        Secret's values are masked. JSON is cleaned like any answer, text is scrubbed (and of `scrub`), bounded and
+        fenced; a binary answer (a heap profile, a gzip) is not returned at all, only its size: nothing in it could be
+        scrubbed reliably."""
+        size = _cap(max_bytes, MAX_TEXT_BYTES, MAX_TEXT_BYTES)
+        sub = nonresource_path(path)
+        pairs = [(str(k), str(v)) for k, v in (query.items() if isinstance(query, dict) else query or [])]
+        text = await asyncio.to_thread(self._send, "GET", "/" + sub, pairs, None, None, "application/json, text/plain, */*")
+        encoded = text.encode("utf-8")
+        if "\x00" in text or "\N{REPLACEMENT CHARACTER}" in text:
+            # The body was decoded with replacement characters: it is not text.
+            return {"binary": True, "bytes": len(encoded), "truncated": False}
+        if len(encoded) <= size:
+            try:
+                return {"json": clean(None, json.loads(text), scrub), "truncated": False}
+            except ValueError:
+                pass
+        return {"text": clean_text(encoded[:size].decode("utf-8", errors="replace"), scrub, limit=size, log=False), "truncated": len(encoded) > size}
+
+    def _port_forward_sync(self, namespace, pod, port, payload, timeout_seconds, max_bytes) -> dict:
+        # A client of its own, as for exec: the helper swaps the ApiClient's request function while it connects.
+        core = k8s.CoreV1Api(k8s.ApiClient(self._api.configuration))
+        try:
+            forward = self._portforward(core.connect_get_namespaced_pod_portforward, catalog.segment(pod), catalog.segment(namespace, "namespace"), ports=str(port))
+        except ApiException as exc:
+            core.api_client.close()
+            refused = re.search(r"Handshake status (\d{3})", str(exc.reason or "")) if not exc.status else None
+            if refused:
+                raise ApiException(status=int(refused.group(1)), reason=bounded(str(exc.reason), 300)) from None
+            raise
+        sock = forward.socket(port)
+        received, sent, ended = b"", 0, "time"
+        deadline = time.monotonic() + timeout_seconds
+        quiet_since = None
+        try:
+            if payload:
+                data = payload.encode("utf-8")
+                sock.settimeout(max(1.0, deadline - time.monotonic()))
+                sock.sendall(data)
+                sent = len(data)
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                sock.settimeout(min(left, _PORTFORWARD_POLL_SECONDS))
+                try:
+                    chunk = sock.recv(65536)
+                except (TimeoutError, OSError) as exc:
+                    if not isinstance(exc, TimeoutError) and "timed out" not in str(exc):
+                        ended = "closed"
+                        break
+                    # A server that keeps the connection open (HTTP keep-alive) has answered once it goes quiet.
+                    if received and quiet_since is not None and time.monotonic() - quiet_since >= _PORTFORWARD_IDLE_SECONDS:
+                        ended = "idle"
+                        break
+                    continue
+                if not chunk:
+                    ended = "closed"
+                    break
+                received += chunk
+                quiet_since = time.monotonic()
+                if len(received) > max_bytes:
+                    ended = "limit"
+                    break
+        finally:
+            try:
+                sock.close()
+                forward.close()
+            finally:
+                core.api_client.close()
+        return {"data": received, "bytes_sent": sent, "ended": ended, "error": forward.error(port)}
+
+    async def port_forward(self, namespace: str, pod: str, port: int, payload: str | None = None, timeout_seconds=10,
+                           max_bytes=MAX_TEXT_BYTES, scrub: tuple = ()) -> dict:
+        """A raw TCP exchange with one port of a pod through the API server (`kubectl port-forward`, for one
+        exchange): connect, send `payload` (text, optional), read what comes back until the pod closes the
+        connection, `max_bytes` arrive, it stays quiet for a moment after answering, or `timeout_seconds` pass;
+        then close. What comes back is the pod's own output: scrubbed (with `scrub`, the pod's Secret values),
+        bounded and fenced as untrusted like exec output. A binary answer is not returned at all: nothing in it
+        could be scrubbed reliably. Only an approved operation calls this."""
+        if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+            raise ValueError("a port-forward needs a port between 1 and 65535")
+        if payload is not None and (not isinstance(payload, str) or len(payload) > MAX_TEXT_BYTES):
+            raise ValueError(f"a port-forward payload is text of at most {MAX_TEXT_BYTES} characters")
+        seconds, size = _cap(timeout_seconds, MAX_STREAM_SECONDS, 10), _cap(max_bytes, MAX_TEXT_BYTES, MAX_TEXT_BYTES)
+        raw = await asyncio.to_thread(self._port_forward_sync, namespace, pod, port, payload, seconds, size)
+        data = raw["data"]
+        out = {"bytes_sent": raw["bytes_sent"], "bytes_received": len(data), "truncated": len(data) > size, "ended": raw["ended"], "timeout_seconds": seconds}
+        text = None
+        if b"\x00" not in data[:size]:
+            try:
+                text = data[:size].decode("utf-8")
+            except UnicodeDecodeError as exc:
+                # A multi-byte character cut by the size limit is still text.
+                text = data[: exc.start].decode("utf-8") if exc.start >= size - 4 else None
+        out["binary"] = text is None
+        out["output"] = clean_text(text, scrub, size) if text is not None else None
+        if raw.get("error"):
+            # The kubelet's words about the forward (nothing listening on the port), not the pod's.
+            out["error"] = forward_error(raw["error"], scrub)
+        return out
+
+
+def forward_error(error, scrub: tuple = ()) -> str:
+    """The kubelet's error about a port-forward (nothing listening on the port), scrubbed of `scrub` (the pod's Secret
+    values) and of anything shaped like a credential, and bounded."""
+    return bounded(redact_text(_replace_literals(str(error), scrub) if scrub else str(error)), 800)
+
+
+# The reviews `Kube.self_review` sends: about the caller only, never stored. review -> (apiVersion, kind, path).
+SELF_REVIEWS = {
+    "access": ("authorization.k8s.io/v1", "SelfSubjectAccessReview", "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"),
+    "rules": ("authorization.k8s.io/v1", "SelfSubjectRulesReview", "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews"),
+    "whoami": ("authentication.k8s.io/v1", "SelfSubjectReview", "/apis/authentication.k8s.io/v1/selfsubjectreviews"),
+}
+# How long a port-forward read waits at a time, and how long a connection that has answered may stay quiet.
+_PORTFORWARD_POLL_SECONDS = 0.5
+_PORTFORWARD_IDLE_SECONDS = 2.0
+
+
+def mask_credential_ids(review: dict) -> dict:
+    """A review whose user info's `extra` values under a key that names a credential (`authentication.kubernetes.io/
+    credential-id`: a token's JTI, a client certificate's SHA-256) are masked. Not a secret by itself, but it ties
+    an answer to one credential, and the patterns of `clean` do not recognise it."""
+    out = json.loads(json.dumps(review)) if isinstance(review, dict) else review
+    status = out.get("status") if isinstance(out, dict) else None
+    for holder in ((status or {}).get("userInfo"), (status or {}).get("user")) if isinstance(status, dict) else ():
+        extra = holder.get("extra") if isinstance(holder, dict) else None
+        if isinstance(extra, dict):
+            for key, values in extra.items():
+                if "credential" in str(key).lower():
+                    extra[key] = [mask(v) for v in values] if isinstance(values, list) else mask(values)
+    return out
+
+
+def nonresource_path(path: str | None) -> str:
+    """`path` as a non-resource path `raw_get_any` may read, or ValueError. Any root the API server serves; below /api
+    and /apis only the discovery documents (/api, /api/v1, /apis, /apis/<group>, /apis/<group>/<version>): one
+    segment more is a resource (/api/v1/namespaces/shop/secrets), read by kind so that it is sanitized as one."""
+    sub = sub_path(path)
+    segments = sub.split("/") if sub else []
+    if not segments:
+        raise ValueError("a raw read needs a path (for example /version)")
+    if (segments[0] == "api" and len(segments) > 2) or (segments[0] == "apis" and len(segments) > 3):
+        raise ValueError(f"{path!r} is a resource path: read it by kind (get or list), not as a raw path")
+    return sub
+
+
+MAX_POD_SECRETS = 30
+MAX_NAMESPACE_SECRETS = 200
+_NAMESPACE_SECRET_PAGES = 5
+MAX_SCRUBBED_VALUES = 3000
+# Of a Secret the pod does not reference, only values a command would plausibly print: not a Helm release
+# archive, not a certificate bundle.
+_MAX_UNREFERENCED_VALUE_CHARS = 4096
+
+
+def namespace_secret_texts(secret: dict) -> list:
+    if str(secret.get("type") or "").startswith("helm.sh/"):
+        return []
+    return [text for text in secret_texts(secret.get("data") or {}) if len(text) <= _MAX_UNREFERENCED_VALUE_CHARS]
+
+# Shorter values are not scrubbed literally: "1", "on" or "db" would blank out half of any output.
+_MIN_SCRUBBED_CHARS = 4
+
+
+def pod_secret_refs(spec: dict) -> dict:
+    """Secret name -> the keys a pod spec uses of it (None: all of them)."""
+    refs: dict = {}
+
+    def use(name, key=None):
+        if not isinstance(name, str) or not name:
+            return
+        if key is None or refs.get(name, ...) is None:
+            refs[name] = None
+        else:
+            refs.setdefault(name, set()).add(key)
+
+    for group in ("containers", "initContainers", "ephemeralContainers"):
+        for container in spec.get(group) or []:
+            if not isinstance(container, dict):
+                continue
+            for env in container.get("env") or []:
+                ref = ((env or {}).get("valueFrom") or {}).get("secretKeyRef") or {}
+                use(ref.get("name"), ref.get("key"))
+            for source in container.get("envFrom") or []:
+                use(((source or {}).get("secretRef") or {}).get("name"))
+    for volume in spec.get("volumes") or []:
+        if not isinstance(volume, dict):
+            continue
+        use((volume.get("secret") or {}).get("secretName"))
+        for source in (volume.get("projected") or {}).get("sources") or []:
+            use(((source or {}).get("secret") or {}).get("name"))
+    return refs
+
+
+def secret_texts(data: dict, keys=None) -> list:
+    """A Secret's `data` values as the text a process sees them as (whole, and stripped of surrounding
+    whitespace); binary values and very short ones are left out."""
+    out = []
+    for key, value in (data or {}).items():
+        if keys is not None and key not in keys:
+            continue
+        try:
+            text = base64.b64decode(value).decode("utf-8")
+        except (ValueError, UnicodeDecodeError, TypeError):
+            continue
+        for form in {text, text.strip()}:
+            if len(form) >= _MIN_SCRUBBED_CHARS:
+                out.append(form)
+    return out
+
+
+# What stands for text a pod produced when the Secrets it can read could not all be read: the text could hold one of
+# their values, and nothing here could tell.
+POD_TEXT_WITHHELD = (
+    "[withheld: the Secrets this pod can read could not all be read, so this text could not be scrubbed of their values]"
+)
+# For how many pods one answer reads Secrets. Text of further pods is withheld, not shown unscrubbed.
+MAX_SCRUBBED_PODS = 50
+# Components whose events about a pod are their own words (why it was not scheduled, that a node is being added),
+# never text the pod produced.
+_OWN_WORDS_SOURCES = frozenset({"default-scheduler", "cluster-autoscaler"})
+_STATUS_GROUPS = ("initContainerStatuses", "containerStatuses", "ephemeralContainerStatuses")
+
+
+class PodText:
+    """Scrubs what a pod itself produced out of an unapproved read: a container's log, its termination and waiting
+    messages (the termination log, or the end of its log), and the messages of events about it (a failed probe's
+    output, a hook's). Each is cleared of the values of the Secrets the pod references and of its namespace's,
+    literally, as an approved exec's output is (`Kube.pod_secret_values`); when those cannot all be read the text
+    is withheld. One instance serves one answer: a pod's Secrets are read once, and for at most
+    `MAX_SCRUBBED_PODS` pods."""
+
+    def __init__(self, kube):
+        self._kube = kube
+        self._known: dict = {}
+
+    async def values(self, namespace, pod) -> tuple:
+        """`(literals, complete)` for one pod; `((), False)` when they could not be read or the answer already
+        covers `MAX_SCRUBBED_PODS` pods."""
+        key = (namespace, pod)
+        if key not in self._known:
+            if len(self._known) >= MAX_SCRUBBED_PODS:
+                return (), False
+            try:
+                found, complete = await self._kube.pod_secret_values(namespace, pod)
+            except Exception:  # noqa: BLE001 — unread is unscrubbed
+                found, complete = [], False
+            self._known[key] = (scrub_literals(found), bool(complete))
+        return self._known[key]
+
+    async def scrub(self, namespace, pod, text):
+        if not isinstance(text, str) or not text.strip():
+            return text
+        if not namespace or not pod:
+            return POD_TEXT_WITHHELD
+        literals, complete = await self.values(namespace, pod)
+        return _replace_literals(text, literals) if complete else POD_TEXT_WITHHELD
+
+    async def pod(self, obj):
+        """A Pod (as the API writes it, raw or cleaned) with its containers' termination and waiting messages scrubbed."""
+        status = obj.get("status") if isinstance(obj, dict) else None
+        if not isinstance(status, dict):
+            return obj
+        meta = obj.get("metadata") or {}
+        changed = {}
+        for group in _STATUS_GROUPS:
+            if not isinstance(status.get(group), list):
+                continue
+            rows = []
+            for row in status[group]:
+                if isinstance(row, dict):
+                    row = dict(row)
+                    for key in ("state", "lastState"):
+                        state = row.get(key)
+                        if not isinstance(state, dict):
+                            continue
+                        state = dict(state)
+                        for phase in ("terminated", "waiting"):
+                            if isinstance(state.get(phase), dict) and state[phase].get("message"):
+                                state[phase] = {**state[phase], "message": await self.scrub(meta.get("namespace"), meta.get("name"), state[phase]["message"])}
+                        row[key] = state
+                rows.append(row)
+            changed[group] = rows
+        return {**obj, "status": {**status, **changed}} if changed else obj
+
+    async def event(self, obj):
+        """An Event (core or events.k8s.io) about a Pod with its message scrubbed."""
+        if not isinstance(obj, dict):
+            return obj
+        about = obj.get("involvedObject") if isinstance(obj.get("involvedObject"), dict) else obj.get("regarding")
+        if not isinstance(about, dict) or about.get("kind") != "Pod":
+            return obj
+        source = obj.get("source") if isinstance(obj.get("source"), dict) else {}
+        if (source.get("component") or obj.get("reportingController") or obj.get("reportingComponent")) in _OWN_WORDS_SOURCES:
+            return obj
+        namespace = about.get("namespace") or (obj.get("metadata") or {}).get("namespace")
+        out = dict(obj)
+        for key in ("message", "note"):
+            if out.get(key):
+                out[key] = await self.scrub(namespace, about.get("name"), out[key])
+        return out
+
+    async def objects(self, kind, value):
+        """`value` (an object, a list of them, or a watch's `{"events": [{"object"}]}`) of `kind`, scrubbed where the
+        kind is a Pod or an Event; anything else is returned as it is."""
+        name = kind.name if isinstance(kind, Kind) else kind
+        group = kind.group if isinstance(kind, Kind) else ""
+        one = self.pod if (name == "Pod" and not group) else (self.event if (name == "Event" and group in ("", "events.k8s.io")) else None)
+        if one is None:
+            return value
+        if isinstance(value, Listing):
+            out = Listing([await one(item) for item in value])
+            out.incomplete = value.incomplete
+            return out
+        if isinstance(value, list):
+            return [await one(item) for item in value]
+        if isinstance(value, dict) and isinstance(value.get("events"), list) and "kind" not in value:
+            return {**value, "events": [{**e, "object": await one(e.get("object"))} if isinstance(e, dict) else e for e in value["events"]]}
+        return await one(value)
+
+
+def _answer_kind(kind: Kind, subresource: str | None):
+    """What a write's answer is cleaned as: the kind itself, a TokenRequest for the `token` subresource, and for
+    any other subresource whatever the answer says it is (a Scale, an Eviction's Status)."""
+    if not subresource:
+        return kind
+    return "TokenRequest" if subresource == "token" else (kind if subresource in ("status", "resize", "finalize", "approval", "ephemeralcontainers") else None)
 
 
 _lock = threading.Lock()
@@ -217,16 +1394,18 @@ def api_status(exc: Exception) -> int | None:
     return exc.status if isinstance(exc, ApiException) else None
 
 
-def safe_error(exc: Exception) -> str:
+def safe_error(exc: Exception, scrub: tuple = ()) -> str:
     """An API/transport error as text that is safe to return: the server's
     message can echo object content, so it is scrubbed and bounded."""
     if isinstance(exc, ApiException):
         message = exc.reason or ""
         try:
             message = json.loads(exc.body or "{}").get("message") or message
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, AttributeError):
             pass
         text = f"HTTP {exc.status} {exc.reason or ''}: {message}".strip()
     else:
         text = f"{type(exc).__name__}: {exc}"
+    if scrub:
+        text = _replace_literals(text, scrub)
     return bounded(redact_text(text), 800)

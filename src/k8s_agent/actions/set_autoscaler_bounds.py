@@ -1,5 +1,6 @@
 """`set_autoscaler_bounds`: a KEDA ScaledObject's or HPA's min/max — only on a request that names the
-autoscaler and the values; never below 1; KEDA's generated HPAs are never patched."""
+autoscaler and the values; a bound of 0 is a `critical` risk, a negative one is refused; KEDA's generated HPAs are
+never patched (KEDA would overwrite them)."""
 
 from ..stepkit import refusal
 from ..tools import governance, policy
@@ -104,12 +105,15 @@ def _plan_autoscaler(ctx, dep, autoscaler, change, threshold):
             continue
         if not policy.quote_in_prompt(change.get(f"{bound}_quote"), ctx.prompt, value):
             return None, refusal(f"The request does not state the autoscaler {bound} explicitly enough to act on.")
+        other = "max" if bound == "min" else "min"
+        if not policy.quote_binds(change.get(f"{bound}_quote"), policy.BOUND_WORDS[bound], policy.BOUND_WORDS[other], _int(change.get(other)) == value):
+            return None, refusal(f"The request states {value} as the autoscaler {other} ({change.get(f'{bound}_quote')!r}), not its {bound}; nothing was proposed.")
         new[bound] = value
     if not new:
         return None, refusal("The request names the autoscaler but no min or max value to set.")
     for bound, value in new.items():
-        if value < policy.REPLICA_FLOOR:
-            return None, refusal(f"An autoscaler {bound} below {policy.REPLICA_FLOOR} is never set by this agent (requested {value}).")
+        if value < 0:
+            return None, refusal(f"An autoscaler {bound} cannot be negative (requested {value}).")
     final_min = new.get("min", autoscaler.get("min"))
     final_max = new.get("max", autoscaler.get("max"))
     if final_min is not None and final_max is not None and final_max < final_min:
@@ -141,6 +145,16 @@ def _plan_autoscaler(ctx, dep, autoscaler, change, threshold):
         "after": dict(new),
         "scale_down": final_max is not None and final_max < current_replicas,
         "high_replicas": any(v > threshold for v in new.values()),
+        "risks": [
+            {
+                "level": "critical",
+                "message": f"{label} {bound} 0 lets {dep['namespace']}/{dep['name']} scale to no pods at all"
+                + (" and stops it outright" if bound == "max" else " when it is idle")
+                + ("" if autoscaler["kind"] == "ScaledObject" or bound == "max" else "; an HPA accepts minReplicas 0 only with the HPAScaleToZero feature gate"),
+            }
+            for bound, value in new.items()
+            if value == 0
+        ],
         "new_pods": max(0, (new.get("min") or 0) - current_replicas),
         "changed_object": {"kind": autoscaler["kind"], "name": autoscaler["name"], "labels": autoscaler.get("labels") or {}, "annotations": autoscaler.get("annotations") or {}},
         "rendered_changes": rendered,

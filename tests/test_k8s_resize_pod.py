@@ -97,10 +97,13 @@ async def test_a_resize_back_to_the_template_value_has_nothing_to_persist(cluste
     assert "already holds these values" in pa["persistence"]["reason"]
 
 
-async def test_memory_is_refused_in_place_unless_the_container_restarts_for_it(cluster):
-    result = await _propose(cluster, "resize pod checkout-1 in place: memory limit 3Gi", _MEM_LIMIT)
-    assert "memory resizePolicy NotRequired" in result["refusal"]["reason"]
-    assert "pending_action" not in result
+async def test_memory_without_a_restart_policy_is_proposed_with_a_risk(cluster):
+    # Memory without RestartContainer is a risk, not a refusal: only what the API server itself rejects is refused
+    # (tests/test_k8s_features.py, per version).
+    _set_limits(cluster, memory="2Gi")
+    pa = (await _propose(cluster, "resize pod checkout-1 in place: memory limit 3Gi", _MEM_LIMIT))["pending_action"]
+    [risk] = [r for r in pa["risks"] if "memory resizePolicy NotRequired" in r["message"]]
+    assert risk["level"] == "medium" and "without a restart" in risk["message"] and pa["risk_tier"] == "medium"
 
 
 async def test_memory_with_restart_container_is_proposed_as_medium(cluster):
@@ -151,11 +154,14 @@ async def test_an_old_kubelet_on_the_pods_node_is_refused(cluster):
     assert "runs kubelet v1.32.4-eks-1" in result["refusal"]["reason"]
 
 
-async def test_a_request_increase_must_fit_the_pods_own_node(cluster):
+async def test_a_request_increase_beyond_the_pods_own_node_is_proposed_as_a_high_risk(cluster):
     # node-a: 7910m allocatable, 910m (ds-a) + 500m (checkout-1) + 500m (worker-1) requested -> 6000m free.
     change = _change(action="resize_pod", pod="checkout-1", container="app", resources={"requests": {"cpu": {"value": "7", "quote": "cpu request 7"}}, "limits": {"cpu": {"value": "7", "quote": "cpu limit 7"}}})
-    result = await _propose(cluster, "resize pod checkout-1 in place: cpu request 7, cpu limit 7", change)
-    assert "node-a has 6 cpu left unrequested" in result["refusal"]["reason"]
+    pa = (await _propose(cluster, "resize pod checkout-1 in place: cpu request 7, cpu limit 7", change))["pending_action"]
+    assert pa["resources"] == {"requests": {"cpu": "7"}, "limits": {"cpu": "7"}}  # as asked, not lowered to what fits
+    [pending] = [r for r in pa["risks"] if "node-a has 6 cpu left unrequested" in r["message"]]
+    assert pending["level"] == "high" and "pending" in pending["message"]
+    assert pa["risk_tier"] == "high"
 
 
 async def test_a_qos_class_change_is_refused(cluster):
@@ -305,17 +311,21 @@ async def test_naming_a_pod_without_asking_for_in_place_plans_the_deployment_cha
     assert pa["action"] == "set_resources" and pa["target"]["kind"] == "Deployment"
 
 
-async def test_a_cluster_below_the_version_floor_is_refused_even_when_it_serves_resize(cluster):
-    cluster.server_git_version = "v1.34.12-eks-91f89a9"  # prod today: pods/resize served as beta
-    result = await _propose(cluster, "resize pod checkout-1 in place: cpu limit 2", _CPU_LIMIT)
-    assert "only from 1.35" in result["refusal"]["reason"] and "v1.34.12" in result["refusal"]["reason"]
+async def test_a_1_34_cluster_that_serves_resize_is_proposed(cluster):
+    # Was refused by a hard-coded 1.35 floor. 1.33-1.34 serve pods/resize as beta, on by default: this fake answers
+    # no metrics, so the static table says so (tests/test_k8s_features.py has the per-version matrix).
+    cluster.server_git_version = "v1.34.12-eks-91f89a9"  # prod today
+    pa = (await _propose(cluster, "resize pod checkout-1 in place: cpu limit 2", _CPU_LIMIT))["pending_action"]
+    shown = pa["snapshot"]["features"]
+    assert shown["api_server"]["source"] == "static" and shown["api_server"]["stage"] == "beta" and shown["api_server"]["enabled"] is True
 
 
-async def test_a_kubelet_below_the_floor_is_refused(cluster):
+async def test_a_1_34_kubelet_is_allowed_where_its_beta_gate_is_on_by_default(cluster):
+    # Was refused by a hard-coded 1.35 floor.
     node_a = next(n for n in cluster.objects["Node"] if n["metadata"]["name"] == "node-a")
     node_a["status"]["nodeInfo"]["kubeletVersion"] = "v1.34.2-eks-1"
-    result = await _propose(cluster, "resize pod checkout-1 in place: cpu limit 2", _CPU_LIMIT)
-    assert "runs kubelet v1.34.2-eks-1" in result["refusal"]["reason"]
+    pa = (await _propose(cluster, "resize pod checkout-1 in place: cpu limit 2", _CPU_LIMIT))["pending_action"]
+    assert pa["snapshot"]["features"]["kubelet"]["stage"] == "beta" and pa["snapshot"]["features"]["kubelet"]["version"] == "1.34"
 
 
 async def test_a_cpu_resize_without_restart_has_no_startup_estimate(cluster):

@@ -13,6 +13,7 @@ from a2a.types import (
     AgentCard,
     AgentInterface,
     APIKeySecurityScheme,
+    HTTPAuthSecurityScheme,
     SecurityRequirement,
     SecurityScheme,
     StringList,
@@ -23,10 +24,41 @@ from common.agent_meta import get_agent_meta
 from common.settings import Settings
 
 _API_KEY_SCHEME_NAME = "apiKeyAuth"
+_BEARER_SCHEME_NAME = "bearerAuth"
+
+
+def _security(settings: Settings) -> tuple[dict[str, SecurityScheme], list[SecurityRequirement]]:
+    """The schemes this deployment accepts (AGENT_AUTH_MODE), and only those: a caller reads the
+    card to learn how to authenticate. Each requirement is an alternative, so with both schemes
+    on, either one is enough."""
+    schemes: dict[str, SecurityScheme] = {}
+    if settings.api_keys_accepted or not settings.jwt_accepted:
+        schemes[_API_KEY_SCHEME_NAME] = SecurityScheme(
+            api_key_security_scheme=APIKeySecurityScheme(
+                location="header",
+                name="x-api-key",
+                description="One of the keys configured in this agent's AGENT_API_KEYS.",
+            )
+        )
+    if settings.jwt_accepted:
+        schemes[_BEARER_SCHEME_NAME] = SecurityScheme(
+            http_auth_security_scheme=HTTPAuthSecurityScheme(
+                scheme="Bearer",
+                bearer_format="JWT",
+                description=(
+                    f"A JWT signed with {' or '.join(sorted(settings.jwt_algorithm_set))} by a caller whose "
+                    "public key this agent holds, one per request: "
+                    f"aud {settings.jwt_audience}, exp at most "
+                    f"{settings.agent_jwt_max_lifetime_seconds:g} s after iat, a unique jti, and iss and sub."
+                ),
+            )
+        )
+    return schemes, [SecurityRequirement(schemes={name: StringList(list=[])}) for name in schemes]
 
 
 def build_agent_card(settings: Settings) -> AgentCard:
     meta = get_agent_meta(settings.agent_kind)
+    security_schemes, security_requirements = _security(settings)
     return AgentCard(
         name=settings.agent_name,
         description=meta.description,
@@ -51,16 +83,8 @@ def build_agent_card(settings: Settings) -> AgentCard:
             streaming=False,  # message/stream (SSE) not implemented — every request is a Task either way
             push_notifications=True,  # tasks/pushNotificationConfig/* — real, SDK-backed (see a2a_server/wiring.py)
         ),
-        security_schemes={
-            _API_KEY_SCHEME_NAME: SecurityScheme(
-                api_key_security_scheme=APIKeySecurityScheme(
-                    location="header",
-                    name="x-api-key",
-                    description="One of the keys configured in this agent's AGENT_API_KEYS.",
-                )
-            )
-        },
-        security_requirements=[SecurityRequirement(schemes={_API_KEY_SCHEME_NAME: StringList(list=[])})],
+        security_schemes=security_schemes,
+        security_requirements=security_requirements,
         default_input_modes=["text/plain", "application/json"],
         default_output_modes=["text/plain", "application/json"],
         skills=[meta.skill],

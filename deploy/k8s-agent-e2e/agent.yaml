@@ -4,10 +4,16 @@
 #   __IMAGE_TAG__     image tag of ari-agent-api and ari-k8s-agent-worker
 #   __TEMPORAL_HOST__ Temporal frontend host:port reachable from the cluster
 # Apply docs/examples/k8s-rbac.yaml too — it defines the worker's
-# ServiceAccount and its (enumerated) permissions.
+# ServiceAccount and its permissions (everything the API server serves).
 # The Secret `ari-k8s-agent-env` (AGENT_API_KEYS,
-# TEMPORAL_PAYLOAD_ENCRYPTION_KEY) is created from environment variables,
-# never from a file in this repository.
+# TEMPORAL_PAYLOAD_ENCRYPTION_KEY) and the worker-only Secret
+# `ari-k8s-agent-sealing` (key `key`: K8S_AGENT_SEALING_KEY) are created from
+# generated values, never from a file in this repository. Without the sealing key
+# every generic proposal is refused (refusal.sealing_key_missing).
+# Requests are authenticated by API key (real keys: the API does not start with the development key
+# or with none) and a confirmation is a bare id, which AGENT_ALLOW_UNSIGNED_APPROVALS=true permits.
+# To run the script with signed credentials, set AGENT_AUTH_MODE, AGENT_APPROVAL_PUBLIC_KEYS, ... on the
+# API Deployment's env (docs/DEVELOPER_GUIDE.md section 11) and remove AGENT_ALLOW_UNSIGNED_APPROVALS.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -30,12 +36,14 @@ spec:
       containers:
         - name: api
           image: docker.io/insightfinderinc/ari-agent-api:__IMAGE_TAG__
-          command: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+          command: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
           ports: [{containerPort: 8000}]
           env:
             - {name: AGENT_KIND, value: k8s}
             - {name: AGENT_NAME, value: ARI Kubernetes Agent}
             - {name: AGENT_PUBLIC_URL, value: "http://ari-k8s-api.ari-k8s-agent"}
+            # Accepts a confirmation without a signed approval.
+            - {name: AGENT_ALLOW_UNSIGNED_APPROVALS, value: "true"}
             - {name: TEMPORAL_HOST, value: "__TEMPORAL_HOST__"}
             - {name: TEMPORAL_NAMESPACE, value: k8s-ari-agent}
             - {name: TEMPORAL_TASK_QUEUE, value: k8s-ari-queue}
@@ -77,6 +85,12 @@ spec:
             - {name: TEMPORAL_NAMESPACE, value: k8s-ari-agent}
             - {name: TEMPORAL_TASK_QUEUE, value: k8s-ari-queue}
             - {name: SANDBOX_ROOT, value: /tmp/ari-agent-sandbox}
+            # Seals a generic proposal's operations; only the worker has it (the API never reads it).
+            - name: K8S_AGENT_SEALING_KEY
+              valueFrom: {secretKeyRef: {name: ari-k8s-agent-sealing, key: key}}
+            # What counts as the agent itself (touches_agent_itself): this namespace and these names.
+            - {name: K8S_AGENT_SELF_NAMESPACE, value: ari-k8s-agent}
+            - {name: K8S_AGENT_SELF_NAMES, value: "ari-k8s-api,ari-k8s-worker,ari-k8s-agent,ari-k8s-agent-env,ari-k8s-agent-sealing"}
           envFrom:
             - secretRef: {name: ari-k8s-agent-env}
           securityContext:

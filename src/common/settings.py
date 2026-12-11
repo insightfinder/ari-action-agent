@@ -14,6 +14,16 @@ from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+# The key a process accepts when nothing configures one: local development only.
+DEFAULT_DEV_API_KEY = "change-me-dev-key"
+# Where a process nobody configured says it lives. Not an audience: every such agent shares it.
+DEFAULT_PUBLIC_URL = "http://localhost:8000"
+
+
+def _csv(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -50,13 +60,71 @@ class Settings(BaseSettings):
     allow_plaintext_temporal_payloads: bool = False
 
     # Inbound auth: API keys this agent accepts on `x-api-key`.
-    agent_api_keys: str = "change-me-dev-key"
+    agent_api_keys: str = DEFAULT_DEV_API_KEY
+
+    # --- Entry security (common/a2a_server; docs/DEVELOPER_GUIDE.md §11) ---
+    # Every control below is off by default, so a deployment that sets none
+    # of these behaves as it did before they existed.
+
+    # AGENT_AUTH_MODE: api_key (x-api-key only) | jwt (signed request tokens
+    # only) | api_key_or_jwt (either; for migrating callers).
+    agent_auth_mode: str = "api_key"
+    # More API keys, from a file (a mounted Secret): one entry per line or
+    # comma-separated, `#` starts a comment. Re-read when the file changes.
+    # With it set, the built-in development key is no longer accepted.
+    agent_api_keys_file: str = ""
+    # true: every entry (env and file) is `<id>:<key>`, split at the first
+    # colon; the id names the caller in the audit log. Off by default because
+    # an existing key may itself contain a colon.
+    agent_api_key_ids: bool = False
+    # Proxies (CIDRs, comma-separated) whose X-Forwarded-For is believed when
+    # working out the client address. Empty: the TCP peer is the client.
+    agent_trusted_proxy_cidrs: str = ""
+    # Failed authentications from one client address within the window before
+    # that address is locked out. 0 turns the limit off. Counted in memory,
+    # so per API replica.
+    agent_auth_max_failures: int = 0
+    agent_auth_failure_window_seconds: float = 60
+    agent_auth_lockout_seconds: float = 300
+
+    # Signed request tokens (`Authorization: Bearer <JWT>`). Public keys only:
+    # PEM blocks in the variable, and/or a file holding PEM blocks or a JWKS.
+    agent_jwt_public_keys: str = ""
+    agent_jwt_public_keys_file: str = ""
+    # Accepted `iss` values, comma-separated. Required when JWTs are accepted.
+    agent_jwt_issuers: str = ""
+    # The `aud` a token must name. Empty: agent_public_url.
+    agent_jwt_audience: str = ""
+    # EdDSA (Ed25519) by default; add ES256 to accept P-256 keys as well.
+    agent_jwt_algorithms: str = "EdDSA"
+    agent_jwt_max_lifetime_seconds: float = 300
+    # Allowed clock difference for request and approval tokens.
+    agent_token_clock_skew_seconds: float = 30
+
+    # Signed approvals. Setting either makes every confirm_pending_action
+    # need an approval_token signed by one of these keys (EdDSA), which must
+    # not be request-token keys.
+    agent_approval_public_keys: str = ""
+    agent_approval_public_keys_file: str = ""
+    agent_approval_max_lifetime_seconds: float = 300
+    # AGENT_ALLOW_UNSIGNED_APPROVALS: the k8s kind refuses to start without
+    # approval keys unless this is true. Then a confirmation is a bare id,
+    # accepted from any caller with a credential. Other kinds do not read it.
+    agent_allow_unsigned_approvals: bool = False
+
+    # Kill switch for confirmations. The file (a mounted ConfigMap key holding
+    # true/false) is read on every confirmation; both must allow writes.
+    agent_writes_enabled: bool = True
+    agent_writes_switch_file: str = ""
+
+    # One `a2a_audit` log event per request and per task decision.
+    agent_audit_log: bool = False
 
     agent_name: str = "ARI On-Call Agent"
 
     commit_author_name: str = "ARI Agent"
     commit_author_email: str = "support@insightfinder.com"
-    agent_public_url: str = "http://localhost:8000"
+    agent_public_url: str = DEFAULT_PUBLIC_URL
 
     sandbox_root: str = "/tmp/ari-agent-sandbox"
 
@@ -150,6 +218,58 @@ class Settings(BaseSettings):
     @property
     def api_key_set(self) -> set[str]:
         return {k.strip() for k in self.agent_api_keys.split(",") if k.strip()}
+
+    @property
+    def auth_mode(self) -> str:
+        return self.agent_auth_mode.strip().lower()
+
+    @property
+    def api_keys_accepted(self) -> bool:
+        return self.auth_mode in ("api_key", "api_key_or_jwt")
+
+    @property
+    def jwt_accepted(self) -> bool:
+        return self.auth_mode in ("jwt", "api_key_or_jwt")
+
+    @property
+    def jwt_issuer_set(self) -> set[str]:
+        return set(_csv(self.agent_jwt_issuers))
+
+    @property
+    def jwt_audience(self) -> str:
+        return self.agent_jwt_audience.strip() or self.agent_public_url
+
+    @property
+    def jwt_algorithm_set(self) -> set[str]:
+        return set(_csv(self.agent_jwt_algorithms))
+
+    @property
+    def trusted_proxy_cidrs(self) -> list[str]:
+        return _csv(self.agent_trusted_proxy_cidrs)
+
+    @property
+    def entry_security_configured(self) -> bool:
+        """Whether any entry-security setting differs from its default: this is a deployment
+        someone is securing, not a process started with nothing set."""
+        return bool(
+            self.auth_mode != "api_key"
+            or self.agent_api_keys_file.strip()
+            or self.agent_api_key_ids
+            or self.trusted_proxy_cidrs
+            or self.agent_auth_max_failures > 0
+            or self.agent_jwt_public_keys.strip()
+            or self.agent_jwt_public_keys_file.strip()
+            or self.agent_jwt_issuers.strip()
+            or self.agent_jwt_audience.strip()
+            or self.approvals_required
+            or not self.agent_writes_enabled
+            or self.agent_writes_switch_file.strip()
+            or self.agent_audit_log
+        )
+
+    @property
+    def approvals_required(self) -> bool:
+        return bool(self.agent_approval_public_keys.strip() or self.agent_approval_public_keys_file.strip())
 
 
 @lru_cache

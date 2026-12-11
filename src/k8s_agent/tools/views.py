@@ -170,7 +170,7 @@ def _tolerations(spec: dict) -> list[dict]:
     ]
 
 
-# Set by `kubectl rollout restart` (and this agent's restart_rollout) on the pod template: changing it rolls the pods.
+# Set by `kubectl rollout restart` (and this agent's rollout_restart) on the pod template: changing it rolls the pods.
 RESTARTED_AT = "kubectl.kubernetes.io/restartedAt"
 
 
@@ -308,6 +308,16 @@ def _resize_policy(container: dict) -> dict:
     return policy
 
 
+def _kubelet_version(info: dict) -> str | None:
+    """A node's `kubeletVersion`, only when it is a Kubernetes version. The node writes it itself (its kubelet, or
+    whoever can patch the Node's status) and it reaches listings and evidence lines a model reads, so anything else
+    (a 3,000-character value, a sentence) is "unknown" (None). The check is `features.version_text`, imported where
+    it is used: `features` imports the client, which imports the catalog, which imports this module."""
+    from .features import version_text
+
+    return version_text((info or {}).get("kubeletVersion"))
+
+
 def node_view(raw: dict) -> dict:
     meta = _meta(raw)
     spec = raw.get("spec") or {}
@@ -317,8 +327,8 @@ def node_view(raw: dict) -> dict:
     return {
         "name": meta.get("name"),
         "labels": labels,
-        "instance_type": labels.get("node.kubernetes.io/instance-type") or labels.get("beta.kubernetes.io/instance-type"),
-        "node_group": labels.get("eks.amazonaws.com/nodegroup"),
+        "instance_type": _message(labels.get("node.kubernetes.io/instance-type") or labels.get("beta.kubernetes.io/instance-type")),
+        "node_group": _message(labels.get("eks.amazonaws.com/nodegroup")),
         "ready": ready,
         "unschedulable": bool(spec.get("unschedulable")),
         "taints": [
@@ -327,7 +337,7 @@ def node_view(raw: dict) -> dict:
         "allocatable": {k: str(v) for k, v in (status.get("allocatable") or {}).items() if k in ("cpu", "memory")},
         "capacity": {k: str(v) for k, v in (status.get("capacity") or {}).items() if k in ("cpu", "memory")},
         # The kubelet performs an in-place resize, so its version (not the control plane's) decides support.
-        "kubelet_version": (status.get("nodeInfo") or {}).get("kubeletVersion"),
+        "kubelet_version": _kubelet_version(status.get("nodeInfo")),
     }
 
 
@@ -425,7 +435,7 @@ def pvc_view(raw: dict) -> dict:
     return {"name": meta.get("name"), "access_modes": list((raw.get("spec") or {}).get("accessModes") or [])}
 
 
-# ---------------------------------------------------------------- more kinds (II-25740)
+# ---------------------------------------------------------------- more kinds
 #
 # Same rule as above: only the fields listed are copied. Nothing here copies env, args, command,
 # volume definitions, ConfigMap values or Secret anything.
@@ -861,11 +871,11 @@ def node_full_view(raw: dict) -> dict:
         "kind": "Node",
         "created_at": _created(raw),
         "conditions": _conditions(status),
-        "kubelet_version": info.get("kubeletVersion"),
-        "os_image": info.get("osImage"),
-        "container_runtime": info.get("containerRuntimeVersion"),
-        "architecture": info.get("architecture"),
-        "zone": (_meta(raw).get("labels") or {}).get("topology.kubernetes.io/zone"),
+        "kubelet_version": _kubelet_version(info),
+        "os_image": _message(info.get("osImage")),
+        "container_runtime": _message(info.get("containerRuntimeVersion")),
+        "architecture": _message(info.get("architecture")),
+        "zone": _message((_meta(raw).get("labels") or {}).get("topology.kubernetes.io/zone")),
         "capacity_pods": str((status.get("capacity") or {}).get("pods") or ""),
         "allocatable_pods": str((status.get("allocatable") or {}).get("pods") or ""),
     }
@@ -915,6 +925,24 @@ def custom_view(raw: dict) -> dict:
         "status": _scalars(status),
         "conditions": _conditions(status) if isinstance(status, dict) else [],
     }
+
+
+def table_fields(raw: dict) -> dict:
+    """Flat scalar fields of any object, for a listing when the API server prints no Table of its kind: the
+    top-level scalars (a Secret's `type`), then `spec.<key>` and `status.<key>` scalars, redacted and bounded
+    like `custom_view`'s. Nested content is never copied (a Secret's `data`, a custom resource's embedded
+    configuration), and the `.`-joined names are `custom_view`'s keys flattened, so a column is named like the
+    field it shows."""
+    out = {
+        key: value if not isinstance(value, str) else _message(value)
+        for key, value in raw.items()
+        if key not in ("apiVersion", "kind", "metadata", "spec", "status") and isinstance(value, (str, int, float, bool))
+    }
+    for section in ("spec", "status"):
+        body = raw.get(section)
+        for key, value in (_scalars(body) if isinstance(body, dict) else {}).items():
+            out[f"{section}.{key}"] = value
+    return out
 
 
 def pod_metrics_view(raw: dict) -> dict:

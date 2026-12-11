@@ -32,7 +32,7 @@ The same engine hosts several independently deployed *agent kinds* (`AGENT_KIND`
 | Kind | What it does | Worker image |
 |---|---|---|
 | `oncall` | Code analysis and fixes, pull request after approval, Agent Skills | `ari-oncall-agent-worker` (`Dockerfile.oncall`) |
-| `k8s` | Tables of any readable kind (e.g. every pod's CPU/memory limits and usage); Pod-level health of the cluster it runs in; changes to Deployments only — scaling, KEDA/HPA bounds, CPU/memory (of a Deployment, or in place on one running pod where the cluster supports in-place pod resize), rolling restarts, deleting one pod for the Deployment to replace, more time for a container to start (a startup probe) — plus growing a StatefulSet's claim-template PVC (never smaller) — each proposed first and applied only after a person approves; StatefulSets, DaemonSets, CronJobs, nodes and protected namespaces/workloads are otherwise read only (see [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) §10; artifacts, action names and cross-repo notes in [`docs/K8S_AGENT_INTERFACE.md`](docs/K8S_AGENT_INTERFACE.md)) | `ari-k8s-agent-worker` (`Dockerfile.k8s`) |
+| `k8s` | Every operation the Kubernetes API offers on the cluster it runs in, on any kind including custom resources (discovered live): reads of anything (Secret values always masked), Pod-level health, and any change — the typed actions, named in kubectl's word order (scale, KEDA/HPA bounds, CPU/memory incl. in-place pod resize where the cluster's feature gates allow it, rollout restart/undo/pause/resume, set image, pod delete, startup probe, CronJob suspend/resume/run now, node cordon/uncordon/drain, PVC growth, Flux reconcile/suspend/resume of a HelmRelease, Kustomization or source, label/annotate of any kind, node taint, set env/serviceaccount/selector/subject, autoscale (HPA), expose, run, debug (ephemeral container, node, pod copy), scale of any kind with a scale subresource; on Deployments, StatefulSets and DaemonSets where they apply; and from the request alone: delete of any kind with per-kind blast radius, the kubectl create generators (secret, configmap, namespace, serviceaccount, role/clusterrole and bindings, quota, priorityclass, pdb, deployment, service, ingress, cronjob, job, token) and certificate approve/deny) or generic operations (create/update/patch/apply/delete/deletecollection, exec/attach/proxy, subresources) — each change proposed first (dry-run, risk tier, guardrail metadata) and applied only after a person approves it; what is allowed is decided by the caller's guardrail (mcp-service). Its API does not start with the development API key or with none, and does not start without approval keys (`AGENT_APPROVAL_PUBLIC_KEYS`): unsigned approvals need the explicit opt-out `AGENT_ALLOW_UNSIGNED_APPROVALS=true`. See [`docs/K8S_AGENT_INTERFACE.md`](docs/K8S_AGENT_INTERFACE.md) for the caller contract (calling, authentication, signed approvals, every capability, action and result) and [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) §10 and §11 for deployment and the entry-security settings | `ari-k8s-agent-worker` (`Dockerfile.k8s`) |
 | `jenkins` | Job and build state on a Jenkins server, failure diagnosis, and triggering or stopping a build — each change proposed first and run only after a person approves (see [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) §9) | `ari-jenkins-agent-worker` (`Dockerfile.jenkins`) |
 
 The API image (`Dockerfile.api`) is shared by every kind. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) explains how a new kind is added.
@@ -161,7 +161,22 @@ python scripts/oncall_live_test.py --allow-writes   # include the one that opens
 
 It is deliberately not in `tests/`: each scenario costs real tokens and build time, and two of them write a branch and a pull request to `REPO_URL`. Run it by hand against a test environment and a repository you do not mind collecting branches in. Assert on `status.state` and on which artifacts resolved, never on the final message, which is an LLM writing for a person and is worded differently every run.
 
-The `k8s` kind has its own equivalent, `scripts/k8s_agent_live_test.py`, run against the fixtures in [`deploy/k8s-agent-e2e/`](deploy/k8s-agent-e2e/README.md). Without `--allow-writes` it only reads and cancels its proposals.
+The `k8s` kind has its own equivalent, `scripts/k8s_agent_live_test.py`,
+run against the fixtures in [`deploy/k8s-agent-e2e/`](deploy/k8s-agent-e2e/README.md) on a test
+cluster (see that directory's README). Without `--allow-writes` it only reads and
+cancels its proposals; with it, it approves changes to the fixtures, typed and
+generic (create, patch, delete and deletecollection of ConfigMaps and Secrets, exec in a
+fixture pod, a StatefulSet scale), and approves a generic proposal only when it is
+exactly what the scenario asked for, in the `ari-k8s-e2e` namespace.
+`--allow-cluster-scope` adds the scenarios that touch a node or the agent's own
+switch ConfigMap. It checks that no canary (plain or base64) leaks into any
+artifact or reply. With key files in the environment (`E2E_JWT_PRIVATE_KEY_FILE`,
+`E2E_APPROVAL_PRIVATE_KEY_FILE`; `--make-keys DIR` writes throwaway Ed25519
+pairs) it signs every request and every approval as the agent's caller must
+(`docs/K8S_AGENT_INTERFACE.md` section 3); without them it sends the API key. Its settings
+(`LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL`, `ARI_BASE_URL`, `ARI_API_KEY`)
+come from the environment or from a git-ignored `scripts/.env`. Its unit and workflow tests (`tests/test_k8s_*.py`) run
+against a fake API server and need no cluster.
 
 `scripts/trace_e2e.py` checks tracing end to end against a deployed agent that has `TRACE_SERVER_URL`. It plays mcp-service: it records the caller's `chat-prompt-response` and `agent:<name>` spans on the trace server, sends one task (`--kind oncall` or `--kind k8s`, `--lane interactive` optional) carrying the child span in its `trace` block, and, with `JAEGER_URL` set, reads the trace back and fails on a missing identity, a stray `chat.id`/`chat.prompt`, an agent span outside the caller's, or a credential-shaped value. Its docstring lists the environment it needs.
 

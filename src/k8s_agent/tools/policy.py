@@ -1,20 +1,19 @@
 """Rules that must hold even when the model misbehaves.
 
 Everything here is decided in code, never by the LLM: whether a request
-explicitly asked for an autoscaler or resource change, the replica floor,
-and the risk tier shown to the approver. Logs, events and annotations
-reach the model's context and can carry hostile text; none of them can
-argue with a regex or an integer comparison.
+explicitly asked for an autoscaler or resource change, and the risk tier shown to the approver. Logs, events and
+annotations reach the model's context and can carry hostile text; none of them can argue with a regex or an
+integer comparison.
 """
 
 import re
 
 from . import quantities
 
-REPLICA_FLOOR = 1  # never configurable: nothing this agent does scales a workload to zero
-DEFAULT_HIGH_REPLICA_THRESHOLD = 30  # the user's choice, 2026-11-24 (was 50)
-# A lowered memory request or limit must be at least this many times the container's current usage (user
-# decision 2026-11-26). Never configurable: it guards against an OOM-killed service, not a preference.
+# A target replica count above this is a critical risk, unless options.high_replica_threshold sets another.
+DEFAULT_HIGH_REPLICA_THRESHOLD = 30
+# A lowered memory request or limit below this many times the container's current usage is a `critical` risk (an
+# OOM-killed service). Not configurable.
 DECREASE_USAGE_MARGIN = 1.2
 
 _AUTOSCALER_WORDS = re.compile(
@@ -131,6 +130,54 @@ def quote_in_prompt(quote: str | None, prompt: str, value=None, resource: str | 
     return value is None or _states(quote, value, resource)
 
 
+# Between a field's label and its value: kubectl's "=" and ":", or a few words ("replicas 3", "port to 8080").
+_LABEL_SEP = r"(?:\s*[=:]\s*|\s+(?i:(?:is|to|of|as|at|be|set\s+to|equal\s+to)\s+)?)"
+
+
+def labelled(prompt: str | None, labels, value, number_first: bool = False) -> bool:
+    """Whether the request writes `value` beside one of `labels`, the field it lands on: `label=value` (kubectl's
+    flags, key=value pairs), `label: value`, `label value`, `label is/to value`; with `number_first` also `value
+    label` ("3 replicas"). A value written only beside another field does not count, so values a model swapped
+    between fields are refused. Labels match without case and may follow "--" ("--replicas"), not another word
+    ("db-password" is not "password"); the value must be written as it is."""
+    text, v = prompt or "", re.escape(str(value).strip()) if value is not None else ""
+    if value is not None and not v:
+        # An empty value is written as "key=" (kubectl label tier=, set env FOO=).
+        return any(re.search(rf"(?<![\w.])(?<!\w-)(?i:{re.escape(str(label).strip())})=(?=\s|$|[,;])", text) for label in labels)
+    if not v:
+        return False
+    for label in labels:
+        lab = re.escape(str(label).strip())
+        if re.search(rf"(?<![\w.])(?<!\w-)(?i:{lab}){_LABEL_SEP}{v}(?![\w/@-]|\.\w)", text):
+            return True
+        if number_first and re.search(rf"(?<![\w.@-]){v}\s+(?i:{lab})(?![\w-])", text):
+            return True
+    return False
+
+
+# The words that name an autoscaler's bounds and its CPU target in a quote, for `quote_binds`.
+BOUND_WORDS = {
+    "min": ("min", "minimum", "minreplicas", "minreplicacount", "at least", "floor", "lowest"),
+    "max": ("max", "maximum", "maxreplicas", "maxreplicacount", "at most", "up to", "ceiling", "highest"),
+    "cpu": ("cpu", "%", "percent", "utilization", "utilisation"),
+}
+
+
+def _names_any(quote: str, words) -> bool:
+    return any(re.search(rf"(?i)(?<![a-z]){re.escape(w)}(?![a-z])", quote) for w in words)
+
+
+def quote_binds(quote: str | None, own, other, other_same: bool = False) -> bool:
+    """Whether the quote backing a value binds it to its own field and not another: it must not name only the other
+    field ("memory limit to 1536Mi" for a request, "max to 3" for a minimum). Naming both is ambiguous unless the
+    other field is set to the same value from it (`other_same`: "request and limit to 500m"). A quote naming neither
+    leaves the field to the request's wording around it, as before."""
+    text = quote or ""
+    if not _names_any(text, other):
+        return True
+    return _names_any(text, own) and other_same
+
+
 def mentions_autoscaler(prompt: str, own_names: list[str] | None = None) -> bool:
     """Does the request itself name an autoscaler? The target's own names are
     removed first: a Deployment called `web-hpa` or `queue-keda-worker` must
@@ -244,8 +291,8 @@ def asks_disk_size_change(prompt: str, names: list[str] | None = None) -> bool:
 
 
 # A storage size as people write it: 20Gi, 20 GiB, 500G, 1.5TB. Units are required, so a PVC name's ordinal
-# ("data-loki-0") or a count is never read as a size.
-_STORAGE_SIZE = re.compile(r"(?i)(?<![\w.])(\d+(?:\.\d+)?)\s*(kib|mib|gib|tib|pib|ki|mi|gi|ti|pi|kb|mb|gb|tb|pb|k|m|g|t|p)(?![\w])")
+# ("data-loki-0") or a count is never read as a size, and a size inside a name ("pg-50g") is not one either.
+_STORAGE_SIZE = re.compile(r"(?i)(?<![\w.-])(\d+(?:\.\d+)?)\s*(kib|mib|gib|tib|pib|ki|mi|gi|ti|pi|kb|mb|gb|tb|pb|k|m|g|t|p)(?![\w])")
 _STORAGE_UNIT = {
     "ki": "Ki", "kib": "Ki", "mi": "Mi", "mib": "Mi", "gi": "Gi", "gib": "Gi", "ti": "Ti", "tib": "Ti", "pi": "Pi", "pib": "Pi",
     "k": "k", "kb": "k", "m": "M", "mb": "M", "g": "G", "gb": "G", "t": "T", "tb": "T", "p": "P", "pb": "P",
@@ -261,7 +308,7 @@ _FROM = re.compile(r"(?i)(\bfrom|从|由)\s*$")
 def requested_storage(prompt: str) -> tuple[dict | None, str | None]:
     """`({"value": "20Gi", "quote": "20 GiB", "relative": False}, None)`: the one size the request names, as a
     Kubernetes quantity (`G` is 10^9, `Gi` 2^30, as Kubernetes reads them), or `(None, why not)`. `relative` is True
-    for an amount to add ("add 10Gi", "加 10Gi", "by 10Gi"; user decision 2026-11-26): the caller adds it to the
+    for an amount to add ("add 10Gi", "加 10Gi", "by 10Gi"): the caller adds it to the
     current capacity and shows the sum. Several sizes need exactly one that is the target or the amount, and the
     rest marked as the size now ("from 10Gi to 20Gi"); a size to reach and an amount to add together are refused."""
     text = prompt or ""
@@ -310,7 +357,7 @@ def headroom_ratio(options: dict) -> float:
     return value if 0 <= value < 0.9 else 0.2
 
 
-# A request about a container's startup probe, or about how long it may take to start (II-25740, 2026-11-27).
+# A request about a container's startup probe, or about how long it may take to start.
 _STARTUP_WORDS = re.compile(
     r"(?i)(startup\s*-?\s*probe|startupprobe|启动探针|启动探测"
     r"|\b(?:time|long(?:er)?|seconds?|minutes?|mins?|hours?)\b[^.\n]{0,40}\bto\s+(?:start|boot|come\s+up)"
@@ -368,12 +415,220 @@ def raise_tier(current: str, at_least: str) -> str:
     return max(current, at_least, key=_TIER_ORDER.index)
 
 
-def base_tier(action: str, details: dict) -> str:
-    """The table: same action, same facts, same tier, every time."""
-    if action == "scale_replicas":
-        return "medium" if details.get("scale_down") else "low"
-    if action == "set_autoscaler_bounds":
-        return "medium"
-    if action == "set_resources":
-        return "medium"  # every resource change restarts pods
-    return "high"
+# ---------------------------------------------------------------- typed action gates
+#
+# The gates of rollout_undo, set_image, rollout_pause/rollout_resume, the CronJob suspend/resume/run-now and
+# cordon/uncordon/drain. They decide whether the request's own words ask for the
+# change; what is allowed is the caller's guardrail. Chinese verbs are not counted where they describe a state
+# rather than ask for a change: "被暂停" / "已暂停" / "暂停了" (it is paused), "恢复了" / "恢复正常" (it recovered).
+_ZH_STATE_BEFORE = r"(?<![被已在])"
+_ZH_STATE_AFTER = r"(?!了|中|着|的|状态|正常)"
+
+_ROLLBACK_WORDS = (
+    re.compile(
+        r"(?i)(?P<verb>\broll[\s-]?back\b|\bundo\b(?=[^.\n]{0,30}\b(?:rollout|deploy\w*|release|change))"
+        r"|\brevert\b(?=[^.\n]{0,40}\b(?:previous|prior|last|earlier|old\w*|revision|version)\b)|回滚|回退)"
+    ),
+)
+# A change verb followed, in the same sentence, by the word image/tag/version, or by "to <reference>" (a word with a
+# digit, ":" or "@") for the verbs that name a version change. Not a bare "upgrade" ("pods fail to pull x:1.3 after the
+# upgrade") and not "use" ("the pods use image x:1.2").
+_SET_IMAGE_WORDS = (
+    re.compile(
+        r"(?i)(?P<verb>\b(?:set|change|update|switch|move|pin|deploy|roll\s*out|point|upgrade|downgrade|bump)\b)"
+        r"(?=[^.\n]{0,60}\b(?:image|tag|version)\b)"
+    ),
+    re.compile(r"(?i)(?P<verb>\b(?:upgrade|downgrade|bump|update|switch|move|roll\s*out|deploy)\b)(?=[^.\n]{0,60}\bto\s+[\w./@-]*[\d:@][\w./:@-]*)"),
+    re.compile(rf"(?:镜像|版本|tag|标签)[^。\n]{{0,20}}?{_ZH_STATE_BEFORE}(?P<verb>改|换|设|升级|降级|更新|切){_ZH_STATE_AFTER}"),
+    re.compile(rf"{_ZH_STATE_BEFORE}(?P<verb>改|换|设|升级|降级|更新|切){_ZH_STATE_AFTER}(?=[^。\n]{{0,20}}(?:镜像|版本|tag|标签))"),
+)
+_PAUSE_ROLLOUT_WORDS = (
+    re.compile(
+        r"(?i)(?P<verb>\bpause\b|\bfreeze\b(?=[^.\n]{0,30}\b(?:rollouts?|deploy\w*)\b)|\bhold\b(?=[^.\n]{0,20}\brollouts?\b)"
+        rf"|{_ZH_STATE_BEFORE}(?:暂停|冻结){_ZH_STATE_AFTER})"
+    ),
+)
+_RESUME_ROLLOUT_WORDS = (
+    re.compile(
+        r"(?i)(?P<verb>\bresume\b|\bun-?pause\b|\bcontinue\b(?=[^.\n]{0,30}\brollouts?\b)"
+        rf"|取消暂停|解除暂停|{_ZH_STATE_BEFORE}恢复{_ZH_STATE_AFTER}|继续(?:发布|滚动|部署|rollout))"
+    ),
+)
+_SUSPEND_CRONJOB_WORDS = (
+    re.compile(
+        r"(?i)(?P<verb>\bsuspend\b|\bpause\b|\bdisable\b|\bstop\b(?=[^.\n]{0,20}\b(?:schedul\w*|running|runs?|it)\b)"
+        rf"|{_ZH_STATE_BEFORE}(?:暂停|挂起|停用|禁用|停掉){_ZH_STATE_AFTER})"
+    ),
+)
+_RESUME_CRONJOB_WORDS = (
+    re.compile(
+        r"(?i)(?P<verb>\bresume\b|\bun-?suspend\b|\bun-?pause\b|\bre-?enable\b|\benable\b"
+        rf"|取消暂停|解除暂停|{_ZH_STATE_BEFORE}(?:恢复|启用|重新启用){_ZH_STATE_AFTER})"
+    ),
+)
+# Running a CronJob now (a Job from its jobTemplate, like kubectl create job --from=cronjob/...). "run" counts only
+# where it is the verb asked for (the start of the request or a clause, or after please / can you / to / and / then)
+# and the sentence says when ("now", "once", "manually", ...): "its last run failed now" is not a request.
+_TRIGGER_CRONJOB_WORDS = (
+    re.compile(r"(?i)(?P<verb>\btrigger\b|\bkick\s*off\b|\bcreate\s+(?:a\s+)?(?:manual\s+)?job\s+from\b|--from=cronjob/)"),
+    re.compile(
+        r"(?i)(?:^|[.;,!?]\s*|\b(?:please|can\s+you|could\s+you|to|and|then)\s+)(?P<verb>(?:re-?)?run)\b"
+        r"(?=[^.\n]{0,100}\b(?:now|immediately|right\s+away|once|manually|again|outside\s+(?:its|the)\s+schedule)\b)"
+    ),
+    re.compile(r"(?P<verb>立即执行|立刻执行|马上执行|手动执行|手动触发|触发|立即运行|手动运行|跑一次|执行一次)"),
+)
+# Nodes. "uncordon" is not "cordon" (no word boundary inside it); "unschedulable" is not "schedulable".
+_CORDON_WORDS = (
+    re.compile(
+        r"(?i)(?P<verb>\bcordon\b|\bmark\b(?=[^.\n]{0,40}\bunschedulable\b)|\bstop\b(?=[^.\n]{0,20}\bscheduling\b[^.\n]{0,20}\bon(?:to)?\b)"
+        rf"|{_ZH_STATE_BEFORE}(?:封锁|禁止调度|停止调度){_ZH_STATE_AFTER})"
+    ),
+)
+_UNCORDON_WORDS = (
+    re.compile(
+        r"(?i)(?P<verb>\bun-?cordon\b|\bmark\b(?=[^.\n]{0,40}(?<!un)\bschedulable\b)|\ballow\b(?=[^.\n]{0,20}\bscheduling\b)"
+        rf"|解除封锁|取消封锁|{_ZH_STATE_BEFORE}(?:恢复调度|允许调度){_ZH_STATE_AFTER})"
+    ),
+)
+_DRAIN_WORDS = (
+    re.compile(
+        r"(?i)(?P<verb>\bdrain\b|\bevacuate\b|\bevict\b(?=[^.\n]{0,30}\b(?:all|every)\b[^.\n]{0,20}\bpods?\b)"
+        rf"|{_ZH_STATE_BEFORE}(?:排空|腾空){_ZH_STATE_AFTER}|驱逐(?=[^。\n]{{0,10}}(?:所有|全部)[^。\n]{{0,6}}pod))"
+    ),
+)
+
+
+def asks_rollout_undo(prompt: str) -> bool:
+    """Does the request itself ask to roll back to an earlier revision?"""
+    return _asks(_ROLLBACK_WORDS, prompt, reported=True)
+
+
+def asks_set_image(prompt: str) -> bool:
+    """Does the request itself ask for an image change (not just quote an image from a finding)?"""
+    return _asks(_SET_IMAGE_WORDS, prompt, reported=True)
+
+
+def asks_rollout_pause(prompt: str) -> bool:
+    return _asks(_PAUSE_ROLLOUT_WORDS, prompt, reported=True)
+
+
+def asks_rollout_resume(prompt: str) -> bool:
+    return _asks(_RESUME_ROLLOUT_WORDS, prompt, reported=True)
+
+
+def asks_suspend_cronjob(prompt: str) -> bool:
+    return _asks(_SUSPEND_CRONJOB_WORDS, prompt, reported=True)
+
+
+def asks_resume_cronjob(prompt: str) -> bool:
+    return _asks(_RESUME_CRONJOB_WORDS, prompt, reported=True)
+
+
+def asks_create_job_from_cronjob(prompt: str) -> bool:
+    return _asks(_TRIGGER_CRONJOB_WORDS, prompt, reported=True)
+
+
+def asks_cordon(prompt: str) -> bool:
+    return _asks(_CORDON_WORDS, prompt, reported=True)
+
+
+def asks_uncordon(prompt: str) -> bool:
+    return _asks(_UNCORDON_WORDS, prompt, reported=True)
+
+
+def asks_drain(prompt: str) -> bool:
+    return _asks(_DRAIN_WORDS, prompt, reported=True)
+
+
+# Flux (actions/flux.py). "reconcile" is the verb, not "reconciliation" or "reconciled"; "sync" is not "out of sync";
+# none of the words counts inside a hyphenated name ("sync-worker").
+_FLUX_RECONCILE_WORDS = (
+    re.compile(r"(?i)(?P<verb>(?<![\w-])(?:reconcile|re-?sync)(?![\w-])|(?<!out of )(?<![\w-])sync(?![\w-])|重新同步|同步|调和)"),
+)
+_FLUX_SUSPEND_WORDS = (
+    re.compile(
+        r"(?i)(?P<verb>(?<![\w-])(?:suspend|pause|freeze)(?![\w-])|\bstop\b(?=[^.\n]{0,20}\breconcil\w*)"
+        rf"|{_ZH_STATE_BEFORE}(?:暂停|挂起|冻结){_ZH_STATE_AFTER})"
+    ),
+)
+_FLUX_RESUME_WORDS = (
+    re.compile(rf"(?i)(?P<verb>(?<![\w-])(?:resume|un-?suspend|un-?pause|unfreeze)(?![\w-])|取消暂停|解除暂停|{_ZH_STATE_BEFORE}恢复{_ZH_STATE_AFTER})"),
+)
+# The flux CLI's flags of a reconcile, said as flags or in words. "force" alone is not --force: people say "force a
+# reconcile" for a plain one; --force forces a Helm install or upgrade.
+_FLUX_WITH_SOURCE = (
+    re.compile(r"(?i)(?P<verb>--with-source\b|\bwith\s+(?:its\s+|the\s+)?source\b|\b(?:and|plus)\s+(?:its\s+|the\s+)?source\b|\bsource\s+first\b)"),
+)
+_FLUX_FORCE = (
+    re.compile(r"(?i)(?P<verb>--force\b|\bforce[ds]?\s+(?:a\s+|an\s+)?(?:helm\s+)?(?:upgrade|install|release)\b|\bforced\s+(?:helm\s+)?(?:upgrade|install|release)\b)"),
+)
+_FLUX_RESET = (
+    re.compile(r"(?i)(?P<verb>--reset\b|\breset\b(?=[^.\n]{0,30}\b(?:failures?|failure\s+counts?|retries|retry\s+counts?|remediation|counters?)\b))"),
+)
+
+
+def asks_flux_reconcile(prompt: str) -> bool:
+    return _asks(_FLUX_RECONCILE_WORDS, prompt, reported=True)
+
+
+def asks_flux_suspend(prompt: str) -> bool:
+    return _asks(_FLUX_SUSPEND_WORDS, prompt, reported=True)
+
+
+def asks_flux_resume(prompt: str) -> bool:
+    return _asks(_FLUX_RESUME_WORDS, prompt, reported=True)
+
+
+def flux_reconcile_flags(prompt: str) -> dict:
+    """Which of the flux CLI's reconcile flags the request asks for: `with_source`, `force`, `reset`."""
+    return {
+        "with_source": _asks(_FLUX_WITH_SOURCE, prompt),
+        "force": _asks(_FLUX_FORCE, prompt),
+        "reset": _asks(_FLUX_RESET, prompt),
+    }
+
+
+# An image reference as Kubernetes takes it: no whitespace, at most one digest, no empty path segment.
+_IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-/:@+]{0,254}")
+_TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}")
+# A match must not continue into a longer reference: "app:1.2" is not stated by "app:1.2.3" or "evil.io/app:1.2".
+# A sentence-final period is allowed ("... to nginx:1.25.").
+_REF_BEFORE = r"(?<![\w./:@-])"
+_REF_AFTER = r"(?![\w/:@-]|\.\w)"
+
+
+def valid_image(image) -> bool:
+    return (
+        isinstance(image, str)
+        and _IMAGE.fullmatch(image) is not None
+        and "//" not in image
+        and image.count("@") <= 1
+        and not image.endswith((":", "/", "@"))
+    )
+
+
+def states_image(prompt: str, image: str) -> bool:
+    """The request writes this exact image reference, not as part of a longer one."""
+    return valid_image(image) and re.search(rf"{_REF_BEFORE}{re.escape(image)}{_REF_AFTER}", prompt or "") is not None
+
+
+def states_tag(prompt: str, tag: str) -> bool:
+    """The request writes this tag as a tag: right after "tag"/"version"/"版本" or after `name:`. A bare number
+    elsewhere in the request ("3 replicas") is not a tag."""
+    if not isinstance(tag, str) or _TAG.fullmatch(tag) is None:
+        return False
+    t = re.escape(tag)
+    labelled = rf"(?i)(?:\btag\b|\bversion\b|版本|标签)[^\n]{{0,15}}?(?<![\w.:-]){t}{_REF_AFTER}"
+    attached = rf"[\w-]:{t}{_REF_AFTER}"
+    return bool(re.search(labelled, prompt or "") or re.search(attached, prompt or ""))
+
+
+def split_image(image: str) -> tuple[str, str | None]:
+    """`(repository, tag or None)`. The tag is after the last ":" of the last path segment, so a registry port
+    (`registry:5000/app`) is not taken for one; a digest (`@sha256:...`) is dropped from the repository."""
+    name = image.split("@", 1)[0]
+    head, _, last = name.rpartition("/")
+    if ":" in last:
+        last, tag = last.split(":", 1)
+        return (f"{head}/{last}" if head else last), tag
+    return name, None

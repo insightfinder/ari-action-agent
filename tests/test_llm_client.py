@@ -217,7 +217,7 @@ async def test_other_provider_errors_keep_their_detail_with_keys_masked():
 @pytest.mark.parametrize(
     "message, secret",
     [
-        ("api_key=abc123def456 is not valid", "abc123def456"),
+        ("api_key=abc123def456 is not valid", "abc123def456"),  # gitleaks:allow
         ("upstream said: Authorization: Bearer eyJhbGciOi.payload.sig failed", "eyJhbGciOi"),
         ("key 0123456789abcdef0123456789abcdef rejected", "0123456789abcdef0123456789abcdef"),
         ("gsk_abcdefghijk is invalid", "gsk_abcdefghijk"),

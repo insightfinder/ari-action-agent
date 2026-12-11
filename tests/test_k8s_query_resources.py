@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import k8s_fixtures as fx  # noqa: E402
+import k8s_table_fakes as tables  # noqa: E402
 import test_k8s_capabilities as base  # noqa: E402
 from test_k8s_capabilities import ScriptedLLM, _ctx  # noqa: E402
 
@@ -33,7 +34,8 @@ def _q(**fields):
 
 
 @pytest.fixture
-def shop(cluster):
+def shop(cluster, monkeypatch):
+    tables.install(monkeypatch, cluster)
     cluster.objects["Namespace"] = [{"metadata": {"name": n}, "status": {"phase": "Active"}} for n in ("shop", "kube-system")]
     cluster.objects["PodMetrics"] = [
         {"metadata": {"name": "checkout-1", "namespace": "shop"}, "containers": [{"name": "app", "usage": {"cpu": "250m", "memory": "1843Mi"}}]},
@@ -131,11 +133,6 @@ async def test_filters_need_their_value_in_the_request(shop):
     assert [r["pod"] for r in _rows(applied)] == ["checkout-1"]
     guessed = await _run("which containers in shop use a lot of memory", {"kind": "Container", "namespace": "shop", "filters": [{"column": "memory_usage_pct_of_limit", "op": ">", "value": 80}]})
     assert guessed["table"]["returned"] == 6 and any("not stated" in i for i in guessed["table"]["ignored"])
-
-
-async def test_secrets_are_refused(shop):
-    result = await _run("list the secrets in shop", {"kind": "Secret", "namespace": "shop"})
-    assert "never read" in result["refusal"]["reason"]
 
 
 async def test_an_unknown_kind_is_a_refusal_listing_kinds(shop):
@@ -246,3 +243,12 @@ async def test_an_event_message_column_is_cluster_text(shop):
     assert types["message"] == "cluster_text"
     # Left as written: a table shows it; the type says it is untrusted.
     assert t["rows"][0][t["columns"].index("message")] == "Back-off restarting failed container"
+
+
+
+@pytest.mark.parametrize("prompt", ["list pods in all namespaces", "kubectl get pods -A", "kubectl get pods --all-namespaces", "list pods across the cluster"])
+@pytest.mark.asyncio
+async def test_an_explicit_all_namespaces_request_is_not_narrowed_to_the_default_namespace(shop, prompt):
+    ctx = _ctx("query_resources", prompt, llm=ScriptedLLM("QUERY_JSON: " + json.dumps({"kind": "Pod", "namespace": None})), options={"namespace": "kube-system"})
+    result = (await query_resources.run(ctx))["table"]
+    assert result["query"]["all_namespaces"] is True, result["query"]

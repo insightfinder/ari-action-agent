@@ -5,8 +5,11 @@
 module here plus its registration in `actions/__init__.py` — the approval gate, the drift re-check, the
 idempotent retry and the verification stay where they are.
 
-Everything a spec decides is code: the model only says which change was asked for and quotes the words each
-value came from (see `propose_change._extract`).
+Everything a typed spec decides is code: the model only says which change was asked for and quotes the words
+each value came from (see `propose_change._extract`). `kube_operations.py` is the one entry that is not a typed
+action: there the model writes the Kubernetes operations out and code checks, dry-runs, seals and executes
+them; it shares the registry (so a confirmed proposal's `action` is looked up in one place) and none of the
+planning hooks below.
 """
 
 from dataclasses import dataclass
@@ -18,13 +21,13 @@ from ..tools import governance
 class Operation:
     """One API call a change makes. `resource` is the label results and summaries use ("Deployment.Scale")."""
 
-    verb: str  # "patch" | "delete"
+    verb: str  # "patch" | "delete" | "create" (a Job; an eviction, through its subresource)
     kind: str
     name: str | None
     namespace: str | None
     resource: str
     body: dict | None = None
-    patch_type: str | None = None  # "merge" | "strategic" (patch only)
+    patch_type: str | None = None  # "merge" | "strategic" | "json" (patch only)
     subresource: str | None = None
     # delete only: e.g. {"uid": ...}, so the API server deletes that very object or answers 409.
     preconditions: dict | None = None
@@ -52,6 +55,23 @@ def with_uid(body: dict, uid: str | None) -> dict:
     Deployment deleted and made again since the approval re-check rejects it). Unchanged without a uid: the dry
     run at proposal time, and proposals made before the uid was recorded."""
     return {"metadata": {"uid": uid}, **body} if uid else body
+
+
+# The apiVersion of each kind a typed action lands on, for the guardrail metadata's `targets`.
+API_VERSIONS = {
+    "Deployment": "apps/v1",
+    "StatefulSet": "apps/v1",
+    "DaemonSet": "apps/v1",
+    "Pod": "v1",
+    "Node": "v1",
+    "PersistentVolumeClaim": "v1",
+    "CronJob": "batch/v1",
+    "Job": "batch/v1",
+    "HorizontalPodAutoscaler": "autoscaling/v2",
+    "ScaledObject": "keda.sh/v1alpha1",
+}
+# Kinds without a namespace: a proposal about one has `target.namespace` null.
+CLUSTER_SCOPED = ("Node",)
 
 
 def target_of(action: dict) -> dict:
@@ -84,12 +104,44 @@ class ActionSpec:
 
     # Whether the step may be retried after failing before its write was sent. A retry that finds the approved
     # result in place counts it as its own only by the fields' owner (`written_fields`); an action that leaves
-    # no owner to read (a delete) ends the step on such a failure instead (user, 2026-11-27), so only a lost
+    # no owner to read (a delete) ends the step on such a failure instead, so only a lost
     # worker, which may have sent the write, reaches a retry.
     retry_before_write: bool = True
 
     # Said when `accepts` is False and there is no fallback: the request does not itself ask for this change.
     not_asked: str = ""
+
+    # Guardrail metadata, the same fields a generic proposal carries: the API verbs the change sends and
+    # whether another change can put back what it did (a patch can; a delete, an eviction or a run that started
+    # cannot). A plan overrides either per proposal through `facts["verbs"]` / `facts["reversible"]`.
+    verbs: tuple[str, ...] = ("patch",)
+    reversible: bool = True
+
+    # A self-executing action (`drain`): `async execute(action, kube, dry_run, run_operation)` runs its own
+    # operations through `tools/write`'s `run_operation(kube, op, dry_run)` and returns a summary, for a change that is
+    # not a fixed list of operations (pods listed again when it runs, evictions a budget holds back retried). None:
+    # `operations` / `build_operations` say what runs.
+    execute = None
+    # Fields of the extraction's JSON only this action reads (a JSON fragment ending in ", "), shown to the model only
+    # when this action is offered.
+    extract_fields: str = ""
+    # Offered by the request-level router (`request_level.py`) when no workload or node was resolved: the family
+    # name, or None. Such a spec is offered only when `accepts(prompt)` is True, and plans in `propose_request`.
+    request_family: str | None = None
+
+    def planned_for(self, kind: str) -> bool:
+        """Whether a change to an object of `kind` is planned as exact operations (`planned.PlannedAction`): proposed
+        sealed and applied through `kube_operations.apply`. False for every typed action planned here."""
+        return False
+
+    def request_accepts(self, prompt: str) -> bool:
+        """The request-level router's gate; `accepts` unless an action that is also typed needs a narrower one."""
+        return self.accepts(prompt)
+
+    async def propose_request(self, ctx, target: dict, change: dict) -> dict | None:
+        """A finish()-ed proposal, a refusal, or None (the request goes the generic way). `change` is
+        `{"action", "params"}`; `target` is `find_workload`'s resolution (may be empty)."""
+        return None
 
     def accepts(self, prompt: str) -> bool:
         """Whether the request's own words ask for this kind of change, decided in code. The model's choice of
@@ -104,6 +156,11 @@ class ActionSpec:
 
     async def load_state(self, ctx, target: dict) -> dict:
         raise NotImplementedError
+
+    async def load_apply_state(self, ctx, target: dict, proposal: dict) -> dict:
+        """The state an approval is checked against. The same as `load_state` unless the action must also read what
+        an earlier attempt of the step may have created under a name the proposal fixed (`create_job_from_cronjob`'s Job)."""
+        return await self.load_state(ctx, target)
 
     def target(self, action: dict) -> dict:
         """`{kind, namespace, name}` of the object the change lands on (the proposal's `target`)."""
@@ -150,6 +207,51 @@ class ActionSpec:
 
     def at_target(self, action: dict, state: dict) -> bool:
         raise NotImplementedError
+
+    def categories(self, action: dict, facts: dict) -> list[str]:
+        """`<verb>:<Kind>[/<subresource>]` of every write this change makes (reads are not listed), the shape the
+        generic operations carry too, so a caller's policy can key on them. Taken from `operations` where they are
+        built from the approved values alone; an action whose operations are built at write time states them in
+        `facts["categories"]`, or they are its verbs on its target's kind."""
+        if facts.get("categories"):
+            return sorted(set(facts["categories"]))
+        try:
+            ops = self.operations(action)
+        except Exception:  # noqa: BLE001 — built at write time (build_operations, execute)
+            ops = None
+        if ops:
+            found = [f"{op.verb}:{op.kind}" + (f"/{op.subresource}" if op.subresource else "") for op in ops]
+        else:
+            kind = self.target(action).get("kind")
+            found = [f"{verb}:{kind}" for verb in (facts.get("verbs") or self.verbs)]
+        return sorted(set(found))
+
+    def display(self, action: dict, facts: dict) -> list[dict]:
+        """What people are shown of the writes this change makes: each operation's verb, object and body, the body
+        through the client's scrubbing (`client.clean_value`). An action whose operations are built from the live
+        object when they run (a Job from a CronJob, a node's evictions) shows one entry per category of write, on
+        its target where the kind is the target's; what it sets is in before/after."""
+        from ..tools.client import clean_value
+
+        try:
+            ops = self.operations(action)
+        except Exception:  # noqa: BLE001 — built at write time
+            ops = None
+        if ops:
+            return [
+                {"verb": op.verb, "kind": str(op.kind), "namespace": op.namespace, "name": op.name, "subresource": op.subresource,
+                 "patch_type": op.patch_type, "body": clean_value(op.body)}
+                for op in ops
+            ]
+        target = self.target(action)
+        shown = []
+        for category in self.categories(action, facts):
+            verb, _, rest = category.partition(":")
+            kind, _, subresource = rest.partition("/")
+            own = kind == target.get("kind")
+            shown.append({"verb": verb, "kind": kind, "subresource": subresource or None, "namespace": target.get("namespace"),
+                          "name": target.get("name") if own else None, "note": "built from the live objects when it runs"})
+        return shown
 
     def written_fields(self, action: dict, proposal: dict) -> dict | None:
         """`{kind, namespace, name, paths}`: the object and the fields (`tools/ownership` paths) this change sets
@@ -217,3 +319,37 @@ class DeploymentAction(ActionSpec):
                 if artifact_int(current_fp.get(key)) != artifact_int(proposed_fp.get(key)):
                     changes.append(f"autoscaler {key} changed from {artifact_int(proposed_fp.get(key))} to {current_fp.get(key)}")
         return changes
+
+
+def template_literals(pod_spec: dict | None) -> list[str]:
+    """The literal values a pod spec carries that this agent never shows (env values, command and args): what an
+    API error about an operation built from it must not echo."""
+    values: list[str] = []
+    for group in ("containers", "initContainers"):
+        for container in (pod_spec or {}).get(group) or []:
+            if not isinstance(container, dict):
+                continue
+            values += [e["value"] for e in container.get("env") or [] if isinstance(e, dict) and isinstance(e.get("value"), str)]
+            values += [a for a in (container.get("command") or []) + (container.get("args") or []) if isinstance(a, str)]
+    # A value too short to be a secret ("1", "-v") is not scrubbed: it would blank out words of the error itself.
+    return [v for v in values if len(v) >= 4]
+
+
+async def run_scrubbed(spec, action: dict, kube, dry_run: bool, run_operation, ops: list[Operation], literals: list[str]) -> dict:
+    """Run `ops` through `tools/write`'s `run_operation` for an action whose operations copy values from the live
+    object (a template's env values: a rollback, a manual run). An API error is passed on with those values scrubbed
+    out of it: the API server echoes the request in some errors (a validation error quotes the value it rejects)."""
+    from ..tools.client import safe_error, scrub_literals
+
+    scrub = scrub_literals(literals)
+    summaries = []
+    for op in ops:
+        try:
+            raw = await run_operation(kube, op, dry_run)
+        except Exception as exc:  # noqa: BLE001 — surfaced as a clean, scrubbed error
+            what = "dry-run" if dry_run else op.verb
+            where = f"{op.namespace}/{op.name}" if op.namespace else str(op.name)
+            raise RuntimeError(f"{what} of {op.resource} {where} failed: {safe_error(exc, scrub)}") from None
+        summaries.append(spec.summarize(op, raw or {}, action))
+    return summaries[0] if len(summaries) == 1 else {"operations": summaries}
+

@@ -7988,3 +7988,459 @@ takes chart 0.3.24, or an old root image would be forced to uid 10001
 without a passwd entry or a writable HOME. The jenkins kind runs on test
 and stg only. Not yet verified: a live jenkins request on test with the
 new image and chart.
+
+## 2026-12-09 - II-25901: the k8s agent supports every Kubernetes operation; guardrails move to mcp-service
+
+**Decision (user, 2026-12-09).** InsightFinder puts the guardrail (what is allowed) in mcp-service, the caller. The
+k8s agent only provides capabilities: every operation the Kubernetes API offers. Everything that restricted
+capability in the agent goes: the protected namespaces/workloads (`tools/protection.py`, `K8S_AGENT_PROTECTED_*`),
+the chart's ValidatingAdmissionPolicy `ari-k8s-protected`, the narrow RBAC, the "Never" list, and the typed actions'
+safety refusals. Kept: the human approval step (process, not capability), Secret values are never shown, nothing
+sensitive may leak through any path, and the agent must resist a leaked API key. Rollout (user): test first (deploy +
+e2e), then stg, then prod; the staging/main PRs are merged and stg/prod deployed by the user only after mcp-service
+says it is ready. Branch `II-25901-Add-all-capabilities-to-k8s-agent` (from origin/main b30b8d2), uncommitted.
+
+**Security finding that shaped the design (verified read-only).** test, stg and prod ari-k8s have a public ingress,
+auth was one static x-api-key, the same fixed test key is in plaintext in eks-fluxcd and test-fluxcd values, and
+`confirm_pending_action` needed only that key plus the proposal id, so a key holder could propose and self-approve.
+`temporalPayloadEncryptionKey` is also in plaintext there (found by the charts session; key names and lengths only).
+
+**Typed actions: safety refusals become risks.** An action refuses only what is impossible or undefined (object
+gone or deleting, the API cannot do it, the value is already in place), what the request does not state, or what
+would be silently ineffective (a direct replica change under an autoscaler). Now risks instead of refusals: scale to
+0 (critical); an autoscaler bound of 0 (critical); deleting a Deployment's only ready pod (critical); memory below
+1.2 x usage or lowered with no usage sample (critical); CPU/memory above what the best node can give, or no matching
+node (critical; values are written as requested, `clamped` always empty, no more clamping); expand_pvc of a
+Git-rendered / non-claim-template / extra-owner / operator-managed PVC or beyond max(2x, +50Gi) (high; a
+Git-rendered PVC grown in the cluster makes the next Helm upgrade fail until Git catches up); a startup probe time
+over one hour or shorter than today's (high); resize_pod node fit (high). Approval-time re-checks of those safety
+conditions are removed; real drift (uid, values changed by others, replaced pods) stays. set_startup_probe on a
+container with no liveness probe stays REFUSED (user decision 2026-11-27, re-confirmed 2026-12-09 after briefly
+being a high risk the same day): nothing restarts the container while it starts, so a startup probe gives no more
+time and only adds restarts (a readiness copy would restart it when a dependency is down); the refusal points to a
+generic operation for a probe the request spells out.
+
+**Generic operation layer (`kube_operations`).** `tools/discovery.py` (aggregated discovery, legacy fallback, TTL
+cache) resolves any kind incl. CRDs; `catalog.segment()` is path-safe instead of DNS-1123 (system:node works);
+`tools/client.py` has sanitized verbs for create/update/patch (merge, strategic, json, server-side apply)/delete/
+deletecollection (every DeleteOptions field in the body)/watch/logs/exec/attach/proxy/non-resource GETs.
+propose_change tries the typed actions first; anything else (other kinds, nodes, cluster scope, no workload) is a
+generic proposal: the model writes the operations after up to 3 bounded read rounds; code validates against
+discovery, dry-runs what is dry-runnable, rates risk by verb and kind, and seals the exact operations (AES-256-GCM,
+key `K8S_AGENT_SEALING_KEY`, proposal id as AAD, digest) so what executes is exactly what was approved. Proposal
+metadata for the guardrail: `kubernetes_change`, `action`, `targets`, `verb`, `risk_tier`, `reversible`,
+`touches_agent_itself` (`K8S_AGENT_SELF_NAMESPACE`, `K8S_AGENT_SELF_NAMES`), `touches_secrets`,
+`operations_display`, dry-run results. Apply: uid/generation drift, stop at the first failure, `partially_applied` /
+`applied_unverified`, no retry once a write was sent unless every op is traceable and every target unchanged.
+New capability `read_resources` (get/list of any kind, logs, bounded watch, non-resource paths, `features`).
+`action_result.approval` carries the verified approver when signed approvals are on.
+
+**Leak controls.** One choke point (`client.clean()`) for generic reads: managedFields and last-applied dropped,
+Secret values and TokenRequest tokens masked as `[MASKED len<16 hmac=...]` (HMAC under an HKDF subkey of the
+sealing key, length bucketed), env values and `--flag value` args scrubbed. Values supplied in a request are shown
+as `[SET len<..]` with no fingerprint (a review showed proposals could otherwise test guesses against a read's
+fingerprint). A mask marker written back, also base64-encoded, is refused. What executes is shown as it is or not
+proposed (exec/attach command and stdin, proxy path/query/body, container command/args/env values that scrubbing
+would change are refused; secrets go through `$secretRef` / secretKeyRef). `$secretRef` values are resolved only
+at execution, in memory. exec/attach/proxy output into a pod is scrubbed of the values of the pod's and its
+namespace's Secrets (plain, base64 and escaped forms). deletecollection snapshots a digest of every matched uid
+(cap 5,000). Dry runs are sent only where known to be honoured (built-in groups, or OpenAPI v3 declares dryRun);
+otherwise `not_dry_runnable`. Connect subresources (proxy, exec, attach, portforward) are never reachable through
+the object verbs (a proxied write ignores `?dryRun=All`). `tools/redact.py` is quadratic on long unbroken strings
+(a sealed blob hung `finish()`); `stepkit.finish` carries sealed blobs, bare markers and booleans past it.
+
+**Entry security (src/common/a2a_server, kind-agnostic, every control off until set; DEVELOPER_GUIDE §11).**
+Constant-time API key comparison, `AGENT_API_KEYS_FILE`, optional key ids, bounded per-address failed-auth lockout,
+`X-Forwarded-For` only from `AGENT_TRUSTED_PROXY_CIDRS`; signed request JWTs (`AGENT_AUTH_MODE`, EdDSA, lifetime
+<= 300 s, single-use jti); signed approvals (`AGENT_APPROVAL_PUBLIC_KEYS`): a compact JWS bound to task, pending
+action, the digest the agent recomputes from its stored artifact (whole-valued floats normalised to ints first),
+approver and expiry, single use persisted in task metadata before the workflow starts; writes switch
+(`AGENT_WRITES_ENABLED`, `AGENT_WRITES_SWITCH_FILE`, read on every confirmation, missing = off); `a2a_audit` log
+events without keys, tokens, bodies or prompts. Start-up refuses half-configured controls, the same key for requests
+and approvals, approval settings with no usable key, the public dev key beside any entry-security setting, and the
+default audience in a JWT mode. Callers that confirm without an approval token (chat_gateway/a2a_client.py, the live
+scripts, docs/examples clients) stop working against a deployment with approvals or jwt mode on; mcp-service must
+mint the tokens (rows in K8S_AGENT_INTERFACE.md "Needed from other repositories").
+
+**Version and feature detection.** `tools/features.py`: discovery, `/version`, the `kubernetes_feature_enabled`
+metric from the API server (`/metrics`) and each node's kubelet (`nodes/{node}/proxy/metrics`), OpenAPI v3, then
+the dry run; static table `configs/k8s/feature_gates.json` (321 gates, 1.30-1.37, generated by
+`scripts/generate_feature_gates.py` from kubernetes/website commit 81c1bdff) only as fallback. resize_pod is judged
+by the gates (API server and the pod's node kubelet) instead of a 1.35 floor, so 1.33/1.34 clusters and lagging node
+groups work; memory under resizePolicy NotRequired is a risk; only Kubernetes' own rule (1.33: memory limit decrease
+needs RestartContainer) is refused. Read-only on test (EKS 1.36.5, 12 nodes on kubelet 1.36.3): the metrics are
+readable; about 15% of gates differ from or are missing in the docs table (EKS-specific gates, EKS overrides), so the
+live metric always wins. test, prod and prod-standby run v1.36.5-eks; stg and eu were not reachable from here.
+
+**Chart (charts repo).** Branch `II-25901-k8s-agent-api-key-secret` (oncallari 0.3.24, uncommitted, handed to the
+charts session): `ariK8sAgent.agentApiKeysSecret {name, key}` supplies AGENT_API_KEYS from an existing Secret via
+secretKeyRef (api + worker) and keeps it out of the release Secret; `agentApiKeys` remains a fallback; helm template
+checked for the three cases, helm lint clean. Rotation (user decision): the user creates the Secret in
+the fluxcd repo when deploying and sets arik8s_agent_api_key in the system's ARI config; nobody runs kubectl create
+secret; deploying (test, stg, prod) is the user's job. The II-25901 chart changes (remove the
+admission policy and protection values, wildcard ClusterRole, sealing key and self-identity env, entry-security env)
+follow on their own branch after 0.3.24 merges. docs/examples/k8s-rbac.yaml is now the wildcard ClusterRole.
+
+**Network findings (charts session, read-only on test/stg/prod, 2026-12-09).** mcp-service runs in the same cluster
+and namespace as ari-k8s in all three, but mcp-service cannot call it there yet: a tenant agent's URL
+goes through mcp-service app/utils/url_guard.py, which refuses private addresses on every request (mcp-service
+session, 2026-12-09), so dropping the public ingress needs an mcp-service change first. Traefik sits behind an NLB with
+externalTrafficPolicy=Cluster and no proxy protocol: the agent sees node IPs, never the caller's, so per-address
+lockout (AGENT_AUTH_MAX_FAILURES) must stay off behind that ingress. NetworkPolicy is not enforced on these EKS
+clusters (node agent --enable-network-policy=false), so it is not a control there.
+
+**Decisions later the same day (user, 2026-12-09).**
+- Layers: (1) typed actions for every kubectl convenience command (scale, autoscale, set image/env/resources/
+  serviceaccount/selector/subject, rollout restart/undo/pause/resume, run, expose, debug, cordon/uncordon/drain,
+  taint, label, annotate, delete (any kind, per-kind checks: Namespace contents and wait-until-gone, PVC/PV
+  reclaimPolicy, CRD, RBAC/admission/APIService critical), create_* generators (secret, configmap, namespace,
+  serviceaccount, role/clusterrole/bindings, quota, priorityclass, pdb, deployment, service, ingress, cronjob, job,
+  token), certificate approve/deny, CronJob suspend/resume/create_job_from_cronjob, Flux reconcile/suspend/resume);
+  (2) reads; (3) the generic kube_operations layer for kubectl's resource-generic commands (create -f, apply, patch,
+  replace, edit, subresources) on any kind, each operation tagged with a category "<verb>:<Kind>[/<subresource>]"
+  so guardrails can be as fine-grained as action names; (4) not done: client-only kubectl subcommands (config,
+  completion, plugin, kustomize build) and the helm CLI (Helm releases are managed through Flux HelmRelease).
+- Typed action names follow kubectl word order: scale, rollout_restart, rollout_undo, rollout_pause, rollout_resume,
+  cordon, uncordon, drain, create_job_from_cronjob, ...; no aliases for the old names scale_replicas and
+  restart_rollout (user: proposals pending across the deploy need not survive it).
+- KEDA: a range is changed on the ScaledObject only; a KEDA-generated HPA (keda-hpa-*, owned by the ScaledObject) is
+  reverted by KEDA within seconds, so a generic write to it is refused as ineffective and points to the
+  ScaledObject; other controller-owned objects get a high risk naming the controller.
+- mcp-service: what it allows, refuses or asks a person about is mcp-service's own design, not decided here (user).
+  An early companion branch built from messages was deleted unmerged; the companion changes for integration tests
+  are made later on a fresh branch from the interface document alone.
+- docs/K8S_AGENT_INTERFACE.md is the reference for anyone using the agent: every capability, the contract, the
+  facts each proposal carries, authentication and approval. It describes the current state only (user). The
+  mcp-service companion changes are made from that document alone, as an external consumer would, to prove it is
+  complete; questions it leaves open are fixed in the document. mcp-service developers adapt only through this
+  document, so any change to the agent's behaviour or contract updates it in the same change, and it must be
+  self-contained (incl. authentication, signed requests and the approval-digest recipe).
+
+**Reviews.** Two independent Opus reviews: entry security found no bypass, forgery or leak (four low findings fixed:
+unbounded lockout table, empty approval key set, dev key in api_key_or_jwt mode, default JWT audience); the generic
+layer had seven reproduced defects (mask oracle, base64 marker bypass, proxy 4xx reported as not sent, exec output
+showing mounted Secrets, deletecollection drift over 500 objects, escaped values in errors, proxy list body crash)
+plus the aggregated-API dry-run gap, all fixed with tests; an automated review's finding that the approval display
+hid exec commands is fixed (such proposals are refused).
+
+**Live e2e script and fixtures.** `scripts/k8s_agent_live_test.py` signs requests and approvals per DEVELOPER_GUIDE
+§11 when `E2E_JWT_PRIVATE_KEY_FILE` / `E2E_APPROVAL_PRIVATE_KEY_FILE` are set (`--make-keys DIR` writes throwaway
+Ed25519 pairs, private keys never printed), and approves a generic proposal only when its verbs, kinds, names and
+namespace are exactly what the scenario asked for in `ari-k8s-e2e`. New scenarios: generic ConfigMap
+create/patch/delete, a Secret created through the agent (canary checked plain and base64 across every artifact),
+masked Secret read, masked write-back refused, features, exec and exec Secret scrubbing, deletecollection by label,
+StatefulSet scale through the generic path, scale to 0 / memory decrease / no clamp as critical risks, PVC
+eligibility as proposal-time risks, signed-approval replay and unsigned confirmation (approvals on), request-token
+reuse; node cordon and the writes switch only with `--allow-cluster-scope`. Removed: protected namespace/workload,
+admission policy, refuse_pvc_helm, approval-time usage re-checks. The `rbac` scenario checks a representative
+allow set (76 entries, `kubectl auth can-i`) with no deny list; its unit test understands wildcard rules. Fixtures
+add `e2e-secret`, `e2e-exec`, `e2e-bulk-1..3`, `e2e-scale-sts`; `deploy/k8s-agent-e2e/agent.yaml` sets the worker's
+sealing key (Secret `ari-k8s-agent-sealing`) and self identity. The script merges into test without conflicts
+(git merge-file); README.md will conflict with test in the k8s row and the e2e paragraph. Not run live.
+
+**Verified.** Full suite on Python 3.12: 2235 passed, 3 skipped, 0 failed (run by the lead after every change above). Fake API and stubbed transports only.
+**Not verified.** Nothing ran against a cluster: aggregated discovery, server-side apply with a uid, proxy, a real
+exec websocket, the OpenAPI dryRun lookup, pod Secret reads, the agent ServiceAccount's access to /metrics and
+nodes/proxy, signed approvals end to end, multi-version kind runs. No image built, nothing deployed.
+
+**Typed actions restored and renamed (2026-12-09).** Restored from II-25740 (cd8bddc, a92bd7c, f6a97d6, 80cd84c,
+178afbb): StatefulSet/DaemonSet restart, pod delete and image change; StatefulSet scale; StatefulSet/DaemonSet
+resources and startup probe; rollback; pause/resume; CronJob suspend/resume. New: create_job_from_cronjob,
+cordon/uncordon/drain. Safety refusals became risks; uid binding, drift checks and the field-owner retry stay.
+Names follow kubectl order (scale, rollout_restart, rollout_undo, rollout_pause, rollout_resume, cordon, uncordon,
+drain, create_job_from_cronjob); the old names are not accepted (no aliases, user decision). Typed proposals carry kubernetes_change, targets, verbs, categories, reversible,
+touches_agent_itself (critical only when K8S_AGENT_SELF_NAMES is set or the agent's own pod is evicted, otherwise
+high), touches_secrets. Routing: typed actions first for Deployment/StatefulSet/DaemonSet/CronJob/Node, the generic
+path when the extraction answers "other". On kind the static catalog rejected pods/eviction, so drain resolves the
+kind through live discovery. Waits in tools/rollout.py read POLL_SECONDS at call time. Verified: full suite 2961
+passed / 111 skipped on 3.12; kind integration 5 passed on a local v1.37 cluster. Not verified: anything on test,
+StatefulSet/DaemonSet set_image and DaemonSet pod delete on a real server, a budget-blocked drain; a retried
+run-now whose first Job was already pruned starts a second run.
+
+**query_resources lists any served kind (2026-12-09).** Kinds outside the catalog resolve through discovery and are
+listed from the API server's own Table (Kube.list_table, client.clean_table, tools/table_read.py); a server that
+prints no Table gets name, namespace, age and top-level scalars. Secrets list as name, type and key count (the
+refusal is gone). Rows keep only name, namespace and creation time: a real server's row object carries the
+last-applied annotation, which for a Secret is its data in clear. Columns whose header names a secret are masked
+whole (redact.names_secret_column). Types come from the cells (a real server declares a Secret's Data column as
+string but sends integers); new column type age; result fields api_version and source. Node kubeletVersion outside
+the version pattern reads as unknown. Verified: unit tests, and 17 kind tests on a local v1.37 cluster. Not
+verified: live e2e, an aggregated API with no Table, planner routing of listing requests (meta.py still sends custom
+resources and Secrets to read_resources). Known gap: node labels are not bounded in node_view.
+
+**Leak controls, second pass (2026-12-09).** tools/redact.py and common/redaction.py rewritten to run in linear
+time (old: 10 s on 2,000 characters of repeated "password", over 60 s on 8,000; new: 0.4-0.9 s per MB), fuzzed
+against the old modules (same output with the new rules off, never scrubs less with them on, idempotent). New
+patterns: JWT, AWS, GitHub, GitLab, Slack, Google, Stripe, npm, PyPI, Vault, SendGrid, Twilio, Docker Hub,
+kubeconfig keys, Docker auth, URL passwords, webhook URLs, passphrase, DSN, connection strings; random-looking
+values only next to a secret word. common/redaction.py now also scrubs password=-style values of 8+ characters in
+every agent kind's spans and failure text (behaviour change for oncall and jenkins: stricter only).
+tests/test_k8s_leak_sweep.py plants a canary per secret site and checks results, artifacts, prompts, structlog,
+stdlib logs, exceptions, spans and Temporal history. It found one leak, fixed: a failed read re-raised the client's
+ApiException with the raw response body, which reached the activity failure in Temporal history and the worker log;
+read._retry now re-raises it as an ApiException with the same status and a scrubbed body. A kind-agnostic backstop
+in activities.execute_step was tried and dropped: it changed exception types for every agent kind (4 oncall/common
+tests failed). Not verified: payload-codec histories, request-supplied secrets, a real cluster.
+
+**mcp-service companion branch (2026-12-09).** The first companion branch (signed requests/approvals, rendering, names) was
+built from the lead's messages; it was deleted unmerged. Integration changes are redone at the end on a fresh branch,
+by a consumer that reads only docs/K8S_AGENT_INTERFACE.md. mcp-service decides its own guardrails.
+
+**Phase 2 in progress (2026-12-09).** Remaining kubectl convenience commands as typed actions: autoscale, set_env,
+set_service_account/selector/subject, scale for any /scale resource, run, expose, debug, taint, label, annotate;
+delete (any kind, per-kind checks), create_* generators, certificate approve/deny; Flux reconcile/suspend/resume
+with find_workload resolution of Flux objects.
+
+**kubectl coverage, capability matrix, categories, controller-owned targets (2026-12-09).** New read_resources reads:
+describe, explain, wait/rollout-status (bounded watches, at most 300 s and never past the step; the step timeout is
+now 420 s), diff (server-side dry run only where it is known to be honoured; otherwise refused), top,
+rollout-history, can-i/can-i-list/whoami (about the agent only; any other-identity field is refused). New generic
+verb portforward (one bounded raw TCP exchange; payload shown verbatim; output scrubbed and fenced; binary not
+returned); proxy stays HTTP. cp is lowered to exec (text only; content passed as an argument, not stdin).
+TokenReview and SubjectAccessReview are generic operations without a name and are never dry-run: their dry run
+answers for real (seen on kind 1.37); core bindings likewise. Every generic operation has a category
+"<verb>:<Kind>[/<subresource>]" (server-side apply is "apply:", connect verbs omit the subresource), listed in
+pending_action.categories. Changing a KEDA-generated HPA is refused, naming the ScaledObject; any other
+controller-owned target gets a high risk naming its controller. docs/K8S_CAPABILITY_MATRIX.md (126 rows) is checked
+by tests/test_k8s_capability_matrix.py. The kube_operations prompt now teaches portforward and cp. Finding: on kind
+about 1 in 12 execs whose stdin was written and closed at once lost the data (fix in progress). Raw reads of
+/logs/* and /debug/* are being moved behind approval (an automated review flagged them as unapproved reads).
+Verified: unit tests (247 new), kind integration (9, three runs), full suite on 3.12 (2961 passed, 111 skipped);
+after the prompt edits, the k8s tests pass (2029 passed). Not verified: test cluster, worker RBAC for the new
+paths, real-model routing to the new reads and verbs.
+
+**Local full-stack security e2e (2026-12-09).** tests/integration/fullstack (run with FULLSTACK=1; scripts/local_fullstack.py
+up/status/down) runs the real API process with each entry-security configuration and the worker as a pod in a local
+kind cluster (images imported with docker save | ctr import because kind load fails on Docker Desktop's
+multi-platform store; Temporal on 127.0.0.1:17233; a fake LLM routed by base_url path). It covers authentication
+(uniform 401s, every JWT refusal reason in the audit log), 14 start-up refusals, signed approvals (happy path and 12
+refusals with the cluster checked unchanged), the writes switch (hot flip, invalid or missing file counts as off),
+lockout, generic and typed change paths, Secret masking, and a leak scan of every log, task, Temporal history and
+prompt. Result: 75 passed in a warm and a cold run. Found: uvicorn's default proxy headers trusted X-Forwarded-For
+from a loopback peer, which evaded the lockout and faked the audit client_ip. Fixed: Dockerfile.api and
+deploy/k8s-agent-e2e/agent.yaml run uvicorn with --no-proxy-headers (tests/test_api_image_flags.py), the guide says to
+keep it; the chart's k8s API command overrides the image CMD and needs the same flag (sent to the chart branch). Also
+found: a confirmation to a finished or cancelled task is refused by the A2A SDK before the executor, so it gets no
+task-phase audit event (documented in DEVELOPER_GUIDE section 11). Not verified: traces, the writes switch through a
+ConfigMap mount, the API as a pod.
+
+**Flux typed actions (2026-12-09).** flux_reconcile, flux_suspend and flux_resume (actions/flux.py, tools/flux.py) for
+HelmRelease, Kustomization and the Flux sources, at the version the cluster serves. Reconcile writes
+reconcile.fluxcd.io/requestedAt (plus forceAt/resetAt for --force/--reset, HelmRelease only) with the value fixed in the
+proposal; --with-source follows the CLI's chain (up to 120 s per link, a failed link gives partially_applied). Resume also
+writes requestedAt so verification can see it handled. Verification waits for lastHandledReconcileAt and reads Ready.
+find_workload has a code-only flux scope (a workload kind before the name keeps the request with the workload).
+Suspending the agent's own Kustomization is high, not critical (it writes none of the agent's objects). Verified: 75 unit
+tests; 6 kind tests with only the Flux CRDs and simulated controller status; full suite 3191 passed. Not verified: real
+Flux controllers, whether spec.suspend survives a parent Kustomization's reconcile.
+
+**Raw reads narrowed; leak sweep extended (2026-12-09).** Unapproved raw reads serve only /version, /healthz, /livez,
+/readyz, /metrics*, /openapi/*, /api, /apis and the public OIDC discovery paths (/.well-known/openid-configuration,
+/openid/v1/jwks). Every other non-resource path (/logs, /debug incl. pprof, /flagz, /statusz, ...) is an approved generic
+get operation: category get:nonresource/<segment>, never dry-run, high, scrubbed, bounded to 64 KB, binary answers
+return only their size (an automated security review flagged unapproved reads of these paths; /flagz lists key file
+paths, etcd endpoints and the auth setup). The leak sweep covers portforward, cp, TokenReview, the non-resource get and
+the new reads, success and error paths, on every surface. Matrix: support value "typed" checked against the registry
+(55 rows), Flux rows point to the Flux actions. Exec/attach stdin race: not fixed; about 2,000 kind runs gave 3 losses,
+all under CPU throttling or shared-host load; cp into a container passes the content as an argument, not stdin.
+Incident during the work: a bulk character replacement briefly changed section-sign characters in 25 files across the
+repo; all were restored (tracked files outside this change now diff empty against HEAD; in changed files no
+section-sign-to-backtick substitution remains, checked by a script over git diff). Verified: full suite 3192 passed;
+kind 40 passed, 2 need a two-worker cluster (not run). Not verified: those two kind tests.
+
+**Request-level typed actions (2026-12-09).** actions/request_level.py routes requests that no workload-level typed action
+takes: a code gate on the request's own words (negation and reported-speech aware) first, then one extraction call
+offering only the matching specs; "other"/"none" falls back to kube_operations. New actions: delete (any kind via
+discovery; by name, selector or "all"; up to 20 objects one by one with uid preconditions, more under a selector as one
+deletecollection; propagation and grace period from the request, options in the body; per-kind blast radius: namespace
+contents by kind and count, PVC/PV reclaim policy, CRD resource counts, critical for nodes, RBAC, admission objects,
+APIService, StorageClass, PriorityClass; waits until gone or reports finalizers and namespace conditions; a workload's
+pod goes to delete_pod); 17 create_* generators (manifests built in code from quoted values, kubectl-create semantics,
+replace only on request; create_token never dry-run, token masked; RBAC wildcards, escalate/bind/impersonate and
+cluster-admin bindings critical); certificate_approve/certificate_deny (subject parsed from the request's PEM, critical
+for privileged client certificates). Security fix during review: every request-level action seals operations,
+snapshot, targets and created_at under the proposal id; apply only unseals and refuses a missing, altered or foreign seal
+(an automated review flagged plain operations trusted from the confirmation). Kind 1.37 finding: the API server refuses a
+kube-apiserver-client CSR for system:masters. Verified: 116 unit tests, 7 kind tests. Not verified: live e2e; on kind,
+node/webhook/APIService/StorageClass/PriorityClass deletes, docker-registry/tls Secrets, ingress/cronjob/priorityclass
+creates. Seen: one-off full-suite failures in other files that pass alone (order-dependent, cause not yet found).
+
+**Phase 2A typed kubectl convenience actions (2026-12-09).** label, annotate, taint, set_env, set_service_account,
+set_selector, set_subject, autoscale, expose, run, debug (ephemeral container, node debug pod, copy of a pod) and scale
+for any kind with a /scale subresource (actions/planned.py and one module per action). Code builds the exact
+operations from the request's quoted values; dry_run_operations checks them; they travel sealed; apply runs
+kube_operations.apply plus the action's own check (HPA conditions, ready endpoints, pod running, NoExecute evictions,
+scale status). Like every operation-based action they need K8S_AGENT_SEALING_KEY. categories are sorted on every
+proposal and typed proposals carry operations_display. Kind finding: the API server drops empty lists, so an empty
+taint or subject list is sent as null. Verified: 78 unit tests, 9 kind tests on a 1+2-node v1.37 cluster, full suite
+3245 passed / 128 skipped. Not verified: live run on test, HPA success with metrics-server, scale/HPA on a custom
+resource, LoadBalancer expose.
+
+**Live e2e and full-stack brought up to all capabilities (2026-12-09).** scripts/k8s_agent_live_test.py: the approval
+guard checks typed and generic proposals (action, verbs, categories, every target's kind/name/namespace); targets must be
+in ari-k8s-e2e, and cluster-scoped targets need --allow-cluster-scope, must be named by the scenario and be its node, a
+review, a non-resource path or an e2e* object. About 65 new scenarios cover every typed action, generic verb and read;
+every request lives in a PROMPTS table, and tests/test_k8s_live_script.py checks each against the agent's own gates and
+checks that every action, verb and read has a scenario. Never approved by the script: an Ingress create and a
+cluster-admin binding; drain is approved only when every evicted pod is in ari-k8s-e2e. New fixtures in
+deploy/k8s-agent-e2e/fixtures.yaml (e2e-rollout, e2e-http, e2e-attach, e2e-sa and its token, a Role and RoleBinding) and
+a separate fixtures-flux.yaml (GitRepository, Kustomization, HelmRepository, HelmRelease with podinfo; needs the Flux
+CRDs; may need spec.serviceAccountName if test-fluxcd forces one). Full-stack: generic-path tests answer "other"
+explicitly; typed request-level tests added (test_request_level_actions.py, typed create_secret cases). Verified: unit
+suite 3602 passed; full-stack 82 passed on a local kind cluster with the image matching the tree; fixtures.yaml applied on
+kind. Not verified: no live run on test; Flux fixtures not applied on test.
+
+**Integration cleanup (2026-12-09).** The planned actions and the request-level actions share one base
+(planned.PlannedAction; request_level.RequestAction is a subclass; scale inherits it for kinds other than Deployment and
+StatefulSet). Every proposal of sealed operations, generic ones included, is applied by kube_operations.apply, with
+per-action hooks (verbs, check reading the sealed copy, in_place, sealed_drift, max_check_seconds). Seal checks: id,
+targets, created_at, declared verbs; a stripped seal is refused because routing is decided by the action and its target
+kind. Request-level action_result has top-level operations and applied counts (already_at_target on a retry); a retried
+create_token is partially_applied; delete and certificate check details are under verification.check. controller_facts
+gives the "will overwrite" risk only for fields the owning controller writes (checked on kind 1.37); template-made pods
+and Jobs get a note that replacements will not carry the change. Renames to match action names: scale.py,
+rollout_restart.py, rollout_pause.py, rollout_undo.py, CreateJobFromCronJob and others, the asks_* helpers,
+test_k8s_cronjob_routing.py / test_k8s_node_routing.py. Flaky a2a audit test: its "caf" needle matched uuid hex (3 in
+36 runs); it now checks the exact value. Other reported one-off failures did not reproduce in about 100 stress and full
+runs (unresolved, not fixed). Verified: full suite 3602 passed in plain and shuffled runs; kind 1+2 nodes 43 passed,
+6 Flux skips.
+
+## 2026-12-09 - docs/K8S_AGENT_INTERFACE.md rewritten as the caller's reference
+
+What changed: docs/K8S_AGENT_INTERFACE.md is rewritten as the self-contained integration reference for the agent's
+caller, with a table of contents: overview, the A2A contract (endpoints, message shape, task states, artifacts,
+confirm/decline, what a FAILED confirmation means, timeouts, follow-ups, HTTP errors), authentication and approval in
+full (API keys, request JWTs, approval tokens, the digest recipe and worked example moved here from DEVELOPER_GUIDE
+section 11, single use, writes switch, lockout, every refusal text, key rotation, minting code), each capability with
+its artifact fields, every action of the registry with its statuses, the proposal and result references, secrets and
+fencing, version support, worked JSON examples taken from the test fakes, and limits. The change log and the "Needed
+from other repositories" table are gone; the document states current behaviour only. DEVELOPER_GUIDE section 10 is cut
+to an operator summary pointing to the interface document, and section 11's caller subsections (API keys, signed
+request tokens, signed approvals) are replaced by a pointer; the operator settings, audit log, rotation and deployment
+notes stay. Pointers updated in README.md, deploy/k8s-agent-e2e/README.md, docs/K8S_CAPABILITY_MATRIX.md (one sentence:
+a server-side apply's category is apply:<Kind>), and comments in tests/test_a2a_security_approvals.py,
+tests/test_k8s_live_script.py and tests/integration/fullstack/helpers.py.
+
+Corrections against the code (the old interface doc or DEVELOPER_GUIDE section 10 said otherwise):
+- A confirmation carries only confirm_pending_action.id (and approval_token); the agent applies the proposal from its own
+  task store. sealed_operations/operations_digest are not passed back; they matter only for the approval digest.
+- read_resources' step allows 420 s (not 240 s); a wait gets at most 300 s and what is left of the step less 30 s.
+- verification_unavailable is a status of directly applied typed actions only; sealed proposals report applied_unverified.
+- set_env/set_service_account on a Deployment cannot end reverted (the sealed rollout watch has no target to compare);
+  on a StatefulSet/DaemonSet the rollout statuses are succeeded/in_progress/applied_unverified.
+- create_deployment has no status "failed"; it reports the Deployment's rollout statuses.
+- A request-level proposal's snapshot is the full snapshot, not {"sealed": true}.
+- query_resources and read_resources refusals publish no artifact (only propose_change's refusal is an artifact).
+- DEVELOPER_GUIDE section 10 said values are clamped and replicas never go below 1; neither holds (clamped is always
+  empty; 0 is a critical risk). Skill name is "Kubernetes Operations".
+- An apply-time refusal reaches the caller only through the model-written status message; only the API process's
+  refusals (writes switch, unknown id, approval token, single-use record) are fixed texts.
+- The digest worked example's canonical string is 147 characters / 148 bytes (the guide said 156 / 157); the digest
+  itself was right.
+- A secret-named key outside a Secret reads [REDACTED], not [MASKED ...]; env values are redacted only when their name
+  names a secret.
+
+Found while verifying (code reading, not exercised): a second confirmation sent while a confirmed change is still
+running is not deduplicated; it fails the task (approval "already confirmed", or an internal error from the duplicate
+workflow id) while the first run continues, so its action_result may not be published. Documented as "send a
+confirmation once"; possibly worth a fix in the executor.
+
+Verified: full suite on Python 3.12, 3602 passed, 134 skipped (after the last edit). By script: section anchors resolve;
+every ACTIONS name and every status literal in src/k8s_agent appears in the document; the digest snippet and worked
+example in the document reproduce the pinned canonical string and digest; every approval refusal text and the
+executor's fixed texts appear verbatim; gitleaks finds nothing. With the API test fakes (scratch tests, not added to
+the suite): a plain message on a paused task ends that task and a later confirmation gets 400 UNSUPPORTED_OPERATION; a
+message without a data part gets HTTP 500 INTERNAL. Not verified: the duplicate-confirmation behaviour (code reading
+only); the document states only that confirmations are not deduplicated.
+
+**Security review fixes (2026-12-09).** (1) Proposals are never cut: operations_display is shown whole or the proposal is
+refused past the display cap (see the follow-up below); each operation carries "executes" (containers, volumes, host namespaces,
+ServiceAccount, RBAC, webhooks) taken from the body, and an operation in which scrubbing would alter any of it is
+refused. A valid image reference under image/images and a volume's secretName are no longer pattern-redacted. (2) No
+guess oracle: a write that sets a value reads hide is not_dry_runnable and diff refuses it; data writes to immutable
+Secrets/ConfigMaps and creates of an existing Secret are refused at proposal; dry-run applies are forced; a 409/422 on
+such writes is one fixed text. (3) Directly applied typed proposals seal their action, snapshot, target and created_at
+(sealed_action, action_digest); apply uses only the sealed copy (set_image had applied the redacted image). (4) Text a
+pod produced (logs, termination and waiting messages, events about pods) is scrubbed of the pod's Secret values in
+unapproved reads, or withheld when those cannot be read (client.PodText, at most 50 pods per answer). (5) The k8s API
+does not start with the development key, with no key, or without approval keys unless
+AGENT_ALLOW_UNSIGNED_APPROVALS=true (user decision: an explicit opt-out switch). (6) Shared executor, all kinds: a
+request that is not a valid confirmation leaves the task paused; a valid confirmation is recorded as used before the
+change starts, with or without signed approvals; a confirmation while the task runs is a no-op; a message without a
+data part is HTTP 400. (7) Every k8s capability leaves through stepkit.scrubbed_errors. Verified: unit suite 3734
+passed; kind 41 passed (2 need two workers, 6 Flux skips); the reviewer's oracle and truncation scripts re-run on kind.
+Not verified: full-stack (expectations updated, not run), live e2e on test. Known gaps: an approved unforced apply still
+ends done or failed by value; after a failed reconcile a task stays WORKING; objects larger than the display cap cannot
+be proposed.
+
+**Correctness review fixes (2026-12-09).** A retried apply that finds the result in place reports partially_applied
+unless the action reads its own mark (only certificate approve/deny, via its condition's reason and time); delete and
+the generators do not retry after a failure before the first send. Each extracted value must be written beside its own
+field in the request (shared policy.labelled / policy.quote_binds): a model that swaps a Secret's keys, a quota's
+values, a limit and a request, an autoscaler min and max, or names another container is refused. Delete reads its kind
+and names from its own clause ("remove X from <kind> <name>" is not a delete); a model-given kind must be written unless
+it is the resolved object's; set_subject's direction must match the request's verb. One RBAC rating table
+(cluster-admin, everyone subjects, wildcard/escalate/bind/impersonate) in operations.py is used by generic writes, the
+generators and set_subject; CSR approval for a user bound to cluster-admin is critical. Deleting a Flux Kustomization or
+HelmRelease states what Flux deletes and sets touches_agent_itself when the agent is in its inventory. Drain and taint
+find the agent's pod from K8S_AGENT_SELF_NAMESPACE/NAMES. label/annotate/planned scale compare only the fields they write
+on a first attempt; planned.listing pages through up to 5,000 objects (list_objects tool) and refuses past that; capped
+risk counts say "1000+". set_env, set_service_account and set_resources refuse a paused Deployment or OnDelete. Typed
+Deployment scale is uid-bound (kind: a wrong uid gets 409 from /scale). A collection delete of a controller's pods is
+judged by the approved uids; all-namespaces queries are not narrowed; a size inside a PVC's name is ignored; CRD
+resources are counted at a served version. Verified: full suite 3738 passed / 137 skipped. Not verified: Flux behaviour
+when a suspended object is deleted; the CSR condition round trip on a real API server.
+
+**Display cap, retry honesty, RBAC diff (2026-12-09, follow-up).** User decision: never cut, with the cap as large as an
+object can travel. A proposal is refused past 262,144 characters (256 KiB), counting operations_display with the dry
+runs' diffs, the targets' states, risks and targets. The figure is what the workflow carries end to end: one Temporal
+payload (2 MiB) holds the proposal twice (artifact and data), each copy with the hex-sealed operations (seal limit
+256 KiB of plaintext) beside the display; 1.5 MB, the first figure considered, cannot travel. Raising it would need the
+result to carry the proposal once, a denser seal encoding and a larger seal limit. The response step's prompt gets a
+bounded copy that says it is bounded (AgentMeta.prompt_view, kind-agnostic, default off; stepkit.prompt_view for k8s). A
+diff read refuses an operation over 30,000 characters as shown. A retried delete_pod or rollout_undo that finds its
+result in place returns partially_applied with the operation unknown and claims nothing (user decision: retries report
+honestly; only certificate approve/deny can prove its own mark). JSON-patch and merge-patch RBAC writes are rated on the
+object they leave behind, each reason shown once, in proposals and diff reads alike. Verified: unit suite 3753 passed
+(two full runs). Final kind and full-stack runs: see the verification entry below.
+
+**Final verification (2026-12-09, after all review fixes).** Unit suite: 3753 passed, 137 skipped, three runs. Local
+full-stack suite (FULLSTACK=1, real API process, worker pod in kind, Temporal): 85 passed. Kind integration suite on
+throwaway 1 control plane + 2 worker clusters with the Flux CRDs: 49 of 49 on each of v1.30.13, v1.33.12, v1.35.8 and
+v1.37.0 (two kind tests were made version-aware: whoami's credential id exists from 1.32, /flagz only with the
+ComponentFlagz gate). gitleaks over the tree: no findings outside gitignored files; fake test secrets carry inline
+gitleaks:allow markers so the repo's gitleaks pre-commit hook passes. Chart (charts repo branch
+II-25901-k8s-agent-api-key-secret): env names match the code, --no-proxy-headers, wildcard ClusterRole behind
+rbac.allowClusterAdmin; the unsigned-approvals opt-out value was requested from the chart session. Not verified: any run
+on the test environment (deploys are the user's), the mcp-service side (to be built later from
+docs/K8S_AGENT_INTERFACE.md alone), real Flux controllers, metrics-server-backed HPA success. Known gaps: objects over
+the 256 KiB display cap cannot be proposed in one operation; exec/attach stdin can rarely lose data under CPU load; an
+approved unforced apply ends done or failed by value; three one-off test failures seen during parallel editing never
+reproduced afterwards.
+
+**Interface doc: which keys a caller holds (2026-12-11).** docs/K8S_AGENT_INTERFACE.md section 3.1 gains a table of the
+keys a caller needs per AGENT_AUTH_MODE: with api_key (the default) the caller holds one private key, the approval key;
+only a caller that sends request tokens (jwt, or api_key_or_jwt used with tokens) holds a second, different request key.
+It also says why approvals must never be signed with the request key (the component that signs every call could then
+approve its own proposals) and where the approval key should live. Section 3.4 and the minting example in 3.11 now say
+the same; the earlier wording read as if two keys were always required. No code or chart change: the agent's
+same-key start-up check and the chart's render check already apply only when JWT public keys are configured
+(approval_token.py _shared_with_request_keys; charts _helpers.tpl). Verified: tests/test_a2a_security_approvals.py and
+tests/test_k8s_live_script.py, 589 passed. Not verified: a doc-only consumer read of the new text.
+
+**Pre-commit verification and chart version (2026-12-11).** Re-run before committing II-25901: unit suite
+`uv run --frozen --all-extras pytest tests` 3753 passed, 137 skipped; kind suite on a throwaway v1.37.0 cluster (1
+control plane + 2 workers) 43 passed, and the 6 Flux tests passed after the flux2 v2.10.2 CRDs were applied (49 of 49);
+the cluster was deleted afterwards. Chart: charts main took oncallari 0.3.24 for an unrelated change (II-25859, on-call
+worker capabilities), so the k8s agent chart branch was moved onto origin/main and is now oncallari 0.3.25; helm lint
+clean, helm template renders with default values and with a test-style and a production-style ariK8sAgent values set.
+Known test-runner gap (pre-existing, also on origin/main): a bare `pytest` from the repo root fails two tests
+(test_a2a_agent_card code_analysis_fix skill, test_a2a_executor publish_result) that pass under `pytest tests`; not
+investigated. Not verified: anything on the test environment.
+
+**Merged into test (2026-12-11).** II-25901 merged into `test` (conflicts only in README.md, docs/DEVELOPER_GUIDE.md
+and docs/MEMORY.md, resolved by keeping both sides; the README's short k8s live-script paragraph replaced by the full
+one). Chart: charts PR #123 merged into main (821db72), so oncallari 0.3.25 is the chart for the test deploy. Verified:
+`pytest tests` on the merge 3851 passed, 137 skipped, 1 failed: tests/test_sandbox_user.py
+test_each_repository_gets_its_own_build_cache_home, which fails the same way on origin/test alone on macOS (not
+investigated). Not verified: the deploy and live e2e on test.
