@@ -7629,3 +7629,55 @@ LocalSubjectAccessReview applied; a cluster-admin binding was proposed as critic
   pods on any mounted ConfigMap change, so the switch is not hot-reloaded. Needs the annotation removed by hand from
   ari-k8s-api and ari-k8s-worker on test (stg/prod may carry the same leftover; not checked). The switch ConfigMap was
   back at "true" after the run.
+
+Verified live on images 2612111215-test: flagz passed (the /flagz read was proposed, approved and returned). After the
+user removed the leftover reloader.stakater.com/auto annotation from ari-k8s-api and ari-k8s-worker on test,
+writes_switch passed (off: the approval was refused as disabled by the operator; on again: accepted) and the API pod
+did not restart. Of the 157 live scenarios, all have now run except approval_unsigned and approval_replay (need signed
+approvals on the agent); configmap_lifecycle's replace step and read_top stay model choices (see above).
+
+
+## 2026-12-11 - Interface doc checked by a doc-only caller (mcp-service integration, II-25901)
+
+An mcp-service session that read only docs/K8S_AGENT_INTERFACE.md (not the agent's source) rebuilt its side of the
+integration (signed approvals over the published pending_action digest, refused-confirmation handling, action names)
+and listed what the doc got wrong or left open. Fixed here:
+- Doc was wrong: with return_immediately, a confirmation answers TASK_STATE_SUBMITTED even when the API process refuses
+  it (executor enqueues SUBMITTED, then requires_input); only a blocking send or the next read shows INPUT_REQUIRED
+  with the refusal. Sections 2.3, 2.7, 2.11 and the 10.4 example now say so, and 2.7 says how a caller tells a refused
+  confirmation from a new proposal (same pending_action.id, status text from 3.9).
+- 3.9: each refusal (and each approval-token detail) now says what still works (same proposal with a new token, a new
+  jti, only a fresh proposal, ...).
+- 3.4/3.5: the digest covers the pending_action data only, not the model-written status message; the fields that
+  describe the change for a person are listed. The token does not cover the confirming message's options
+  (proposal_max_age_hours 0 is accepted for any age). approver is recorded as given; an automatic approval can only be
+  marked there.
+- 2.11: the error names are the reason to match on; status is the gRPC-style status.
+- 5.1: the source path is marked as a maintainers' note.
+- Contract version: the mcp-service build against 0.1.0 used scale_replicas/restart_rollout, and nothing told it the
+  names changed (its on-call deny key restart_rollout silently stopped matching). AgentMeta has a per-kind version
+  (default 0.1.0, k8s 0.2.0) that the Agent Card and FastAPI app report; new doc section 12 "Contract versions" lists
+  what 0.2.0 changed from 0.1.0.
+- Signed approvals are now visible in the Agent Card: with approval keys configured, capabilities.extensions has
+  urn:insightfinder:ari:a2a:signed-approvals:v1 (required false; params field, algorithms, max_lifetime_seconds,
+  audience, digest). Section 3 and 3.1 updated.
+- Second pass (findings 11-13): section 12 lists the new action_result statuses (checked against origin/main's
+  k8s_agent source: the 11 named are new) and the sealed result shape, plus the rule that any status means the change
+  reached the API server; 3.5 says what a digest different from metadata.digest means (hash before rewriting for
+  display); 3.1 says the agent cannot tell which component minted a token, so a token minted on a path a model can
+  reach is the model's approval. 3.5 adds that a person shown only the status message has not seen everything signed. 7.4 and 12 no
+  longer say every status means the change reached the API server: a retried attempt that finds the result in place
+  sends nothing (partially_applied, operations unknown), so it is "was or may have been sent" (finding 14).
+- Finding 15 (live, chat with the writes switch off): a refused confirmation's status text ended with an instruction
+  for the calling program ("confirm it again with a valid confirmation, or ask again for a fresh proposal"), shown
+  as is to the person in chat. It now ends "The proposal is unchanged and still waiting for approval."
+  (common/a2a_server/executor.py STILL_WAITING); 3.9 says the texts are for people, fixed, and matched by their start.
+- The doc-only session also ran approval_unsigned and approval_replay live (both passed, signed approvals switched on
+  for the test run) and a chat run on TST with signed approvals: a model-written approve was not signed and changed
+  nothing, the person's own "approve" was signed and applied (approver recorded), reject cancelled the task, and with
+  the writes switch off a signed approve was refused with the 3.9 text and the task stayed paused.
+- The respond note no longer asks the model to report clamped values (clamped is always empty; the status message said
+  "Clamping: none ... applied as given" on a proposal).
+Verified: tests/test_a2a_agent_card.py (version per kind, extension only with approval keys), full suite on 3.12 3765
+passed, 137 skipped; MessageToDict of the k8s card shows version 0.2.0 and the extension. Not verified live: the card
+change and the respond note need a new image.

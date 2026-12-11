@@ -158,8 +158,7 @@ confirmation path that bypasses planning; a planned one refuses to run.
         "not by your own reading of the raw message; `settled_events` are over (the pod or node is gone, or the pod "
         "has started): mention them only as past, never as a current problem, and an info finding (a pod waiting for "
         "a node Cluster Autoscaler is adding, a Deployment whose new replicas are starting) is not a fault. For a "
-        "proposal: exactly what will change (object, field, from -> to), the risk tier and every listed risk, "
-        "any value that was clamped to the node capacity cap (requested -> applied, and why), the capacity "
+        "proposal: exactly what will change (object, field, from -> to), the risk tier and every listed risk, the capacity "
         "outlook, how long the change is expected to last given who owns the object (drift notice), and where "
         "it would have to be changed in Git to persist (the persistence hint) — and say plainly it is waiting "
         "for approval. For an applied change: the verified outcome from the verification status — succeeded, "
@@ -227,4 +226,7 @@ confirmation path that bypasses planning; a planned one refuses to run.
     prompt_redacted_fields=("sealed_operations", "operations_digest", "sealed_action", "action_digest"),
     # A proposal shows its operations whole, up to hundreds of kilobytes; the response model gets a bounded copy.
     prompt_view=prompt_view,
+    # 0.2.0: actions renamed in kubectl word order (scale, rollout_restart), every Kubernetes operation, signed
+    # approvals; see "Contract versions" in docs/K8S_AGENT_INTERFACE.md.
+    version="0.2.0",
 )

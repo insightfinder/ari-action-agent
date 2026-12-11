@@ -92,7 +92,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.agent_name,
         description=agent_card.description,
-        version="0.1.0",
+        version=agent_card.version,
         lifespan=lifespan,
     )
 

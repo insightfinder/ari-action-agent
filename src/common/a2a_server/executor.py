@@ -117,7 +117,7 @@ class ConfigRequiredContextBuilder(SimpleRequestContextBuilder):
 
 
 # What a refused confirmation says when the proposal it named is left as it was.
-STILL_WAITING = " The proposal is unchanged and still waiting: confirm it again with a valid confirmation, or ask again for a fresh proposal."
+STILL_WAITING = " The proposal is unchanged and still waiting for approval."
 ASK_AGAIN = " Ask again and a fresh proposal is made."
 
 
