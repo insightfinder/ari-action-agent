@@ -8702,3 +8702,35 @@ test_generic_fixes_kind.py (per-object deletecollection with replaced/gone/new o
 cluster-admin critical, sealed scale refused at approval after an HPA appears). **Not verified:** any live run on test
 with these changes (needs a new image), a real kubelet /pods answer over 64 KB (unit-tested only), the model-time
 effect of the smaller respond prompt.
+
+**Live e2e on test and follow-ups (2026-12-14, later).** CI's "Build and Push Docker Images for ARI Agents" workflow is
+disabled_manually, so images were built locally from the merged test tree (`git archive`, linux/amd64) and pushed as
+`<yymmddHHMM>-test`; Flux's ImagePolicy picks the newest tag and rolls ari-k8s on test. Full run on 2612140749-test
+(test 250bdd2), `--allow-writes --allow-cluster-scope` through kubectl proxy: 157 scenarios, 149 passed, 3 skipped
+(approval_unsigned/approval_replay need approval keys on test, writes_switch needs its ConfigMap), 5 failed. Reruns:
+portforward passed; health_probe_kills passed after `kubectl --context test apply -f deploy/k8s-agent-e2e/fixtures.yaml`
+and deleting the e2e-slowstart pods (a two-day crash loop had no fresh kill event); configmap_lifecycle (replace step
+written as a generic update; the new approval chokepoint refused to approve it) and read_top (answered by a catalog
+query) are the same model routing choices as on 2026-12-11.
+
+Automated security review of the pushed commits: a JSON patch of a CSR's `approval` subresource could avoid being
+rated an approval (a scalar written into a condition field, a whole-document or malformed pointer, a move/copy/remove
+or unknown op under /status). `operations.approves_certificate` now fails closed; tests in test_k8s_generic_ratings.py.
+
+**Target of a change must be singled out by the request (user decision 2026-12-14).** "scale the web deployment to 2
+replicas" (Deployments e2e-web and e2e-web-gateway) gave, on the old code, 1 refusal with candidates and 2 guesses in 3
+live runs: find_workload's model picked e2e-web, and once the generic path's model picked it from the candidates.
+Now find_workload's model also returns `quote` (the request's words naming the workload); code checks the quote is in
+the request and, filler words aside, fits that workload alone (a whole name fits only itself); propose_change refuses
+a model-made resolution that is not singled out, with candidates; kube_operations refuses a generic operation on a
+candidate (or its pod) the request does not name verbatim; a workload named like a namespace that the request says
+once, as a namespace, is neither a verbatim hit nor the target (the change is planned as one about the namespace).
+Reads keep the model's match. Interface doc 4.2 updated. Live on 2612141112-test: ambiguous refused 5 of 5 runs.
+
+A proposal-only full run on 2612141112-test had 13 failures, 10 of them HTTP 503 while ari-k8s was rolled to
+2612141124-test, an image this session did not build (worker created 11:28 UTC, api 11:24 UTC; builder and commit not
+known). On that image the 10 plus ambiguous, startup_probe, expose_and_selector and node_beside_workload passed 14 of 14
+(proposal only). expand_pvc fails proposal-only because data-e2e-disk-0 is already 2Gi after the write run (fixture
+state). Unit suite 3967 passed; on the test branch one oncall test (test_sandbox_user build cache home) fails, as it
+does on origin/test before these merges. Not verified: the source of 2612141124-test; signed approvals and the writes
+switch live.
