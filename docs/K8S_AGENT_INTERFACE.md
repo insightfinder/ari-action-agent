@@ -286,8 +286,9 @@ or reused token, a pending action already confirmed, or the writes switch off: t
 `TASK_STATE_INPUT_REQUIRED` with its `pending_action` artifact, nothing is recorded as used, and only the status message
 changes, to one of the texts of [section 3.9](#39-refusal-texts) followed by "The proposal is unchanged and still
 waiting for approval." The same proposal can then be
-confirmed with a valid confirmation. (A confirmation sent on a task that never paused on a proposal ends that task
-`TASK_STATE_FAILED`; there is nothing to keep.)
+confirmed with a valid confirmation. (A confirmation sent as a new task, with no task id, ends that new task
+`TASK_STATE_FAILED`; there is nothing to keep. A confirmation on a task that has ended gets 400 `UNSUPPORTED_OPERATION`,
+[section 2.11](#211-http-errors).)
 
 How a caller sees the refusal: a blocking send (no `return_immediately`) answers with the task already back in
 `TASK_STATE_INPUT_REQUIRED`; with `return_immediately` the answer is `TASK_STATE_SUBMITTED` and a read of the task
@@ -303,9 +304,18 @@ starts (`metadata["approval_consumed:<pending action id>"]`: `{pending_action_id
 `TASK_STATE_FAILED`: that confirmation was valid and is spent, and a fresh proposal is needed.
 
 **A confirmation while the task is already running is a duplicate.** A repeat that reaches the agent while the confirmed
-change runs (sent to another API process, or after an API restart) starts nothing and fails nothing: the answer is
-the task as it is (`TASK_STATE_WORKING`), and the result of the run in flight is still published on it. Poll the task
-for the result.
+change runs starts nothing and fails nothing, and the result of the run in flight is still published on the task. When
+the answer comes depends on where the repeat lands:
+
+- On the API process that is running the change (with one API replica, always): that process takes one message per task
+  at a time, so the repeat waits until the run ends and is then answered with the ended task (`TASK_STATE_COMPLETED`
+  with the one `action_result`, or `TASK_STATE_FAILED`), with or without `return_immediately`. That can take as long
+  as the run ([section 2.9](#29-timeouts-how-long-to-wait)).
+- On another API process, or after an API restart: the answer comes at once and is the task as it is
+  (`TASK_STATE_WORKING`). Poll the task for the result.
+
+After a lost response, read the task (`GET /tasks/{id}`) instead of sending the confirmation again: a read answers at
+once.
 
 ### 2.8 After a confirmation
 
@@ -313,7 +323,7 @@ for the result.
 |---|---|---|
 | `TASK_STATE_COMPLETED` | `action_result` | The change was sent (wholly or in part) and verified as far as possible. `ran` is always true; `status` says how it went ([section 7.4](#74-status-values)). |
 | `TASK_STATE_INPUT_REQUIRED`, status message one of the fixed texts of [section 3.9](#39-refusal-texts) | `pending_action` (unchanged) | Not a valid confirmation: refused by the API process before anything ran. Nothing changed, and the proposal still waits. |
-| `TASK_STATE_WORKING` | `pending_action` (unchanged) | A duplicate of a confirmation whose change is running. Nothing was started; poll for the result. |
+| `TASK_STATE_WORKING` | `pending_action` (unchanged) | A duplicate of a confirmation whose change is running, answered by another API process. Nothing was started; poll for the result. (On the process running the change, the duplicate is answered only when the run ends, with that run's end state; [section 2.7](#27-proposals-pause-confirm-decline).) |
 | `TASK_STATE_FAILED`, "... it could not be recorded as used. Ask again and a fresh proposal is made." | none | The confirmation was valid but its single-use record could not be written. Nothing changed. |
 | `TASK_STATE_FAILED`, any other text | none | One of three cases, which only the status message tells apart: the apply step refused (the target changed since the proposal, the proposal is too old, the first operation was refused, ...; nothing changed); the step was cut off after it may have written (the worker was lost on both attempts, or the run's budget ran out; the message says the outcome is unknown); or an internal error (the message starts "Internal error:"). After the second or third case, read the target before asking again. |
 
@@ -353,10 +363,12 @@ failed before writing; with both attempts a confirmation can take about 1,900 s,
   what it needs from the earlier answer in its text.
 - A message without `confirm_pending_action` sent on a paused task starts another run on that task, with the task's
   earlier messages as history. When that run ends COMPLETED or FAILED, the task is closed and its earlier proposal can
-  no longer be confirmed.
+  no longer be confirmed. A plain "approve" is such a message: it confirms nothing. The status message of that run is
+  the model's reply and need not say that the proposal was closed; the task state says it.
 - Confirmations are not deduplicated by any request id. While a confirmed change runs, the task is
-  `TASK_STATE_WORKING` and still takes messages. After a lost response, `GET /tasks/{id}` shows whether the confirmation
-  arrived (the task is WORKING or terminal) and, once terminal, its outcome.
+  `TASK_STATE_WORKING`; a message sent to it then is answered only when the run ends if it reaches the API process
+  running it ([section 2.7](#27-proposals-pause-confirm-decline)). After a lost response, `GET /tasks/{id}` shows at once whether
+  the confirmation arrived (the task is WORKING or terminal) and, once terminal, its outcome.
 - Paused tasks live in the API's task store. With a persistent store (`TASK_STORE_ROOT`), a paused task survives an API
   restart, and task files older than 7 days are removed when the API starts. With the in-memory store, a restart
   loses every task and a confirmation gets 404 `TASK_NOT_FOUND`.
@@ -458,12 +470,18 @@ A2A-Version: 1.0
 | header `alg` | yes | `EdDSA` (Ed25519). `ES256` (P-256) only where the deployment allows it. The algorithm must match the key; anything else is refused. |
 | header `kid` | no | Selects the key when the agent was given a JWKS with `kid`s. Without it, every configured key of that algorithm is tried. |
 | header `crit` | no | Must be absent: a token with `crit` is refused. |
+| header `typ` | no | Not checked; `JWT` is customary. Any other header is ignored too. |
 | `iss` | yes | One of the deployment's accepted issuers. |
 | `sub` | yes | Who is calling, for example `mcp-service/prod` (at most 256 characters). The audit log names the caller by it. |
-| `aud` | yes | The agent's audience: its public URL unless the operator set another (the agent card's `bearerAuth` description states it). A string, or a list containing it. |
+| `aud` | yes | The agent's audience: its public URL unless the operator set another (the agent card's `bearerAuth` description states it, see below). A string, or a list containing it. |
 | `iat`, `exp` | yes | Seconds since the epoch. `exp` after `iat`, and `exp - iat` at most 300 s by default (the agent card states the deployment's limit). 60 s is plenty. |
 | `jti` | yes | Unique per token (at most 256 characters). Each `(iss, jti)` is accepted once, so a retried call needs a new token. |
 | `nbf` | no | Honoured when present. |
+
+The agent card's `bearerAuth` description is a sentence for people, always in this form: "A JWT signed with
+<algorithms joined by " or "> by a caller whose public key this agent holds, one per request: aud <audience>, exp at
+most <seconds> s after iat, a unique jti, and iss and sub." The accepted issuers and keys are not on the card; they
+are agreed with the operator.
 
 Clock skew: `iat` may be up to 30 s in the future, and a token is accepted until 30 s after `exp` (the operator can
 change the 30 s). A refused token gets 401 and no reason; the reason (for example `jwt_expired`, `jwt_wrong_audience`,
@@ -623,8 +641,8 @@ left. Counts are in memory per API replica and reset when the API restarts.
 
 **Confirmation refusals by the API process.** Nothing changed. On a task paused on a proposal the task stays
 `TASK_STATE_INPUT_REQUIRED` and its status message is the text below followed by "The proposal is unchanged and still waiting for approval."
-On a task that never paused, the task ends `TASK_STATE_FAILED` with the text followed by "Ask again and a fresh proposal
-is made." The third row always ends the task (the confirmation was valid).
+Sent as a new task (no task id), the task ends `TASK_STATE_FAILED` with the text followed by "Ask again and a fresh
+proposal is made." The third row always ends the task (the confirmation was valid).
 
 The texts are written to be shown to a person as they are, and they are fixed: a program can tell them apart by how
 they start. The trailing sentence describes the task when the refusal was made; once a caller cancels the task, it no
@@ -732,6 +750,13 @@ Code guarantees: only these capabilities run; `find_workload` always comes befor
 `apply_approved_change` cannot be planned (a planned one refuses). A request can produce several artifacts (a health
 check and a proposal, for example). Wording that helps routing: name the kind, the object and the namespace as they
 appear in the cluster, and the exact value of any change.
+
+The text is the whole request: there is no field that names a capability, a read or an action. The plan is a model's
+reading of the text, so the same text can be planned differently from one request to the next, and any request can
+end with a `refusal`, or with no artifact and only a status message. The errors listed per read and per action in
+sections 4 and 5 appear only when the plan reached that read or action. A question about the agent's own permissions
+is read as such when it asks "are you allowed to ..." or is written as `kubectl auth can-i ...`; "can you delete
+pods in shop" can be read as a request to delete them.
 
 ### 4.2 find_workload
 
@@ -878,7 +903,7 @@ that does not exist.
 Ask: "show the yaml of deployment checkout in namespace shop", "show secret db-creds in shop", "logs of pod web-1
 container app, previous run", "describe pod web-1 in shop", "explain spec.replicas of a Deployment", "wait until the
 rollout of checkout finishes", "what would this patch change", "top pods in shop by memory", "rollout history of
-checkout", "can you delete pods in shop", "does this cluster support in-place pod resize". Read-only, no approval. A
+checkout", "are you allowed to delete pods in shop", "does this cluster support in-place pod resize". Read-only, no approval. A
 request names at most 5 reads.
 
 **`resources`:** `{"reads": [{"request", "result"}], "gaps": [...]}`. `request` is the read as run (a `diff`'s operation
@@ -2184,14 +2209,16 @@ only.
 than the table uses its newest column and says so.
 
 **The `features` read** ("does this cluster support in-place pod resize", "which features are on"): `{"verb": "features"}`
-answers `{server_version, sources, features, api_server_gates}`. `features` maps the relevant gates
+answers `{server_version, server_version_emulated, sources, features, api_server_gates}` (`server_version_emulated`:
+true when the API server reports an emulated version, otherwise null). `features` maps the relevant gates
 (InPlacePodVerticalScaling and its variants, PodLevelResources, SidecarContainers, UserNamespacesSupport, NodeSwap,
 ImageVolume, DynamicResourceAllocation, MutatingAdmissionPolicy, HPAScaleToZero) to `{what, apiserver, kubelet, stages}`;
 `kubelet` is a list of groups of nodes with the same state (`nodes`, `node_count`), `stages` the gate's history by minor
 version. `{"verb": "features", "gate": "<Name>"}` asks for one gate. `sources` says whether the API server's metric was read,
 on which nodes the kubelets' were (a sample of at most 6 nodes by default, one per distinct kubelet version first),
 which could not be read, and the table's source commit. `api_server_gates` lists every gate the API server reports as
-enabled and as disabled (dropped first when the answer is too long).
+enabled and as disabled. It is left out when the answer would be over the read's size limit, which is smaller when the
+read shares a request with other reads ([section 4.5](#45-read_resources-full-reads)).
 
 **In-place pod resize (`resize_pod`)** is proposed when `pods/resize` is served and InPlacePodVerticalScaling is on, on the
 API server and on the kubelet of the pod's node (each from its metric, otherwise from the table by that component's
@@ -2264,7 +2291,7 @@ Request text "scale checkout in namespace shop to 5 replicas". The task ends pau
 {
   "id": "7d2c...", "contextId": "e81b...",
   "status": {"state": "TASK_STATE_INPUT_REQUIRED",
-             "message": {"role": "ROLE_AGENT", "parts": [{"text": "Proposed: scale Deployment shop/checkout from 3 to 5 replicas. Risk: low. ... It is waiting for approval."}]}},
+             "message": {"role": "ROLE_AGENT", "parts": [{"text": "Proposed: scale Deployment shop/checkout from 3 to 5 replicas. Risk: medium. ... It is waiting for approval."}]}},
   "artifacts": [{
     "name": "pending_action",
     "metadata": {"digest": "sha256:<64 hex characters>"},
@@ -2275,7 +2302,7 @@ Request text "scale checkout in namespace shop to 5 replicas". The task ends pau
       "target": {"kind": "Deployment", "namespace": "shop", "name": "checkout"},
       "targets": [{"apiVersion": "apps/v1", "kind": "Deployment", "namespace": "shop", "name": "checkout"}],
       "verbs": ["patch"], "categories": ["patch:Deployment/scale"],
-      "risk_tier": "low", "reversible": true, "touches_agent_itself": false, "touches_secrets": false,
+      "risk_tier": "medium", "reversible": true, "touches_agent_itself": false, "touches_secrets": false,
       "risks": [{"level": "medium", "message": "This object is rendered by a Helm release: a direct change lasts only until the next upgrade of that release ..."}],
       "notes": [], "before": {"replicas": 3.0}, "after": {"replicas": 5.0},
       "requested": null, "clamped": [], "node_cap": null,
@@ -2351,7 +2378,10 @@ The task goes to `TASK_STATE_WORKING` and ends:
 
 ### 10.3 A generic change
 
-Request text "create configmap feature-flags in namespace shop with beta=on". The proposal:
+Request text `create this object in namespace shop: {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name":
+"feature-flags"}, "data": {"beta": "on"}}`. A request that gives the whole object or a patch goes the generic way; the
+same change asked as "create configmap feature-flags in namespace shop with beta=on" is planned as the generator
+`create_configmap` ([section 5.9](#59-request-level-actions-sealed)). The proposal:
 
 ```json
 {"name": "pending_action", "parts": [{"data": {
@@ -2465,6 +2495,7 @@ was built against and refuse to run, or warn, on a version it does not know. Thi
 | New artifact `resources` (full objects, logs, non-resource reads). | [4.5](#45-read_resources-full-reads) |
 | `action_result`: new `status` values `applied_unverified`, `partially_applied`, `job_failed`, `job_missing`, `node_gone`, `drain_incomplete`, `reconcile_failed`, `not_handled`, `no_ready_condition`, `suspended`, `object_missing`; sealed results have `operations[]` with a per-operation `outcome` and `applied` as counts ([7.3](#73-sealed-result-fields)), and `deployment` is null on sealed results. | [7](#7-results-action_result) |
 | Signed request tokens (`Authorization: Bearer`) beside `x-api-key`, per deployment. | [3.3](#33-signed-request-tokens) |
+| A directly applied typed action's `risk_tier` includes the GitOps or Helm owner's `medium` risk, as for every other risk: a scale of a Helm-rendered Deployment is `medium`, not `low`. | [6.4](#64-risk_tier-risks-and-reversible) |
 
 **Reading a status a caller does not know.** Every `action_result.status`, known or not, means the change was or may
 have been sent to the API server, wholly or in part ([section 7.4](#74-status-values)); a confirmed change refused before

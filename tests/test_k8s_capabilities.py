@@ -348,6 +348,8 @@ async def test_scale_proposal_dry_runs_and_pauses(cluster):
     assert pa["dry_run"]["dry_run"] is True
     assert cluster.patches == [{"kind": "Scale", "name": "checkout", "namespace": "shop", "body": {"spec": {"replicas": 5}}, "dry_run": True, "content_type": "application/merge-patch+json"}]
     assert pa["ownership"]["class"] == "helm" and "upgrade" in pa["drift_notice"]
+    # The Helm owner's notice is a medium risk, and the tier is the highest risk level.
+    assert {"level": "medium", "message": pa["drift_notice"]} in pa["risks"] and pa["risk_tier"] == "medium"
     assert pa["persistence"]["source"]["url"] == "https://git.example.invalid/acme/fleet.git"
     assert pa["action_name"] and pa["action_name"] != "ARI Kubernetes Agent"
     assert fx.CANARY not in json.dumps(result)
