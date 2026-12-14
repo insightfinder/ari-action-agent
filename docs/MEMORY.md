@@ -8624,3 +8624,7 @@ full suite on 3.12: 3763 passed, 137 skipped, 2 failed. The 2 failures (test_age
 test_publish_result_completed_with_pr_and_root_cause) fail the same way on 5d65740 without these changes, only in the
 full run (test-order dependent), and pass alone. Live probes on images 2612111333-test (proposals cancelled): routing of
 the 10.3 wordings and the can-i wording, and the risk_tier bug. Not verified live: the risk_tier fix (needs a new image).
+
+Verified live on images 2612140530-test (built from test 23fee2e): a scale proposal for Helm-rendered e2e-helm-labelled
+now has risk_tier medium with its medium owner risk; an unowned e2e-plain scale stays low with no risks. Both proposals
+were cancelled; nothing changed.
