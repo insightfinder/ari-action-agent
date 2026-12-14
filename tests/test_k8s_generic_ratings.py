@@ -288,6 +288,13 @@ def test_a_json_patch_that_writes_approved_into_a_condition_field_counts_as_an_a
     assert operations.approves_certificate(op([{"op": "replace", "path": "status/conditions/0/type", "value": "Approved"}]))
     assert operations.approves_certificate(op([{"op": "add", "path": "/metadata/annotations/x", "value": {"type": "Approved"}}]))
     assert operations.approves_certificate(op([{"op": "move", "from": "/status/conditions/0", "path": "/metadata/x"}]))
+    # A move or copy into /status counts even when it carries a harmless-looking value it never writes.
+    assert operations.approves_certificate(op([{"op": "copy", "from": "/metadata/x", "path": "/status/conditions/-", "value": {"type": "Denied"}}]))
+    assert operations.approves_certificate(op([{"op": "move", "from": "/metadata/x", "path": "/status/conditions/-", "value": {"type": "Denied"}}]))
+    assert operations.approves_certificate(op([{"op": "remove", "path": "/status/conditions/0", "value": {"type": "Denied"}}]))
+    assert operations.approves_certificate(op([{"op": "merge", "path": "/metadata/x", "value": "y"}]))
+    # A "from" on an add is not read by the API, so it does not count.
+    assert not operations.approves_certificate(op([{"op": "add", "path": "/metadata/labels/x", "from": "/status", "value": "y"}]))
     assert not operations.approves_certificate(op([{"op": "add", "path": "/metadata/labels/x", "value": "y"}]))
     # A denial, written whole, is not an approval.
     assert not operations.approves_certificate(op([{"op": "add", "path": "/status/conditions/-", "value": {"type": "Denied", "status": "True", "reason": "x"}}]))
