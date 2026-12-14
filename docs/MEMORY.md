@@ -7839,3 +7839,18 @@ known). On that image the 10 plus ambiguous, startup_probe, expose_and_selector 
 state). Unit suite 3967 passed; on the test branch one oncall test (test_sandbox_user build cache home) fails, as it
 does on origin/test before these merges. Not verified: the source of 2612141124-test; signed approvals and the writes
 switch live.
+
+**Routing fixes for the remaining live failures (2026-12-14, evening).** read_top: the planner sent "show the top pods by
+memory in namespace ari-k8s-e2e" to query_resources (2 of 2 live runs). `policy.asks_top` ("top pods/nodes/containers",
+"kubectl top") now makes the k8s plan policy use read_resources, and read_resources replaces the model's reads with a
+`top` read built from the request when the model wrote none. The step policy gets the request as a third argument
+(common/orchestration/activities.py passes it only to a policy with three parameters; oncall's two-argument policy is
+called as before). configmap_lifecycle: the create_configmap extraction line now says a replace of an existing ConfigMap
+is that one change, not two (a deterministic re-ask was tried and dropped: it added a model call to every genuine
+"other" and broke requests about two changes). Real traffic check, stg Temporal (k8s-ari-agent, 86 requests, all
+written by mcp-service's coordinator in plain language): none uses kubectl syntax; the kubectl forms come from the
+live script. Live script: health_probe_kills recreates the slowstart pods (--allow-writes) when no recent kill event
+exists, else skips; expand_pvc skips in proposal-only mode when data-e2e-disk-0 is already larger than 1Gi. Verified on
+2612141223-test (test 294a671): read_top, configmap_lifecycle and ambiguous passed 3 of 3 runs each with --allow-writes;
+health_probe_kills and expand_pvc passed with --allow-writes; expand_pvc skipped as designed without it. Unit suite
+3977 passed.
