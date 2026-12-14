@@ -58,8 +58,11 @@ def _account_in_words(prompt: str, account: str, namespace: str | None) -> bool:
     if not sep or not sa_ns or not sa_name:
         return False
     named = rf"(?i)\b(?:service\s*accounts?|serviceaccounts?|sa)\s+{re.escape(sa_name)}(?![\w-])"
-    if re.search(rf"{named}\s+(?:in|of|from)\s+(?:the\s+)?(?:namespace\s+{re.escape(sa_ns)}|{re.escape(sa_ns)}\s+namespace)(?![\w-])", prompt):
-        return True
+    stated_ns = [m.group(1) or m.group(2) for m in re.finditer(
+        rf"{named}\s+(?:in|of|from)\s+(?:the\s+)?(?:namespace\s+([a-z0-9](?:[-a-z0-9]*[a-z0-9])?)|([a-z0-9](?:[-a-z0-9]*[a-z0-9])?)\s+namespace)", prompt)]
+    if stated_ns:
+        # The namespace written for that account is the one; another namespace elsewhere does not count.
+        return all(ns == sa_ns for ns in stated_ns)
     return sa_ns == namespace and re.search(named, prompt) is not None
 
 
