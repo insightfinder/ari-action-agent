@@ -1568,7 +1568,8 @@ Examples (names and values are checked against the request's words):
   because it is unexpected".
 - The same in plain words, as callers usually write them: "Create a ConfigMap named flags in namespace shop with key beta
   set to on"; "Replace the ConfigMap flags in namespace shop with one whose key beta is set to off"; "Create a ResourceQuota
-  named team in namespace shop with a hard limit of 10 pods"; "Create a ClusterIP Service named web in namespace shop with
+  named team in namespace shop with a hard limit of 10 pods"; "Create a RoleBinding named ci in namespace shop that binds role
+  reader to service account ci in namespace shop"; "Create a ClusterIP Service named web in namespace shop with
   port 80 targeting port 8080"; "Create an Ingress named web in namespace shop that sends every path of host
   shop.example.com to service web on port 80"; "Create a CronJob named nightly in namespace shop that runs image
   busybox:1.36 with the command date on the schedule 0 2 * * *".
@@ -1595,8 +1596,9 @@ Examples (names and values are checked against the request's words):
   resource's group found through API discovery. Bindings: `roleRef` and `subjects`. Deployment: label `app=<name>`, one
   container per image, `replicas` (default 1). Service: selector `app=<name>`, ports named `<port>-<targetPort>`. Ingress: one
   rule per `host/path=service:port` (a path ending in `*` is a Prefix path, any other an Exact one, the path as written),
-  or per rule said in words (host, path, service and port each written in the request; no path or "every path" is the
-  Prefix `/`; a path is a Prefix path unless the request calls it exact). A
+  or per rule said in words (host, path, service and port written together in one sentence, each beside its own word;
+  no path or "every path" is the Prefix `/`; a path is a Prefix path unless the request calls it exact; a host the sentence
+  names must be in the rule). A
   NodePort Service's `--node-port` is written beside its flag; a headless ClusterIP Service (`--clusterip=None`) takes no
   ports. CronJob / Job: one container named after the object, restartPolicy OnFailure / Never. Token: a TokenRequest
   (`expirationSeconds` from the duration, `audiences`); a duration under 600 seconds is refused ("The API server issues no

@@ -1407,3 +1407,40 @@ def test_a_forced_helm_upgrade_said_in_words(prompt, force):
     from k8s_agent.tools import policy
 
     assert policy.flux_reconcile_flags(prompt)["force"] is force
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", [
+    {"host": None, "path": None, "service": "web", "port": "80"},
+    {"host": "shop.example.com", "path": None, "service": "api", "port": "80"},
+    {"host": "shop.example.com", "path": "/sh", "service": "web", "port": "80"},
+])
+async def test_an_ingress_route_must_be_one_written_rule(cluster, route):
+    prompt = "Create an Ingress named ing1 in namespace shop that sends every path of host shop.example.com to service web on port 80. Also service api exists."
+    result, _ = await _propose(prompt, _change(action="create_ingress", params={"name": "ing1", "namespace": "shop", "routes": [route]}))
+    assert "pending_action" not in result
+
+
+def test_a_lone_port_followed_by_another_target_port_is_not_that_port_alone():
+    from k8s_agent.actions import generators
+
+    assert generators._ports_in_words("with port 80", "80", "")
+    assert not generators._ports_in_words("with port 80 targeting port 8080", "80", "")
+
+
+@pytest.mark.asyncio
+async def test_a_service_account_subject_said_in_words_is_stated(cluster):
+    prompt = "Create a RoleBinding named rb1 in namespace shop that binds role reader to service account ci in namespace shop."
+    pa, _ = await _pending(prompt, "create_rolebinding", name="rb1", namespace="shop", role="reader", serviceaccounts=["shop:ci"])
+    assert pa["action"] == "create_rolebinding"
+
+
+def test_a_service_account_in_words_must_be_the_one_written():
+    from k8s_agent.actions import generators
+
+    prompt = "binds role reader to service account ci in namespace shop"
+    assert generators._account_in_words(prompt, "shop:ci", "shop")
+    assert not generators._account_in_words(prompt, "kube-system:ci", "shop")
+    assert not generators._account_in_words(prompt, "shop:cd", "shop")
+    assert generators._account_in_words("binds role reader to service account ci", "shop:ci", "shop")
+    assert not generators._account_in_words("binds role reader to service account ci", "other:ci", "shop")

@@ -51,12 +51,28 @@ def _replace_gate(words: str):
     return (re.compile(rf"(?i)(?P<verb>\b(?:replace|recreate|overwrite)\b){_ARTICLES}\s+(?:{words})\b"),)
 
 
+def _account_in_words(prompt: str, account: str, namespace: str | None) -> bool:
+    """A ServiceAccount subject `namespace:name` said in words: "service account ci in namespace shop", or "service
+    account ci" when it is in the namespace of the binding."""
+    sa_ns, sep, sa_name = account.partition(":")
+    if not sep or not sa_ns or not sa_name:
+        return False
+    named = rf"(?i)\b(?:service\s*accounts?|serviceaccounts?|sa)\s+{re.escape(sa_name)}(?![\w-])"
+    if re.search(rf"{named}\s+(?:in|of|from)\s+(?:the\s+)?(?:namespace\s+{re.escape(sa_ns)}|{re.escape(sa_ns)}\s+namespace)(?![\w-])", prompt):
+        return True
+    return sa_ns == namespace and re.search(named, prompt) is not None
+
+
 def _ports_in_words(prompt: str, port: str, target: str) -> bool:
     """A Service port written in words: "port 80 targeting port 8080", "port 80 to container port 8080", "on port 80"
     (no target: the same port)."""
-    if not target or target == port:
-        return re.search(rf"(?i)\bports?\s+{port}(?!\d)", prompt) is not None
     link = r"(?:target(?:ing|s)?|to|forward(?:ing|s|ed)?\s+to|mapped\s+to|routing\s+to|->)"
+    if not target or target == port:
+        # The port alone, not followed by a link to another port it forwards to.
+        return any(
+            not re.match(rf"(?i)[^.;\n]{{0,40}}?\b{link}\s+(?:the\s+)?(?:target\s+|container\s+|pod\s+)?(?:ports?\s+)?(?!{port}(?!\d))\d+", prompt[m.end():])
+            for m in re.finditer(rf"(?i)\bports?\s+{port}(?!\d)", prompt)
+        )
     return re.search(rf"(?i)\bports?\s+{port}(?!\d)[^.;\n]{{0,40}}?\b{link}\s+(?:the\s+)?(?:target\s+|container\s+|pod\s+)?(?:ports?\s+)?{target}(?!\d)", prompt) is not None
 
 
@@ -372,7 +388,8 @@ class CreateRoleBinding(Generator):
     async def build(self, ctx, p, prompt, name, namespace):
         role, clusterrole = str(p.get("role") or "").strip() if self.kind == "RoleBinding" else "", str(p.get("clusterrole") or "").strip()
         users, groups, accounts = strings(p.get("users")), strings(p.get("groups")), strings(p.get("serviceaccounts"))
-        unstated = _unstated([v for v in (role, clusterrole) if v] + users + groups + accounts, prompt)
+        in_words = [a for a in accounts if _account_in_words(prompt, a, namespace)]
+        unstated = _unstated([v for v in (role, clusterrole) if v] + users + groups + [a for a in accounts if a not in in_words], prompt)
         if unstated or bool(role) == bool(clusterrole) or not (users or groups or accounts):
             raise Refuse("A binding needs one role (or cluster role) and at least one user, group or ServiceAccount written in the request"
                                  + (f" (not written as they are: {', '.join(unstated)})" if unstated else "") + ". Nothing was proposed.")
@@ -645,11 +662,21 @@ class CreateIngress(Generator):
             raise Refuse("An ingress rule was not understood. Nothing was proposed.")
         host, path = str(route.get("host") or ""), str(route.get("path") or "")
         service, port = str(route.get("service") or ""), str(route.get("port") or "")
-        if not service or not port or not stated(prompt, service) or not stated(prompt, port) or (host and not stated(prompt, host)):
-            raise Refuse("The ingress rule's host, service or port is not written in the request as it is. Nothing was proposed.")
-        if path and (not path.startswith("/") or path not in prompt):
-            raise Refuse(f"The path {path!r} is not written in the request as it is. Nothing was proposed.")
-        exact = bool(path) and re.search(r"(?i)\bexact(?:ly)?\b", prompt) is not None
+        # The parts of one rule are written together, in one sentence, each beside its own word ("host x", "service y",
+        # "port 80", the path as written): parts taken from different places are not one rule.
+        clauses = [c for c in re.split(r"[.;\n]+(?:\s|$)", prompt) if c.strip()]
+
+        def together(clause: str) -> bool:
+            return (
+                bool(service) and bool(port) and policy.labelled(clause, ("service",), service) and policy.labelled(clause, ("port",), port)
+                and (policy.labelled(clause, ("host",), host) if host else not re.search(r"(?i)\bhost\s+[\w.-]+\.\w", clause))
+                and (not path or (path.startswith("/") and re.search(rf"(?<![\w/]){re.escape(path)}(?![\w/-])", clause) is not None))
+            )
+
+        clause = next((c for c in clauses if together(c)), None)
+        if clause is None:
+            raise Refuse("The ingress rule's host, path, service and port are not written together in the request, each beside its own word. Nothing was proposed.")
+        exact = bool(path) and re.search(rf"(?i)\bexact(?:ly)?\s+(?:the\s+)?(?:path\s+)?{re.escape(path)}(?![\w/-])|{re.escape(path)}\s+exactly\b", clause) is not None
         backend = {"service": {"name": service, "port": {"number": int(port)} if port.isdigit() else {"name": port}}}
         http_path = {"path": path.rstrip("*") or "/", "pathType": "Exact" if exact else "Prefix", "backend": backend}
         return {"http": {"paths": [http_path]}, **({"host": host} if host else {})}
