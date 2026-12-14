@@ -8576,3 +8576,51 @@ and listed what the doc got wrong or left open. Fixed here:
 Verified: tests/test_a2a_agent_card.py (version per kind, extension only with approval keys), full suite on 3.12 3765
 passed, 137 skipped; MessageToDict of the k8s card shows version 0.2.0 and the extension. Not verified live: the card
 change and the respond note need a new image.
+
+Verified live on images 2612111333-test (after the mcp-service session restored test): Agent Card version 0.2.0 and no
+signed-approvals extension (test runs with AGENT_ALLOW_UNSIGNED_APPROVALS=true and no approval keys, as expected); a
+scale proposal's status message no longer mentions clamping; a confirmation with a wrong id left the task
+INPUT_REQUIRED with the text ending "The proposal is unchanged and still waiting for approval." (task cancelled after).
+Not verified live: the card extension with approval keys configured (unit test only).
+Swap recipe note from that session: env vars added with kubectl set env during a swap survive the HelmRelease resume
+(Helm's three-way merge keeps fields the chart does not own); remove them with kubectl set env VAR- before or after
+reconciling. Left on test by that run: Secret insightfinder/mcp-service-k8s-approval-key (user-created).
+
+
+## 2026-12-14 - Interface doc checked by a second doc-only caller: reads, generic operations, request tokens (II-25901)
+
+A fresh session given only docs/K8S_AGENT_INTERFACE.md (as of 5d65740) wrote a minimal caller from scratch (agent card,
+x-api-key, request-token and approval-token minting checked offline, every read and artifact type, typed and generic
+writes, decline, refused and duplicate confirmations) and ran it against test through kubectl proxy. 88 of 92 live
+checks and 24 of 24 offline checks passed; writes stayed in namespace ari-k8s-e2e and were restored (e2e-plain at 2
+replicas, probe ConfigMap and label removed). One read probe of /debug/pprof/heap from its first run was left paused
+(nothing ran; task id not recorded). Its findings, checked against the code and fixed here:
+
+- Duplicate confirmation (2.7, 2.8, 2.10): the doc said a repeat during the run answers WORKING at once. The SDK's
+  ActiveTask takes one request per task at a time, so on the API process running the change the repeat waits until
+  the run ends and gets the ended task (seen live: about 58 s, then COMPLETED, one action_result). WORKING at once only
+  holds on another API process or after a restart. Doc now says so and tells callers to GET the task after a lost
+  response instead of resending.
+- "A confirmation on a task that never paused ends FAILED" (2.7, 3.9): the reachable case is a confirmation sent as a
+  new task (no task id); a confirmation on an ended task is 400 UNSUPPORTED_OPERATION. Reworded.
+- Routing (4.1, 4.5): the text is the whole request; no field names a capability, read or action; the plan can differ
+  between runs, any request can end with a refusal or no artifact, and per-verb errors appear only when the plan reached
+  that verb. The 4.5 example "can you delete pods in shop" was planned as a delete (2 of 2 runs); replaced with "are you
+  allowed to delete pods in shop", which was a can-i read in 4 of 4 runs on test.
+- risk_tier (code bug, 6.4, 10.2): a directly applied typed action added the GitOps/Helm owner's medium risk without
+  raising risk_tier (seen live: scale of e2e-helm-labelled had risk_tier low with a medium risk), while the doc and
+  the sealed path raise the tier to the highest risk. propose_change._proposal now raises the tier for that risk
+  (an "info" notice is still listed but does not rate the change). Example 10.2 now shows medium; section 12 lists it.
+- 10.3: the example text "create configmap feature-flags ..." is planned as create_configmap, not kube_operations
+  (live). The example now uses a whole-object request (live: kube_operations) and says which wording gets which action.
+- 3.3: header typ is not checked (row added); the bearerAuth card description's fixed wording is spelled out.
+- 9: features answers carry server_version_emulated; api_server_gates is left out when over the read's size limit,
+  which is smaller when the read shares a request.
+- 2.10: a plain "approve" on a paused task confirms nothing and its model-written status message need not say the
+  proposal was closed.
+
+Verified: tests/test_k8s_capabilities.py (new assert: Helm-owned scale is risk_tier medium; fails without the fix);
+full suite on 3.12: 3763 passed, 137 skipped, 2 failed. The 2 failures (test_agent_card_has_the_code_analysis_fix_skill,
+test_publish_result_completed_with_pr_and_root_cause) fail the same way on 5d65740 without these changes, only in the
+full run (test-order dependent), and pass alone. Live probes on images 2612111333-test (proposals cancelled): routing of
+the 10.3 wordings and the can-i wording, and the risk_tier bug. Not verified live: the risk_tier fix (needs a new image).

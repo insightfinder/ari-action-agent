@@ -436,6 +436,9 @@ async def _proposal(ctx: StepContext, spec, state: dict, action: dict, facts: di
     drift = spec.lifetime_notice(ownership, chain)
     level = spec.lifetime_risk(ownership)
     if level:
+        if level != "info":
+            # An info notice is listed with the risks but does not rate the change.
+            tier = policy.raise_tier(tier, level)
         risks.append({"level": level, "message": drift})
     hint = persistence.build_hint(chain, facts["rendered_changes"], nothing_to_persist=facts.get("nothing_to_persist"))
 
