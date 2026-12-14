@@ -792,6 +792,15 @@ shows up in the other artifacts (`health_report.scope`, `pending_action.target`,
 - A namespace the request names is the one searched; a workload of that name in another namespace is not used.
 - Several matches come back as candidates instead of a guess. No match is not a refusal: a change about no workload
   (a namespace to create, RBAC, a ConfigMap) goes on to the generic path.
+- A change is proposed only for a workload the request singles out: its name (or one of its pods' names) is in the
+  request verbatim, or the words of the request that name it, apart from words such as "the" and "deployment", fit
+  that workload's name or namespace and no other workload's. "scale the web deployment" with Deployments `e2e-web` and
+  `e2e-web-gateway` is refused with `refusal.candidates` listing both, whatever the model would pick; "scale the web
+  gateway" goes on for `e2e-web-gateway`. A generic proposal that would act on one of the candidates (or a pod of one)
+  the request does not name verbatim is refused the same way. A workload the model picks that only shares its name with
+  a namespace the request names as a namespace ("port-forward to pod x in namespace shop" with a Deployment `shop`) is
+  not the target: the change is planned as one about that namespace (generic path). A health check or a read may still
+  use the model's match.
 - Optional param: `namespace` (the planner fills it from the request). `options.namespace` is the default.
 
 ### 4.3 check_health: Pod health

@@ -272,7 +272,7 @@ async def test_labels_and_data_are_compared_literally():
     assert out["ok"] is False and sorted(out["differs"]) == ["data.limit", "data.ratio", "metadata.annotations.replicas", "metadata.labels.size"]
 
 
-def test_a_json_patch_that_writes_approved_into_a_condition_field_counts_as_an_approval():
+async def test_a_json_patch_that_writes_approved_into_a_condition_field_counts_as_an_approval():
     def op(body):
         return {"verb": "patch", "kind": "CertificateSigningRequest", "subresource": "approval", "patch_type": "json", "body": body}
 

@@ -287,10 +287,36 @@ async def propose_pod_delete(ctx: StepContext, namespace: str, name: str) -> dic
     return await _proposal(ctx, spec, state, action, facts, tier, risks, None, None)
 
 
+def _unclear_target(ctx: StepContext, target: dict) -> dict | None:
+    """The refusal of a change whose workload the model picked when the request does not single it out: the words the
+    model quoted from the request must fit that workload alone ("the web deployment" fits e2e-web and
+    e2e-web-gateway). A workload named verbatim in the request never gets here."""
+    found = ctx.results.get("find_workload") or {}
+    if target.get("scope") not in ("deployment", "workload") or not target.get("name") or found.get("named_by") != "model":
+        return None
+    if found.get("unique_in_request"):
+        return None
+    chosen = f"{target['namespace']}/{target['name']}" + ("" if (target.get("kind") or "Deployment") == "Deployment" else f" ({target['kind']})")
+    candidates = list(dict.fromkeys([*(found.get("quote_fits") or []), *(found.get("candidates") or []), chosen]))[:20]
+    return refusal(
+        "Which workload to change is not clear: the request does not name it as it is called in the cluster; "
+        f"candidates: {', '.join(candidates)}. Nothing was proposed.",
+        candidates=candidates,
+    )
+
+
 @scrubbed_errors
 async def run(ctx: StepContext) -> dict:
     target = resolved_target(ctx)
+    found = ctx.results.get("find_workload") or {}
+    if found.get("named_by") == "model" and found.get("namespace_named") and target.get("namespace"):
+        # The workload the model picked only shares its name with the namespace the request names: the change is
+        # about that namespace, so the operations are written out (generic path).
+        target = {"scope": "namespace", "namespace": target["namespace"], "name": None, "kind": "Deployment"}
     kind = target.get("kind") or "Deployment"
+    unclear = _unclear_target(ctx, target)
+    if unclear is not None:
+        return unclear
     if target.get("scope") == "pvc" and target.get("name") and target.get("namespace"):
         return await _propose_pvc(ctx, target)
     resolved = bool(target.get("name")) and (bool(target.get("namespace")) or kind in CLUSTER_SCOPED)
