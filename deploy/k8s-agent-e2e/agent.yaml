@@ -91,8 +91,9 @@ spec:
             # What counts as the agent itself (touches_agent_itself): this namespace and these names.
             - {name: K8S_AGENT_SELF_NAMESPACE, value: ari-k8s-agent}
             - {name: K8S_AGENT_SELF_NAMES, value: "ari-k8s-api,ari-k8s-worker,ari-k8s-agent,ari-k8s-agent-env,ari-k8s-agent-sealing"}
-          envFrom:
-            - secretRef: {name: ari-k8s-agent-env}
+            # The worker takes only the payload key from the Secret: the API keys are the API's.
+            - name: TEMPORAL_PAYLOAD_ENCRYPTION_KEY
+              valueFrom: {secretKeyRef: {name: ari-k8s-agent-env, key: TEMPORAL_PAYLOAD_ENCRYPTION_KEY}}
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false

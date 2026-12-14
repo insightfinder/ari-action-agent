@@ -63,8 +63,9 @@ class Settings(BaseSettings):
     agent_api_keys: str = DEFAULT_DEV_API_KEY
 
     # --- Entry security (common/a2a_server; docs/DEVELOPER_GUIDE.md §11) ---
-    # Every control below is off by default, so a deployment that sets none
-    # of these behaves as it did before they existed.
+    # Every control below is off by default, except that the k8s kind does not start with the
+    # development API key, with no API key (in an API-key mode) or without approval keys
+    # unless AGENT_ALLOW_UNSIGNED_APPROVALS is true.
 
     # AGENT_AUTH_MODE: api_key (x-api-key only) | jwt (signed request tokens
     # only) | api_key_or_jwt (either; for migrating callers).
@@ -214,10 +215,6 @@ class Settings(BaseSettings):
         if self.interactive_max_concurrent_activities <= 0:
             return ""
         return self.temporal_interactive_task_queue or f"{self.temporal_task_queue}-interactive"
-
-    @property
-    def api_key_set(self) -> set[str]:
-        return {k.strip() for k in self.agent_api_keys.split(",") if k.strip()}
 
     @property
     def auth_mode(self) -> str:

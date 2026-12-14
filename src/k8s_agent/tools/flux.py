@@ -155,21 +155,26 @@ async def list_flux_objects(namespace: str | None = None) -> list[dict]:
     list. A kind not served (Flux not installed, or not that controller) or not readable is left out. More than
     `MAX_LISTED` of one kind raises: a name missing from part of the list must not read as "no such object"."""
     kube = _client()
-    out = []
-    for kind in FLUX_KINDS:
+
+    async def one(kind: str) -> list[dict]:
         try:
             k = await flux_kind(kube, kind)
         except discovery.UnknownKind:
-            continue
+            return []
         try:
-            items = await kube.list_clean(k, namespace, max_items=MAX_LISTED)
+            items = await kube.list_metadata(k, namespace, max_items=MAX_LISTED)
         except Exception as exc:  # noqa: BLE001
             if api_status(exc) in (403, 404):
-                continue
+                return []
             raise RuntimeError(f"could not list {kind}: {safe_error(exc)}") from None
         if getattr(items, "incomplete", False):
             raise RuntimeError(f"there are more than {MAX_LISTED} {kind} objects; not all of them could be listed")
-        out.extend({"kind": kind, "namespace": (i.get("metadata") or {}).get("namespace"), "name": (i.get("metadata") or {}).get("name")} for i in items)
+        return [{"kind": kind, "namespace": (i.get("metadata") or {}).get("namespace"), "name": (i.get("metadata") or {}).get("name")} for i in items]
+
+    # Names only, every kind at once (discovery is read once and cached).
+    out = []
+    for listed in await asyncio.gather(*(one(kind) for kind in FLUX_KINDS)):
+        out.extend(listed)
     return out
 
 

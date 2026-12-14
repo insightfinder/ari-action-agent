@@ -473,9 +473,9 @@ async def test_only_so_many_pods_secrets_are_read_for_one_answer(printing):
     reads = []
     original = printing.pod_secret_values
 
-    async def counted(namespace, pod):
+    async def counted(namespace, pod, **kwargs):
         reads.append(pod)
-        return await original(namespace, pod)
+        return await original(namespace, pod, **kwargs)
 
     printing.pod_secret_values = counted
     answer = await _read(verb="list", kind="Pod", namespace="shop", limit=200)

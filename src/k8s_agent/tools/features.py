@@ -170,6 +170,8 @@ def history(gate: str) -> str | None:
 
 _cache: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _locks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+# Entries per client: the API server's gates, a few OpenAPI field probes, and the kubelets read lately.
+_MAX_CACHED = 256
 
 
 def _read_error(exc: Exception) -> str:
@@ -194,7 +196,23 @@ async def _cached(kube, key: str, loader, refresh: bool = False):
         except Exception as exc:  # noqa: BLE001 — an unreadable source is a state, not a failure
             value, ttl = {"error": _read_error(exc)}, _ERROR_TTL_SECONDS
         store[key] = (time.monotonic() + ttl, value)
+        _evict(kube, keep=key)
         return value
+
+
+def _evict(kube, keep: str) -> None:
+    """Keeps a client's cache to `_MAX_CACHED` entries (nodes come and go): expired ones go first, then those that
+    expire soonest; a key's lock goes with its entry unless a read holds it."""
+    store, locks = _cache.get(kube) or {}, _locks.get(kube) or {}
+    if len(store) <= _MAX_CACHED:
+        return
+    now = time.monotonic()
+    for key in sorted((k for k in store if k != keep), key=lambda k: store[k][0]):
+        if len(store) <= _MAX_CACHED and store[key][0] > now:
+            break
+        del store[key]
+        if key in locks and not locks[key].locked():
+            del locks[key]
 
 
 async def _gate_reading(kube, node: str | None) -> dict:
@@ -277,6 +295,7 @@ async def field_presence(kube, probes: list[tuple]) -> dict:
             answers, ttl = {p: None for p in wanted}, _ERROR_TTL_SECONDS
         for probe, answer in answers.items():
             _cache.setdefault(kube, {})["field:" + "|".join(probe)] = (time.monotonic() + ttl, answer)
+            _evict(kube, keep="field:" + "|".join(probe))
             out[probe] = answer
     return out
 

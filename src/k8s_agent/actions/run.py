@@ -65,7 +65,10 @@ class Run(PlannedAction):
                 if missing:
                     raise Refuse(f"The request does not write the {field} {' '.join(words)} as given ({', '.join(missing)} is not in it).")
                 container[field] = list(words)
-        entries, secrets_read = parse_env(prompt, params.get("env") or [], namespace)
+        env, pairs = params.get("env") or [], params.get("labels") or []
+        if not isinstance(env, list) or not isinstance(pairs, list):
+            raise Refuse("The environment or the labels were not understood.")
+        entries, secrets_read = parse_env(prompt, env, namespace)
         if any(e.get("$patch") for e in entries):
             raise Refuse("A new pod has no environment variable to remove.")
         if entries:
@@ -76,8 +79,10 @@ class Run(PlannedAction):
                 raise Refuse(f"The request does not state the port {params.get('port')} as written.")
             container["ports"] = [{"containerPort": port}]
         labels = {"run": name}
-        for pair in params.get("labels") or []:
-            key, value = (pair or {}).get("key"), (pair or {}).get("value")
+        for pair in pairs:
+            if not isinstance(pair, dict):
+                raise Refuse("A label was not understood.")
+            key, value = pair.get("key"), pair.get("value")
             if not planned.qualified_key(key) or not planned.label_value(str(value)) or not stated(prompt, f"{key}={value}"):
                 raise Refuse(f"The request does not state the label {key}={value} as written.")
             labels[key] = str(value)
@@ -105,6 +110,8 @@ class Run(PlannedAction):
             "notes": notes,
             "risk_tier": "medium",
             "touches_secrets": secrets_read,
+            # The pod runs the command it was given; deleting it does not undo what it did.
+            "reversible": False,
             "target": {"kind": "Pod", "namespace": namespace, "name": name},
             "check": {"namespace": namespace, "pod": name},
         }

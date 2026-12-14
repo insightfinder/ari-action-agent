@@ -10,8 +10,9 @@ pod, a Job's pod, a static pod's mirror) is deleted through a generic operation.
 - A StatefulSet's pod comes back under the same name with the same PersistentVolumeClaims, and a clustered
   application is a member short until it rejoins (`high`); a DaemonSet's pod leaves its node without that agent
   until it is recreated there (`high`).
-- Deleting the only ready pod of the Deployment is a `critical` risk (it serves nothing until the replacement is
-  ready), not a refusal. It is not re-checked at approval.
+- Deleting the workload's only ready pod (the pod is ready and no other pod of the workload is) is a `critical`
+  risk (it serves nothing until the replacement is ready), not a refusal. A pod that is not ready itself takes
+  nothing away that serves. It is not re-checked at approval.
 - The delete carries a uid precondition, so it removes exactly the approved pod, not a later one.
 - A pod already gone or terminating when the approval arrives was deleted by someone else (or evicted): refused,
   never reported as this agent's delete (apply_approved_change, first attempt). A failure before the DELETE is
@@ -134,7 +135,7 @@ class DeletePod(ActionSpec):
                     "recreated there.",
                 }
             )
-        if kind != "DaemonSet" and not _ready_others(pod["name"], state.get("siblings") or []):
+        if kind != "DaemonSet" and _ready(pod) and not _ready_others(pod["name"], state.get("siblings") or []):
             risks.append(
                 {
                     "level": "critical",

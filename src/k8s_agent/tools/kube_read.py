@@ -520,18 +520,22 @@ def _judge(condition: tuple, kind_name: str, obj: dict) -> tuple:
     return _rolled_out(kind_name, obj)
 
 
-async def _current(kube, kind, namespace, name, selector) -> dict:
-    """uid -> object of what the wait is about, as it is now."""
+async def _current(kube, kind, namespace, name, selector, text: PodText) -> tuple:
+    """`({uid: object}, resourceVersion)` of what the wait is about, as it is now, with what a pod produced scrubbed by
+    `text` (one per wait). The resourceVersion is where a watch of a selector's objects starts for what changes next;
+    None for one named object, which is watched without a version."""
     if name:
         try:
-            obj = await PodText(kube).objects(kind, await kube.get_clean(kind, name, namespace))
+            obj = await text.objects(kind, await kube.get_clean(kind, name, namespace))
         except Exception as exc:  # noqa: BLE001
             if api_status(exc) == 404:
-                return {}
+                return {}, None
             raise
-        return {(obj.get("metadata") or {}).get("uid") or name: obj}
-    items = await PodText(kube).objects(kind, await kube.list_clean(kind, namespace, selector, None, max_items=MAX_LIST_ITEMS))
-    return {(o.get("metadata") or {}).get("uid") or (o.get("metadata") or {}).get("name"): o for o in items}
+        return {(obj.get("metadata") or {}).get("uid") or name: obj}, None
+    listed = await kube.list_clean(kind, namespace, selector, None, max_items=MAX_LIST_ITEMS)
+    version = getattr(listed, "resource_version", None)
+    items = await text.objects(kind, listed)
+    return {(o.get("metadata") or {}).get("uid") or (o.get("metadata") or {}).get("name"): o for o in items}, version
 
 
 async def _pause(seconds: float) -> None:
@@ -557,7 +561,8 @@ async def _wait(kube, request: dict) -> dict:
     seconds = _limit(request.get("timeoutSeconds"), 30, MAX_WAIT_SECONDS)
     started = time.monotonic()
     deadline = started + seconds
-    first = await _current(kube, kind, namespace, name, selector)
+    text = PodText(kube)
+    first, version = await _current(kube, kind, namespace, name, selector, text)
     first_uid = next(iter(first)) if name and first else None
 
     def verdict(objects: dict) -> dict:
@@ -578,10 +583,24 @@ async def _wait(kube, request: dict) -> dict:
             break
         round_seconds = max(1, min(_WAIT_ROUND_SECONDS, int(left)))
         began = time.monotonic()
-        answer = await kube.watch(kind, namespace, name, selector, None, None, round_seconds, 200)
+        # A selector's round watches from the resourceVersion of the last list, so a round that reports nothing means
+        # nothing changed; it ends at its first change, after which the objects are read again. A named object is
+        # watched without a version (an object's own resourceVersion can be older than the server keeps): the round
+        # starts with its current state, and its events are judged one by one (scrubbed like the reads), as with kubectl
+        # wait, so every state it passed through counts.
+        expired = None
+        try:
+            answer = await kube.watch(kind, namespace, name, selector, None, None if name else version, round_seconds, 200 if name else 1)
+        except Exception as exc:  # noqa: BLE001
+            if api_status(exc) != 410:
+                raise
+            answer = {"events": [{"type": "ERROR", "object": None}]}
+        events = [e for e in answer.get("events") or [] if isinstance(e, dict)]
+        if any(e.get("type") == "ERROR" for e in events):
+            expired = version  # too old for the server: never watched from again
         if name:
-            # Every state the object passed through counts, as with kubectl wait, not only the last one.
-            for event in answer.get("events") or []:
+            events = (await text.objects(kind, {"events": events}))["events"]
+            for event in events:
                 obj = event.get("object") if isinstance(event.get("object"), dict) else {}
                 uid = (obj.get("metadata") or {}).get("uid") or name
                 seen = {} if event.get("type") == "DELETED" else ({uid: obj} if event.get("type") in ("ADDED", "MODIFIED") else None)
@@ -590,7 +609,11 @@ async def _wait(kube, request: dict) -> dict:
                     break
             if state["satisfied"]:
                 break
-        state = verdict(await _current(kube, kind, namespace, name, selector))
+        if events or version is None:
+            objects, version = await _current(kube, kind, namespace, name, selector, text)
+            state = verdict(objects)
+            if expired is not None and version == expired:
+                version = None
         spent = time.monotonic() - began
         if not state["satisfied"] and spent < round_seconds:
             # A watch that came back early (the server ended it, a cluster that answers at once): no busy loop.

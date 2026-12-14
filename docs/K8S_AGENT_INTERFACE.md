@@ -78,8 +78,8 @@ decisions on; see [section 6](#6-what-every-proposal-carries).
 The agent is two processes: an API (the A2A server callers talk to) and a worker (runs the steps and talks to the
 Kubernetes API with the worker pod's in-cluster ServiceAccount). The reference RBAC, `docs/examples/k8s-rbac.yaml`, is
 a ClusterRole with every verb on every resource in every API group (including `pods/exec`, `pods/attach`,
-`pods/portforward`, `pods/proxy`, `services/proxy`, `nodes/proxy`) and `get` on every non-resource URL. An install can
-grant less; an operation the ServiceAccount may not do is refused with the API server's 403 at proposal time.
+`pods/portforward`, `pods/proxy`, `services/proxy`, `nodes/proxy`) and every verb on every non-resource URL; the agent
+itself issues only GET to non-resource URLs. An install can grant less; an operation the ServiceAccount may not do is refused with the API server's 403 at proposal time.
 Admission policies and webhooks of the cluster still apply; their denial in a dry run is a refusal.
 
 ### 1.5 Terms used in this document
@@ -313,6 +313,11 @@ the answer comes depends on where the repeat lands:
   as the run ([section 2.9](#29-timeouts-how-long-to-wait)).
 - On another API process, or after an API restart: the answer comes at once and is the task as it is
   (`TASK_STATE_WORKING`). Poll the task for the result.
+- One exception: when the confirmation was recorded as used more than 60 s ago but its run was never started (the API
+  process stopped in between) and the latest run of the task is still the one that made the proposal, the repeat ends
+  the task `TASK_STATE_FAILED` with "This confirmation was recorded as used, but the change it confirmed was never
+  started, so nothing was changed. Ask again and a fresh proposal is made." The API does the same on its own when it
+  restarts and finds such a task ([section 3.6](#36-single-use)).
 
 After a lost response, read the task (`GET /tasks/{id}`) instead of sending the confirmation again: a read answers at
 once.
@@ -325,6 +330,7 @@ once.
 | `TASK_STATE_INPUT_REQUIRED`, status message one of the fixed texts of [section 3.9](#39-refusal-texts) | `pending_action` (unchanged) | Not a valid confirmation: refused by the API process before anything ran. Nothing changed, and the proposal still waits. |
 | `TASK_STATE_WORKING` | `pending_action` (unchanged) | A duplicate of a confirmation whose change is running, answered by another API process. Nothing was started; poll for the result. (On the process running the change, the duplicate is answered only when the run ends, with that run's end state; [section 2.7](#27-proposals-pause-confirm-decline).) |
 | `TASK_STATE_FAILED`, "... it could not be recorded as used. Ask again and a fresh proposal is made." | none | The confirmation was valid but its single-use record could not be written. Nothing changed. |
+| `TASK_STATE_FAILED`, "This confirmation was recorded as used, but the change it confirmed was never started, ..." | none | The confirmation was valid and recorded, but the API process stopped before starting its run. Nothing changed; a fresh proposal is needed. |
 | `TASK_STATE_FAILED`, any other text | none | One of three cases, which only the status message tells apart: the apply step refused (the target changed since the proposal, the proposal is too old, the first operation was refused, ...; nothing changed); the step was cut off after it may have written (the worker was lost on both attempts, or the run's budget ran out; the message says the outcome is unknown); or an internal error (the message starts "Internal error:"). After the second or third case, read the target before asking again. |
 
 Cancelling a task after a confirmation stops the agent's verification only: a change already written stays.
@@ -398,7 +404,7 @@ confirmation is not an HTTP error: the call succeeds and the task is returned (`
 Each control below is turned on by the operator, and each can be on independently. A caller integrates
 with all of them. The agent card shows how calls authenticate (its `securitySchemes`) and whether signed approvals are
 on (an extension in `capabilities.extensions`); the writes switch and the lockout show only when they refuse. This agent's API does not start with the
-development API key or with no API key, and does not start without approval keys unless the operator set
+development API key or (in an API-key mode) with no API key, and does not start without approval keys unless the operator set
 `AGENT_ALLOW_UNSIGNED_APPROVALS=true`: a deployment that accepts a bare confirmation has said so explicitly. The settings themselves (names, defaults,
 start-up checks) are in DEVELOPER_GUIDE section 11.
 
@@ -555,9 +561,20 @@ absent.
    (not `\u` escapes), and encode as UTF-8.
 4. `digest = "sha256:" + hex(sha256(bytes))`.
 
-Numbers that are not whole are printed the way Python's `json` prints a double (the shortest form that reads back as
-the same value, as JavaScript prints ordinary values). The agent's proposals carry quantities as strings, so such
-numbers are rare.
+Every other number (not whole, or whole with an absolute value of 2^53 or more) is written the way Python's `json`
+(`repr`) writes a double:
+
+- Digits: the shortest decimal digit string that reads back as the same double (the digits JavaScript's
+  `Number.prototype.toString` and Go's `strconv.FormatFloat(x, 'g', -1, 64)` also choose).
+- Layout, with the value written as d.ddd x 10^n: when -4 <= n < 16, fixed notation, always with a decimal point and at
+  least one digit after it (`0.5`, `0.0001`, `123456789.125`, `9007199254740992.0`); otherwise scientific
+  notation: the digits, with a point after the first only when there is more than one, then `e`, the exponent's sign
+  (`+` or `-`) and at least two exponent digits (`1e+16`, `1.5e+300`, `1e-05`, `1e-07`). A negative number
+  starts with `-`.
+
+A signer in another language takes the shortest digits from its own formatter and lays them out by these rules; its
+default JSON output differs for exactly these numbers (JavaScript's `JSON.stringify` writes `10000000000000000` for
+1e16 and `1e-7` for 1e-07). The agent's proposals carry quantities as strings, so such numbers are rare.
 
 ```python
 import hashlib, json
@@ -616,6 +633,11 @@ received, before any rewriting for display.
   the change again.
 - Only a valid confirmation is recorded. A refused one records nothing and leaves the proposal confirmable.
 - With a persistent task store the record survives an API restart.
+- If the API process stops after writing the record and before starting the change, nothing runs and the record
+  stays. When the API starts again it reads the latest run of the task's workflow; if that is still the run that made
+  the proposal, it ends the task `TASK_STATE_FAILED` with the fixed text of [section 3.9](#39-refusal-texts) ("...
+  was never started, so nothing was changed ..."). A repeat confirmation sent more than 60 s after the record was
+  written does the same check.
 - Declining (cancelling the task) needs no token.
 
 ### 3.7 The writes switch
@@ -642,7 +664,7 @@ left. Counts are in memory per API replica and reset when the API restarts.
 **Confirmation refusals by the API process.** Nothing changed. On a task paused on a proposal the task stays
 `TASK_STATE_INPUT_REQUIRED` and its status message is the text below followed by "The proposal is unchanged and still waiting for approval."
 Sent as a new task (no task id), the task ends `TASK_STATE_FAILED` with the text followed by "Ask again and a fresh
-proposal is made." The third row always ends the task (the confirmation was valid).
+proposal is made." The third and fourth rows always end the task (the confirmation was valid).
 
 The texts are written to be shown to a person as they are, and they are fixed: a program can tell them apart by how
 they start. The trailing sentence describes the task when the refusal was made; once a caller cancels the task, it no
@@ -653,6 +675,7 @@ longer holds.
 | "Changes are disabled on this agent by its operator, so this confirmation was refused and nothing was changed. Reading and proposing still work." | The writes switch is off. | The same proposal and the same token, once the operator turns writes back on and while the token has not expired. |
 | "Could not find a pending action with id '`<id>`' to confirm in this conversation — it may be stale, already handled, or this isn't the right conversation; nothing was changed." | No artifact of this task has that `id` (also a malformed `confirm_pending_action`). | A confirmation that names the task's `pending_action.id` on that task. |
 | "This confirmation was refused and nothing was changed: it could not be recorded as used. Ask again and a fresh proposal is made." | The single-use record could not be written within 5 s. The task ends `TASK_STATE_FAILED`. | Only a fresh proposal (a new request). |
+| "This confirmation was recorded as used, but the change it confirmed was never started, so nothing was changed. Ask again and a fresh proposal is made." | The confirmation was valid and recorded, but the API process stopped before starting its run ([section 3.6](#36-single-use)). The task ends `TASK_STATE_FAILED`. | Only a fresh proposal (a new request). |
 | "This confirmation was refused and nothing was changed: this pending action has already been confirmed once." | Without signed approvals: this pending action was confirmed before (the task paused again on a later proposal). | The task's later proposal, by its own `id`. |
 | "This confirmation was refused and nothing was changed: `<detail>`. This agent applies a change only with an approval signed by the approving service." | The approval token was refused; `<detail>` is one of the lines below. | See the detail. |
 
@@ -914,10 +937,10 @@ request together at most 90,000.
 
 | Read (`verb`) | Request fields | Result |
 |---|---|---|
-| `get` | `kind`, `apiVersion?`, `namespace`, `name` | `{"object"}`: the whole object, sanitized |
+| `get` | `kind`, `apiVersion?`, `namespace`, `name`, `subresource?` (`status` or `scale`) | `{"object"}`: the whole object, sanitized |
 | `list` | `kind`, `namespace` (null: all), `labelSelector?`, `fieldSelector?`, `limit?` (default 50, at most 200) | `{"items", "count", "incomplete"}` |
 | `logs` | `namespace`, `name` (pod), `container?`, `previous?`, `tailLines?` (default 200, at most 2,000), `sinceSeconds?`, `timestamps?` | `{"log"}`: scrubbed (of the pod's Secret values too, [section 8.2](#82-what-is-scrubbed)), fenced, at most 64,000 bytes. When the Secrets the pod can read cannot all be read, the log is not read: `{"log": null, "withheld": "the Secrets this pod can read could not all be read, so its log could not be scrubbed of their values and was not read"}` |
-| `watch` | `kind`, `namespace`, `name?`, `timeoutSeconds?` (default 10, at most 60), `maxEvents?` (default 50, at most 200) | `{"events": [{type, object}], ...}` |
+| `watch` | `kind`, `namespace`, `name?`, `labelSelector?`, `fieldSelector?`, `resourceVersion?`, `timeoutSeconds?` (default 10, at most 60), `maxEvents?` (default 50, at most 200) | `{"events": [{type, object}], "truncated", "timeout_seconds"}`. A watch of a collection reports what changes after it starts (from `resourceVersion` when given, else from the collection's current one), never the objects already there (read those with `list`); a watch of one named object starts with its current state as `ADDED`. It ends when `timeoutSeconds` pass, at `maxEvents` events or at 16 MB of events (then `truncated: true`). |
 | `raw` | `path`: `/version`, `/healthz`, `/livez`, `/readyz`, `/metrics...`, `/openapi/...`, `/api`, `/apis`, `/.well-known/openid-configuration`, `/openid/v1/jwks`; `query?` | `{"json"}` or `{"text"}`, scrubbed, fenced, at most 64 KB |
 | `api-resources` | none | `{"resources"}`: the kinds the API server serves |
 | `describe` | `kind`, `namespace`, `name` | `object`, `owners: [{apiVersion, kind, name, uid, controller, exists, note?}]`, `events: [{type, reason, message, count, first, last, from, field}]` (the last 50), `events_total`, `events_error?`, `containers?` (pods: `name`, `type` init/app/ephemeral, `image`, `ready`, `started`, `restartCount`, `state`, `lastState`) |
@@ -1089,10 +1112,16 @@ The proposal names the pods and PVCs added, kept or mounted again. Verified by t
 
 **`scale`** (any other kind with a scale subresource, for example a ReplicaSet or a custom resource): sealed, through the
 scale subresource. 0 is `critical`, above `options.high_replica_threshold` `critical`, a scale-down `medium`. Refused for an
-object a controller owns (a Deployment's ReplicaSet), naming the owner. Check: `status.replicas` reaches the target
+object a controller owns (a Deployment's ReplicaSet), naming the owner, and, as for a Deployment, under an HPA or KEDA
+ScaledObject in its namespace whose `scaleTargetRef` names it (kind, name, and API group when the ref gives an
+`apiVersion`): the refusal names the autoscaler and its min/max (`refusal.autoscaler`; a ScaledObject without them reads
+as KEDA's defaults, min 0 and max 100). Check: `status.replicas` reaches the target
 (`verification.check.replicas`), else `in_progress`. At approval only its replica count is compared: another generation
 of the object is not drift, a replica count changed since the proposal is ("the replica count this change sets on
-ReplicaSet shop/solo changed since the proposal"). A Deployment or StatefulSet that `find_workload` did not resolve takes
+ReplicaSet shop/solo changed since the proposal"). The autoscaler check runs again at approval: an HPA or ScaledObject
+that scales the object by then refuses the approval like drift ("the cluster changed after this proposal was made
+(HorizontalPodAutoscaler web-hpa now scales ReplicaSet shop/solo, and would overwrite a direct replica change within
+seconds)"), and when the autoscalers cannot be read then, the approval is refused with nothing changed. A Deployment or StatefulSet that `find_workload` did not resolve takes
 the generic path.
 
 **`set_autoscaler_bounds`** (Deployment): `minReplicas`/`maxReplicas` of its HPA, or `minReplicaCount`/`maxReplicaCount` of its
@@ -1138,7 +1167,8 @@ cannot be done by someone else: its `restartedAt` is the proposal's own.
 
 **`delete_pod`** (one pod of a Deployment, StatefulSet or DaemonSet, named in the request): deleted with a uid precondition
 (a plain delete, not an eviction: a PodDisruptionBudget is reported, not waited for). Fields: `workload_kind`, `workload`,
-`pod`, `pod_uid`; `target.kind` is `Pod`. Deleting the workload's only ready pod is `critical`; a StatefulSet's pod `high`
+`pod`, `pod_uid`; `target.kind` is `Pod`. Deleting the workload's only ready pod (the pod is ready and no other pod of the
+workload is) is `critical`; a pod that is not ready itself is not; a StatefulSet's pod `high`
 (it comes back under the same name and PVCs); a DaemonSet's pod `high`. Tier `medium`; `reversible` false. A pod no workload
 controls (bare, a Job's, a mirror pod) is refused with a pointer to the generic path. Verified by the replacement: the
 old uid gone and a replacement ready and stable (`verification.replacement`).
@@ -1167,7 +1197,11 @@ the one the request names ("The request does not name the container proxy as wri
 **`rollout_undo`** (Deployment): back to the previous revision, or the one the request states: a JSON patch replacing
 `/spec/template` with that revision's ReplicaSet template, built when the write runs (never carried in the proposal),
 after `test` steps of the Deployment's uid and revision. Refused for a paused Deployment or a revision no longer kept.
-Fields: `from_revision`, `to_revision`, `replicaset`, `replicaset_uid`, `images`. Tier `high`. Verified as a rollout to
+The proposal holds `template_digest`, a keyed fingerprint of that ReplicaSet's pod template; a template edited since the
+proposal is refused at approval ("the pod template of revision 2's ReplicaSet checkout-5c8d7f6b4 changed") and again
+when the patch is built, so only the approved template is written. Without the agent's fingerprint key
+(`TEMPORAL_PAYLOAD_ENCRYPTION_KEY`) no rollback is proposed. Fields: `from_revision`, `to_revision`, `replicaset`,
+`replicaset_uid`, `template_digest`, `images`. Tier `high`. Verified as a rollout to
 the revision's images. A failure before the write is not retried (a rollback records nothing that tells this agent's from
 someone else's).
 
@@ -1228,7 +1262,11 @@ Resolved from the CronJob's name (also from the name of one of its runs' pods).
   starting another; on the first attempt a Job of that name is refused as someone else's. Fields: `cronjob`,
   `cronjob_uid`, `job`; `targets` names the Job; `verbs` `["create"]`; `categories` `["create:Job"]`; `reversible` false. Tier
   `medium`; `high` with a run already active (the controller does not count a manual Job against concurrencyPolicy); a
-  suspended CronJob runs anyway, once (`medium`). `touches_secrets` when the Job's pods mount or read a Secret. Statuses:
+  suspended CronJob runs anyway, once (`medium`). `touches_secrets` when the Job's pods mount or read a Secret. The
+  proposal holds a keyed fingerprint of the job template (under a subkey of the worker's payload encryption key; the
+  CronJob's generation when the worker has none), and a template that changed since the proposal refuses the apply,
+  at the approval-time check and again when the Job is built from the live CronJob ("the job template of CronJob
+  shop/report changed since the proposal"); a change to the schedule or to `spec.suspend` alone does not. Statuses:
   `succeeded` (Complete), `job_failed`, `new_pods_failing`, `unschedulable`, `in_progress` (with `started`), `job_missing`,
   `verification_unavailable`.
 
@@ -1248,7 +1286,8 @@ Other CronJob changes (schedule, concurrencyPolicy, ...) are `kube_operations` p
   it runs, and it does not start if a workload the approver did not see is there. `verbs` `["patch", "create"]`,
   `categories` `["create:Pod/eviction", "patch:Node"]`, `reversible` false. Tier `high`; `critical` for a workload with no ready pod
   on another node and for a pod no controller owns; `high` for emptyDir data lost and for a budget that allows no
-  disruption. A drain that evicts the agent's own worker pod sets `touches_agent_itself` (that pod goes last); its own pod is
+  disruption (a budget's whole selector counts: `matchLabels`, `matchExpressions`, and an empty selector that selects every
+  pod of the namespace). A drain that evicts the agent's own worker pod sets `touches_agent_itself` (that pod goes last); its own pod is
 the one named as the worker's hostname, or one the configured identity names (`K8S_AGENT_SELF_NAMESPACE` /
 `K8S_AGENT_SELF_NAMES`: in that namespace, named `<name>` or `<name>-...`). A failure
   before it starts is not retried. `applied` lists `evicted`, `gone`, `blocked`, `failed`. Statuses: `succeeded` (no evictable pod
@@ -1284,8 +1323,10 @@ controllers act on what is written.
   the last reconcile); `high` and not reversible for a Kustomization with `spec.prune` applying a newer revision, and for
   `--force` (hooks run again); `--reset` `medium`; `--with-source` at least `medium`. A Kustomization's reconcile applies its
   manifests again, putting back direct changes to the objects it manages (a note says so). Suspend `medium`; `high` when
-  it manages 20 or more objects or the agent itself. Resume `medium`; `high` with prune and a newer revision. A last
-  reconcile that did not end Ready is in `notes` (fenced).
+  it manages 20 or more objects or the agent itself. Resume `medium`; `high` with prune and a newer revision. A
+  reconcile or resume of an object that manages the agent itself (judged as for suspend) says so in a risk: `high` when
+  something is pending, a source chain is fetched or `--force` is given, `medium` otherwise; `touches_agent_itself`
+  stays false. A last reconcile that did not end Ready is in `notes` (fenced).
 - **Refused** (`refusal.reason`): "is suspended: its controller does not act on a reconcile request until it is resumed";
   "is of type oci: no Flux controller reconciles it"; "--force applies to a HelmRelease only" (or --reset); "is a
   source itself: it has no source to reconcile first"; "names no source to reconcile first"; a source of the chain that
@@ -1382,16 +1423,21 @@ What each decides, and what its check after the write reads:
   `kubectl.kubernetes.io/last-applied-configuration` (`high`); other `kubernetes.io/`, `k8s.io/` or `fluxcd.io/` keys (`medium`).
   Drift at approval as `label` ("the annotations this change sets ...").
 - **`taint`**: `key=value:Effect` or `key:Effect` adds or changes, `key-` / `key:Effect-` removes; the effect must be written
-  (NoSchedule, PreferNoSchedule, NoExecute). NoSchedule `medium`; NoExecute names every pod on the node that does not
-  tolerate it (`high`; `critical` when one has no controller or is the agent's own, from `K8S_AGENT_SELF_NAMESPACE` /
-  `K8S_AGENT_SELF_NAMES`: a pod in that namespace named `<name>` or `<name>-...`; `reversible` false). Check: those pods
-  gone from the node (`verification.check.evicted`, `verification.check.still_on_node`); still there when the check ends is
-  `in_progress`.
+  (NoSchedule, PreferNoSchedule, NoExecute). A removal needs `key-` / `key:Effect-`, or a removal word right before the
+  key in the same clause ("remove taint dedicated"); a key the node does not carry is refused ("has no taint dedicated to
+  remove"). NoSchedule `medium`; NoExecute names every pod on the node that does not tolerate it, and every pod whose
+  toleration has `tolerationSeconds` (the pod is evicted when they pass; the risk gives the shortest, `check.evicts` holds
+  `after_seconds` of each; the 300 second tolerations pods carry for not-ready and unreachable nodes count): `high`;
+  `critical` when one has no controller or is the agent's own, from `K8S_AGENT_SELF_NAMESPACE` /
+  `K8S_AGENT_SELF_NAMES`: a pod in that namespace named `<name>` or `<name>-...`; `reversible` false. Check: those pods
+  gone from the node (`verification.check.evicted`, `verification.check.still_on_node`); still there when the check ends
+  (a toleration's time not yet passed, or a slow shutdown) is `in_progress`.
 - **`set_env`**: a literal, a `secretKeyRef` (the value stays in the Secret), a `configMapKeyRef`, or with `copy` the Secret's
   value written into the template when the approved change runs (`$secretRef`, never shown or stored; `high`: anyone who
   reads the workload sees it). A literal that looks like a credential is refused (it could not be shown to the approver
   as it is): reference a Secret. The pods roll (`medium`; a CronJob's next runs, `low`); `touches_secrets` when a Secret is
-  referenced. A source the request names as the other kind is refused ("The request names db as a secret, not a
+  referenced. A variable that switches between a literal and a reference has its other form set to null in the strategic
+  merge patch (`"value": null` or `"valueFrom": null`), which removes it. A source the request names as the other kind is refused ("The request names db as a secret, not a
   configmap."), and so is `copy` unless the request asks for a copy ("copy", "inline"). Refused where the controller would
   not roll the pods: a paused Deployment ("Deployment shop/web is paused (spec.paused), so its controller would not roll
   out an environment variable change.") or an `OnDelete` update strategy. At approval any change to the workload's spec
@@ -1414,7 +1460,8 @@ What each decides, and what its check after the write reads:
   and to remove subjects of RoleBinding viewers: ask for one at a time.", and a name the request writes as another kind
   ("The request names alice as a User, not a Group.").
 - **`autoscale`**: `minReplicas` defaults to 1 and the CPU target to 80% when the request states none (`notes`). Refused: no
-  scale subresource, an HPA or ScaledObject already scaling the workload (change it with `set_autoscaler_bounds`), an HPA
+  scale subresource, an object other than a Deployment that a controller owns (a Deployment's ReplicaSet: its controller
+  sets the replica count back; the refusal names it), an HPA or ScaledObject already scaling the workload (change it with `set_autoscaler_bounds`), an HPA
   of that name, a container without a CPU request, min above max, a bound below 1. No metrics API: `high`. Current
   replicas below min (`medium`) or above max (`high`). Each value's quote must be about its own field: a quote naming only
   another field ("cpu 80%" for the maximum) is refused ("The request does not state the maximum replica count for the
@@ -1422,15 +1469,17 @@ What each decides, and what its check after the write reads:
   (`verification.check.conditions`); `succeeded` when both are True, `applied_unverified` otherwise.
 - **`expose`**: the selector is the workload's `matchLabels` (refused with `matchExpressions`), a pod's labels or a Service's
   selector; ports from the request, else every container port. Type ClusterIP unless written; LoadBalancer and NodePort
-  `high`. Refused: a Service of that name exists, no port, a port the request gives as the target port or the reverse
+  `high`. Refused: a Service of that name exists, no port, ports that are not a list of objects, a port the request gives as the target port or the reverse
   ("The request gives 8080 as the target port, not the Service's port."). Check: a ready endpoint, as `set_selector`.
 - **`run`**: labelled `run=<name>`, restart policy `Always` unless written. A bare pod is `medium`; an image without a fixed tag
-  is noted. Refused: a pod of that name exists, an image, name, command word or label not written, no namespace. Check:
-  the pod Running or Succeeded (`verification.check.phase`).
-- **`debug`**: `ephemeral` adds `debugger-<5 characters>` to a running pod (`high`, `reversible` false; with `container` it
-  shares that container's processes, `touches_secrets`); `node` creates `node-debugger-<node>-<5>` with the host's PID, IPC
-  and network namespaces and its root filesystem at `/host` (`critical`, `touches_secrets`); `copy` creates `copy_name` (default
-  `<pod>-debug`) from the pod's spec without its node and labels (`high`). A pod whose spec holds a value the agent's read
+  is noted. `reversible` false (the pod runs its command; deleting it does not undo what it did). Refused: a pod of that
+  name exists, an image, name, command word or label not written, no namespace, ports, labels or env that are not lists
+  of the documented shape. Check: the pod Running or Succeeded (`verification.check.phase`).
+- **`debug`**: `ephemeral` adds `debugger-<5 characters>` to a running pod (`high`, `reversible` false; with `container`, or in a
+  pod whose `spec.shareProcessNamespace` is true, it can read other containers' processes, `touches_secrets`); `node` creates
+  `node-debugger-<node>-<5>` with the host's PID, IPC and network namespaces and its root filesystem at `/host` (`critical`,
+  `touches_secrets`, `reversible` false); `copy` creates `copy_name` (default `<pod>-debug`) from the pod's spec without its
+  node and labels (`high`, `reversible` false). A pod whose spec holds a value the agent's read
   masks cannot be copied. Check: the ephemeral container running, or the pod Running. An ephemeral container that already
   ran and exited is reported as it ended: exit code 0 is `succeeded` (`verification.check.exit_code`, `reason`, `detail`
   "Ephemeral container debugger-x ran and exited (Completed, exit code 0)."), any other is `new_pods_failing` with
@@ -1512,7 +1561,8 @@ Examples (names and values are checked against the request's words):
   another change by "and" / "then"): "delete pod debug and restart deployment checkout" never deletes the Deployment
   ("checkout is not written in the part of the request that asks for the delete, so nothing was proposed. Ask for the
   delete on its own, naming the kind and the objects."). An `apiVersion` is used only when the request writes it. Up to 20 objects, one delete each with the object's uid as a precondition; more than 20 under a selector (or
-  "all"), one delete-collection of the selector (named objects are never widened to a collection). `propagationPolicy`
+  "all"), one delete-collection of the selector (named objects are never widened to a collection), which runs as the
+  generic deletecollection does: one uid-bound delete per matched object up to 500 ([section 5.10](#510-generic-operations-kube_operations)). `propagationPolicy`
   (Foreground, Background, Orphan; default Background) and `gracePeriodSeconds` only when the request states them, sent in
   the DeleteOptions body.
 - Generators: the object kubectl would build from the same flags. Each value must be written beside its own key or flag
@@ -1524,8 +1574,13 @@ Examples (names and values are checked against the request's words):
   type Opaque, `kubernetes.io/tls` or `kubernetes.io/dockerconfigjson`. Role and ClusterRole: one rule per API group, each
   resource's group found through API discovery. Bindings: `roleRef` and `subjects`. Deployment: label `app=<name>`, one
   container per image, `replicas` (default 1). Service: selector `app=<name>`, ports named `<port>-<targetPort>`. Ingress: one
-  rule per `host/path=service:port`. CronJob / Job: one container named after the object, restartPolicy OnFailure / Never.
-  Token: a TokenRequest (`expirationSeconds` from the duration, `audiences`).
+  rule per `host/path=service:port` (a path ending in `*` is a Prefix path, any other an Exact one, the path as written). A
+  NodePort Service's `--node-port` is written beside its flag; a headless ClusterIP Service (`--clusterip=None`) takes no
+  ports. CronJob / Job: one container named after the object, restartPolicy OnFailure / Never. Token: a TokenRequest
+  (`expirationSeconds` from the duration, `audiences`); a duration under 600 seconds is refused ("The API server issues no
+  token that lives less than 600 seconds ..."), as a token request cannot be dry-run. A request that names one kind is
+  offered only that kind's generator: "create a cron job" is not `create_job`, "create a role binding" is not
+  `create_role`, "create a cluster role" is not `create_role`, "create a service account" is not `create_service`.
 - `certificate_approve` / `certificate_deny`: a merge patch of the `approval` subresource adding the condition `Approved` /
   `Denied` (reason `AriK8sAgentApproved` / `AriK8sAgentDenied`, the request's reason in the message), bound to the request's
   uid.
@@ -1542,7 +1597,7 @@ Examples (names and values are checked against the request's words):
 
 **Facts.** `categories`: `delete:<Kind>` or `deletecollection:<Kind>`, `create:<Kind>` or `update:<Kind>` (a replace),
 `create:ServiceAccount/token`, `patch:CertificateSigningRequest/approval`. `reversible`: false for every delete, a token, a
-replace, an approval and a deny; true for a create. `touches_secrets`: a Secret deleted or created, a token, an approved
+replace, an approval and a deny, and a `create_job` (it runs at once); true for any other create. `touches_secrets`: a Secret deleted or created, a token, an approved
 certificate. Risks:
 
 - Namespace delete: `critical`, "Everything in namespace X is deleted with it: 12 Pod, 3 ConfigMap, ..." (every
@@ -1571,10 +1626,13 @@ certificate. Risks:
   wildcard ..."); what a bound role's own rules grant is read from that role ("ClusterRole wide, which it binds, grants ...").
 - LoadBalancer or NodePort Service, Ingress, a global-default PriorityClass, a replace, a token (`high`); preemption,
   quota, PDB, CronJob, Job (`medium`).
-- Approving a `kubernetes.io/kube-apiserver-client` request whose organizations include `system:masters`,
-  `kubeadm:cluster-admins` or a group bound to cluster-admin, or whose common name starts with `system:` or is a user a
-  ClusterRoleBinding binds to cluster-admin ("It is a client certificate for the API server as user root-admin, whom a
-  ClusterRoleBinding binds to cluster-admin: its holder administers the cluster."), or whose subject could not be read (`critical`); any other approval (`high`); a deny (`medium`).
+- Approving a `kubernetes.io/kube-apiserver-client` or `kubernetes.io/kube-apiserver-client-kubelet` request whose
+  organizations include `system:masters`, `kubeadm:cluster-admins` or a group a ClusterRoleBinding binds to cluster-admin
+  or to a ClusterRole that grants a wildcard or the escalate, bind or impersonate verbs, or whose common name starts with
+  `system:` or is a user bound the same way ("It is a client certificate for the API server as user root-admin, whom a
+  ClusterRoleBinding binds to cluster-admin: its holder administers the cluster."; for a wildcard role: "... binds to
+  ClusterRole wide, which grants a wildcard or escalation rights: ..."), or whose subject could not be read (`critical`);
+  any other approval (`high`); a deny (`medium`). Only ClusterRoleBindings are read for this.
 - A token request is never dry-run (a dry run of one issues a real token): `not_dry_runnable`, and `notes` says so.
 
 **Refusals** (nothing proposed): the kind, an object, a namespace, a selector or a value not written in the request; not
@@ -1644,10 +1702,10 @@ written anyway. The worker needs its sealing key; without it a generic proposal 
 | `deletecollection` | `gracePeriodSeconds`, `propagationPolicy`, `labelSelector`, `fieldSelector` | no selector: every object of the kind in the namespace (or cluster) |
 | `exec` | `timeoutSeconds` (default 30, at most 120), `maxOutputBytes` (at most 64,000) | `command` is an argv list (no shell unless the command names one); `stdin` at most 16,000 characters |
 | `attach` | as `exec` | ends by its time limit, which is not a failure |
-| `proxy` | `maxBytes` | one HTTP request to a Pod, Service or Node through the API server's proxy: `method` (GET, HEAD, POST, PUT, PATCH, DELETE), `path`, `query`, `body`, `port`, `scheme` |
+| `proxy` | `maxBytes` | one HTTP request to a Pod, Service or Node through the API server's proxy: `method` (GET, HEAD, POST, PUT, PATCH, DELETE), `path`, `query`, `body`, `port`, `scheme`. The answer is read as it arrives, up to `maxBytes` and for at most 60 s (then `truncated: true`). To a Node, a kubelet path that serves one pod's output, and the kubelet's `/pods`, are scrubbed of those pods' Secrets ([section 8.2](#82-what-is-scrubbed)) |
 | `portforward` | `timeoutSeconds` (default 10, at most 120), `maxBytes` (at most 64,000) | one raw TCP exchange with a Pod's `port` (1-65535; named ports are not resolved): `payload` is sent, the answer read until the connection closes, goes idle (2 s), reaches `maxBytes` or the time limit |
 | `cp` | `timeoutSeconds` (as exec) | `direction` `from` or `to`, `path` (one absolute line, at most 4,096 characters), `content` (to only, text, at most 16,000 characters), `container?`. Shown and run as the exec it is: `["cat", "--", path]` (from) or `["sh", "-c", "printf %s \"$2\" > \"$1\"", "sh", path, content]` (to), with `copy: {direction, path, chars?}` beside it. Copying in needs `sh` and `printf` in the image. |
-| `get` | `maxBytes` | a non-resource path that `raw` does not serve (`/logs/...`, `/debug/...`, `/flagz`, `/statusz`, ...): `path`, `query?` only; the display has `kind: "NonResourceURL"` |
+| `get` | `maxBytes` | a non-resource path that `raw` does not serve (`/logs/...`, `/debug/...`, `/flagz`, `/statusz`, ...): `path`, `query?` only; the display has `kind: "NonResourceURL"`. The answer is read as it arrives, up to `maxBytes` and for at most 60 s |
 
 The review kinds (SubjectAccessReview, LocalSubjectAccessReview, SelfSubjectAccessReview, SelfSubjectRulesReview,
 SelfSubjectReview, TokenReview) are created without a name (`{"verb": "create", "kind": <review kind>, "body": {"spec":
@@ -1677,8 +1735,7 @@ SelfSubjectReview, TokenReview) are created without a name (`{"verb": "create", 
 - **`cp`**: an unknown field; `direction` not `from` or `to`; a bad `path`; `content` given for `from`, or missing, binary or
   too long for `to`; content holding a credential.
 - **`portforward`**: a target that is not a Pod ("portforward connects to a port of a Pod, not of a `<Kind>` (name one of the
-  pods behind it)"); a port outside 1-65535; a binary, too long or credential-holding payload.
-- **non-resource `get`**: `kind`, `apiVersion`, `name`, `namespace`, `subresource`, `body`, `command` or `stdin` given ("a get
+  pods behind it)"); a port outside 1-65535; a binary, too long or credential-holding payload.- **non-resource `get`**: `kind`, `apiVersion`, `name`, `namespace`, `subresource`, `body`, `command` or `stdin` given ("a get
   operation takes a non-resource path only"); no `path`; a resource path, a path with `..`, `//`, `?` or percent-escapes; a
   `query` that is not an object of plain values; a masked value or a credential in `path` or `query`; an option other than
   `maxBytes`.
@@ -1726,10 +1783,11 @@ any operation is not; a generic proposal starts at `medium`):
 | delete, deletecollection | `high`; `critical` for a Namespace, Node, CustomResourceDefinition, APIService, PersistentVolume, PersistentVolumeClaim, ClusterRole, ClusterRoleBinding, admission webhook or policy, and for a deletecollection without a selector | no |
 | exec, attach, cp | `high` | no |
 | portforward | `high` | no |
-| proxy | `medium` for GET and HEAD, else `high` | no |
+| proxy | `medium` for GET and HEAD to a Pod or Service, and to a Node only on the kubelet paths `/healthz`, `/stats/summary`, `/metrics`, `/metrics/resource`, `/metrics/cadvisor` and `/metrics/probes`; `high` otherwise (any other kubelet path serves node log files, its configuration or every pod spec on the node) | no |
+| patch or update of a Pod's `ephemeralcontainers` | `high`, like exec: the container runs a command inside the running pod and cannot be removed; `touches_secrets` when it sets `targetContainerName` or the pod has `shareProcessNamespace` (it can read the other containers' environment and mounted Secrets) | no |
 | non-resource get | `high` | yes |
-| a create/update/patch of the `eviction`, `binding`, `token` or `approval` subresource | `high` | no |
-| create, update, patch | `critical` on a ClusterRole, ClusterRoleBinding, APIService or admission webhook/policy, and on any RBAC object whose body binds cluster-admin, binds a subject that stands for everyone (`system:anonymous`, `system:authenticated`, `system:unauthenticated`, `system:serviceaccounts`), or grants a wildcard or escalate, bind or impersonate (rated on the object the write leaves: the body of a create or update, or the current object with the patch applied, a JSON patch step by step and any other patch type as a merge; each reason is a separate risk "<operation>: <reason>", and the operation's `risk_tier` in `operations_display` rises with it; when the current object cannot be read, a `high` risk says the result is not rated beyond its kind); `high` on another sensitive kind (Role, RoleBinding, Secret, ServiceAccount, Namespace, Node, CustomResourceDefinition, PersistentVolume(Claim), StorageClass, CertificateSigningRequest, PriorityClass, NetworkPolicy); `medium` otherwise | a create is; an update or patch of a Secret, PersistentVolume(Claim) or CustomResourceDefinition is not |
+| a create/update/patch of the `eviction`, `binding`, `token` or `approval` subresource | `high`; an `approval` write that sets an `Approved` condition is also rated by the rules of `certificate_approve` ([section 5.9](#59-request-level-actions-sealed)): `critical` for a `kubernetes.io/kube-apiserver-client` request whose common name is bound to cluster-admin or is a `system:` identity, whose organization is a privileged group, whose subject cannot be read, or for a request that cannot be read. A token request and a certificate approval set `touches_secrets` | no |
+| create, update, patch | `critical` on a ClusterRole, ClusterRoleBinding, APIService or admission webhook/policy, and on any RBAC object whose body binds cluster-admin, binds a subject that stands for everyone (`system:anonymous`, `system:authenticated`, `system:unauthenticated`, `system:serviceaccounts`), or grants a wildcard or escalate, bind or impersonate (rated on the object the write leaves: the body of a create or update, or the current object with the patch applied, a JSON patch step by step and any other patch type as a merge; each reason is a separate risk "<operation>: <reason>", and the operation's `risk_tier` in `operations_display` rises with it; a server-side apply of an object that does not exist yet creates it and is rated on its body; when the current object cannot be read, a `high` risk says the result is not rated beyond its kind); `high` on another sensitive kind (Role, RoleBinding, Secret, ServiceAccount, Namespace, Node, CustomResourceDefinition, PersistentVolume(Claim), StorageClass, CertificateSigningRequest, PriorityClass, NetworkPolicy); `medium` otherwise | a create is; an update or patch of a Secret, PersistentVolume(Claim) or CustomResourceDefinition is not |
 | review kinds | `medium`; `high` and not reversible when a `$secretRef` supplies a value | yes |
 
 Raised further: a write to a pod template (Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob) that runs a
@@ -1761,16 +1819,24 @@ it reads a mark of its own write (a certificate condition), and otherwise `parti
 exec, attach, proxy, portforward, cp, non-resource get and the review kinds leave no mark, so a retried attempt never
 runs them again.
 
+A deletecollection whose snapshot lists every object its selector matched (500 or fewer) runs as one delete per listed
+object, each with that object's uid as a precondition: an object that starts to match only after the approval's check
+is not deleted. A listed object already gone, or replaced by another object of the same name, is skipped (`result.skipped`:
+`[{name, why}]`); `result.deleted` counts the deletes. A failure after some objects were deleted is `unknown`, with an
+`error` saying how many were. A deletecollection that matched more than 500 objects runs as one delete by selector: the
+whole set is compared by the digest of its uids just before it is sent, and an object that starts to match in the
+moment between that comparison and the delete is deleted with the rest.
+
 **Per-operation results** (`action_result.operations[]`, [section 7.3](#73-sealed-result-fields)):
 
 | Operation | `outcome` | `result` | `verification` |
 |---|---|---|---|
-| create, update, patch, delete, deletecollection | `done`; `failed` (the API refused it; that one changed nothing); `unknown` (the call broke off: it may have been applied) | the identity of the object written (`kind`, `namespace`, `name`, `uid`) | `{ok, state: "present" \| "gone" \| "terminating" \| "still present" \| "not found", differs?}` |
+| create, update, patch, delete, deletecollection | `done`; `failed` (the API refused it; that one changed nothing); `unknown` (the call broke off: it may have been applied) | the identity of the object written (`kind`, `namespace`, `name`, `uid`); a deletecollection: `deleted` and `skipped` | `{ok, state: "present" \| "gone" \| "terminating" \| "still present" \| "not found", differs?}`: `differs` lists the fields of a create, update, merge patch or apply whose live value is not the one written; a quantity the API server wrote another way (`0.5` CPU as `500m`) counts as the same in the fields that hold quantities (resource requests and limits, storage, a quota's `hard` and `used`, `capacity` and `allocatable`, a LimitRange item, a pod's overhead, an emptyDir's `sizeLimit`, a metric target), while every other field, labels, annotations and ConfigMap data included, is compared as written, and metadata the API server sets itself (`creationTimestamp`, `generation`, `uid`, `resourceVersion`, ...) is not compared |
 | exec, attach | `done`; `failed` on a non-zero exit or an exec timeout | `exit_code`, `stdout`, `stderr`, `truncated`, `timed_out` (output scrubbed, fenced, bounded) | `{ok: true, checked: false}` |
 | cp | as exec | as exec; from: `stdout` is the file's text, `null` with `binary: true` for a binary file | `{ok: true, checked: false}` |
 | proxy | `done`; `failed` on any HTTP error, which counts as sent (`sent: true`) because the backend may have acted | `body` (scrubbed, fenced), `truncated` | `{ok: true, checked: false}` |
 | portforward | `done`; `failed` when the kubelet answered an error (nothing listening, the pod gone); `unknown` when the connection broke off | `{output, binary, bytes_sent, bytes_received, truncated, ended: "closed" \| "idle" \| "limit" \| "time", error?, timeout_seconds}`; a binary answer has `output: null` | `{ok: true, checked: false}` |
-| non-resource get | `done`; `failed` when refused (403, 404); `unknown` on a 5xx or a broken-off call | `{text, truncated}` or `{json, truncated}` (at most 64,000 bytes) or `{binary: true, bytes, truncated: false}` | `{ok: true, checked: false}` |
+| non-resource get | `done`; `failed` when refused (403, 404); `unknown` on a 5xx or a broken-off call | `{text, truncated}` or `{json, truncated}` (at most 64,000 bytes) or `{binary: true, bytes, truncated}` (`bytes` read, at most `maxBytes`) | `{ok: true, checked: false}` |
 | review kinds | `done`; `failed` when the API refused it | `{status: {...}}`: `allowed`, `denied`, `reason`, or `authenticated`, `user` (credential id masked) | `{ok: true, checked: false}` |
 
 Before an exec, attach or cp runs in a pod, the values of every Secret the pod references and of the other Secrets in its
@@ -1806,7 +1872,7 @@ agent acts on none of them itself beyond what this document describes.
 | `risks` | `[{level, message}]` | Why, in words. `level` is `low`, `medium`, `high`, `critical` (and `info` for some notices). |
 | `reversible` | boolean | Whether another operation can undo the change from what the proposal shows. |
 | `touches_agent_itself` | boolean | The change lands on the agent itself ([section 6.4](#64-risk_tier-risks-and-reversible)). |
-| `touches_secrets` | boolean | The change writes a Secret, carries a `$secretRef`, starts pods that mount or read a Secret (a pod template with `secretKeyRef`, `envFrom`, secret or projected volumes, image pull secrets; a rollback or manual run of such a template), issues a token, or approves a certificate. |
+| `touches_secrets` | boolean | The change writes a Secret, carries a `$secretRef`, starts pods that mount or read a Secret (a pod template with `secretKeyRef`, `envFrom`, secret or projected volumes, image pull secrets; a rollback or manual run of such a template), adds an ephemeral container that targets a container or joins the pod's shared process namespace, issues a token, or approves a certificate. |
 | `notes` | list of strings | Plain notes (what was not dry-run, defaults applied, `$secretRef` handling, feature evidence, ...). |
 | `operations_display` | list of objects | Each write as people may see it, body sanitized ([section 6.3](#63-operations_display)). Never executed. |
 | `dry_run` | object or list | The server-side dry run's answer (directly applied: the write's answer, for example `{"resource": "Deployment.Scale", "name", "generation", "replicas", "dry_run": true}`; sealed: one entry per operation, [section 5.10](#510-generic-operations-kube_operations)). |
@@ -1888,12 +1954,14 @@ are listed first, so they are never the ones left out.
 - **A GitOps owner** adds a risk with the `drift_notice` text: the next reconcile or upgrade puts the change back.
 - **`reversible`** is false for a delete or deletecollection, exec, attach, cp, port-forward, a proxied request, an eviction,
   binding, token or approval, an update or patch of a Secret, PersistentVolume(Claim) or CustomResourceDefinition,
-  `delete_pod`, `create_job_from_cronjob`, `drain`, a NoExecute taint, an ephemeral debug container, a token, a replace, a
-  certificate approval or denial, and a Flux reconcile that prunes or forces. A create is reversible (deleting the
-  object undoes it).
+  `delete_pod`, `create_job_from_cronjob`, `create_job`, `run`, a node or copy `debug` pod, `drain`, a NoExecute taint, an
+  ephemeral debug container, a token, a replace, a certificate approval or denial, and a Flux reconcile that prunes or
+  forces. Any other create is reversible (deleting the object undoes it).
 - **`touches_agent_itself`** is true when the change lands on the agent's own namespace as a whole, or on an object in it
   (or a cluster-scoped object) named like one of the agent's own objects, their pods and ReplicaSets included; or when a
-  drain evicts the agent's worker pod, or a `$secretRef` reads a Secret in the agent's namespace. The agent's namespace and
+  drain evicts the agent's worker pod, or a `$secretRef` reads a Secret in the agent's namespace, or a deletecollection of a
+  cluster-scoped kind matches the agent's namespace or an object named like its own (also when it matches more objects
+  than the snapshot lists by name). The agent's namespace and
   object names are deployment settings (`K8S_AGENT_SELF_NAMESPACE`, default the worker pod's namespace;
   `K8S_AGENT_SELF_NAMES`). With no names configured, everything in the agent's namespace counts. Such an operation is
   `critical`, except on a directly applied typed action with no names configured, where the flag is set and the risk is
@@ -1943,7 +2011,7 @@ was proposed and the cluster is unchanged. Other fields only when they apply:
 | `rejected_operation` | which generic operation (1-based) could not be proposed or was rejected by the dry run |
 | `sealing_key_missing` | `true`: the worker has no sealing key, so sealed proposals cannot be made |
 | `candidates` | objects that could be meant (`"namespace/name"`, or `"namespace/name (Kind)"` for Flux objects) |
-| `autoscaler` | `{kind, name, min, max}` of the autoscaler that manages the Deployment (a `scale` refused under it) |
+| `autoscaler` | `{kind, name, min, max}` of the autoscaler that scales the object (a `scale` refused under it: a Deployment, a StatefulSet, or any other kind with a scale subresource) |
 | `current` | the Deployment's replicas and containers' CPU/memory now |
 | `containers`, `pods` | what the request could have meant |
 | `resize_policy`, `server_version`, `kubelet_version`, `evidence` | why an in-place resize is not possible: `evidence` is a list of lines read from the cluster |
@@ -2131,7 +2199,20 @@ entry `{"name": "DB_PASSWORD", "value": ...}`) and the argument after a flag tha
 
 exec, attach, cp and port-forward output is also scrubbed of the values of the pod's Secrets and its namespace's
 Secrets, and of every `$secretRef` value the run resolved, in plain, base64 and escaped form; a proxied request to a Service
-is scrubbed of its namespace's Secrets (best effort).
+is scrubbed of its namespace's Secrets (best effort). A request through a Node's proxy to a kubelet path that serves one
+pod's output (`containerLogs|run|exec|attach|portForward/<namespace>/<pod>/...`, `logs/pods/<namespace>_<pod>_<uid>/...`,
+`logs/containers/<pod>_<namespace>_<container>-<id>.log`) is scrubbed like an exec into that pod, and not sent when its
+Secrets cannot all be read. The kubelet's `/pods` (every pod on the node in full) is cleaned as a list of Pods and scrubbed
+of the Secret values of every pod on the node, and not sent when those cannot all be read or the node runs more than 50 pods
+(the step fails with "the Secrets of the pods on this node could not all be read (or the node runs more pods than one
+answer scrubs), so the kubelet's answer could not be scrubbed of their values; nothing was sent to the node"). Its answer is
+read whole (up to 32 MB), cleaned as Pods, and only then bounded to `maxBytes` (`truncated: true` when cut); an answer
+that cannot be read whole or parsed comes back as "[withheld: the kubelet's pod list could not be read whole and parsed as
+Pods, so it could not be cleaned as them]".
+
+Output and logs can arrive cut by a size limit (a log's 64,000 bytes, `maxOutputBytes`, `maxBytes`): a Secret value cut
+there, at the end of the text, is replaced from its first 4 characters on, and so is the end of a value spanning lines
+cut where a log tail starts.
 
 **Text a pod itself produced, in reads nobody approves**, is scrubbed the same way (literally, of the values of the
 Secrets the pod references and of the other Secrets of its namespace): a container's log (`logs`, check_health's
@@ -2464,7 +2545,7 @@ What the agent does not do, and why (every kubectl command is mapped in [K8S_CAP
 - **No client-side work**: kustomize rendering, kubeconfig, shell completion, plugins.
 - **Bounds**: one object per typed proposal (no `--all`, except `delete` by selector); at most 20 generic operations; a
   deletecollection or delete by selector over at most 5,000 objects; at most 200 table rows and 5,000 objects per
-  listing; at most 5 reads per request; a watch of at most 60 s and 200 events; a wait of at most 300 s; exec and
+  listing; at most 5 reads per request; a watch of at most 60 s, 200 events and 16 MB; a wait of at most 300 s; exec and
   port-forward of at most 120 s and 64,000 bytes of output; text in what runs at most 16,000 characters; one sealed
   proposal at most 256 KiB of operations; what a proposal shows of its operations at most 262,144 JSON
   characters (256 KiB) in all, past which it is refused, never cut (a larger ConfigMap or CustomResourceDefinition is

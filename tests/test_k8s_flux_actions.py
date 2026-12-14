@@ -475,6 +475,25 @@ async def test_suspending_one_that_manages_the_agent_is_high_not_critical(cluste
 
 
 @pytest.mark.asyncio
+async def test_reconciling_or_resuming_one_that_manages_the_agent_says_so(cluster, monkeypatch):
+    monkeypatch.setenv("K8S_AGENT_SELF_NAMESPACE", "shop")
+    monkeypatch.setenv("K8S_AGENT_SELF_NAMES", "obj1")
+    _obj(cluster, "Kustomization", "apps")["spec"]["prune"] = False
+    plain = (await _propose("reconcile kustomization apps", "flux_reconcile", _KS))["pending_action"]
+    assert plain["risk_tier"] == "medium" and any(r["level"] == "medium" and "manages the agent itself" in r["message"] for r in plain["risks"])
+    _obj(cluster, "GitRepository", "fleet")["status"]["artifact"]["revision"] = "main@sha1:2222"
+    pending = (await _propose("reconcile kustomization apps", "flux_reconcile", _KS))["pending_action"]
+    assert pending["risk_tier"] == "high" and pending["touches_agent_itself"] is False
+    assert any(r["level"] == "high" and "manages the agent itself" in r["message"] and "Deployment shop/obj1" in r["message"] for r in pending["risks"])
+    _obj(cluster, "Kustomization", "apps")["spec"]["suspend"] = True
+    resumed = (await _propose("resume kustomization apps", "flux_resume", _KS))["pending_action"]
+    assert resumed["risk_tier"] == "high" and any(r["level"] == "high" and "manages the agent itself" in r["message"] for r in resumed["risks"])
+    monkeypatch.setenv("K8S_AGENT_SELF_NAMES", "someone-else")
+    elsewhere = (await _propose("resume kustomization apps", "flux_resume", _KS))["pending_action"]
+    assert not any("manages the agent itself" in r["message"] for r in elsewhere["risks"])
+
+
+@pytest.mark.asyncio
 async def test_suspending_a_helmrelease_without_an_inventory_in_the_agents_namespace_is_high(cluster, monkeypatch):
     monkeypatch.setenv("K8S_AGENT_SELF_NAMESPACE", "flux-apps")
     monkeypatch.setenv("K8S_AGENT_SELF_NAMES", "ari-k8s-agent")

@@ -10,6 +10,9 @@ controller rolls the pods to it.
   JSON patch `test` steps of the Deployment's uid and revision, so a Deployment made again, or a rollout that
   lands between approval and write, makes the API refuse the patch instead of rolling back from a revision nobody
   approved.
+- The proposal holds a keyed fingerprint of that template (`template_digest`, `views.template_digest`); a template
+  edited since the proposal is refused at approval and again when the patch is built, so what is written is the
+  template that was approved. Without the fingerprint key (TEMPORAL_PAYLOAD_ENCRYPTION_KEY) nothing is proposed.
 - Rolling back changes the code that runs: a `high` risk. Only the pod template goes back; ConfigMaps, Secrets and
   data stay as they are, which the proposal says. When the earlier revision's pods mount or read Secrets,
   `touches_secrets` is set.
@@ -17,10 +20,10 @@ controller rolls the pods to it.
   `reverted` when it happens while watched, and the persistence hint names the images to pin in Git.
 """
 
-import copy
+from common.capabilities_base import StepRefused
 
 from ..stepkit import refusal
-from ..tools import policy
+from ..tools import policy, views
 from .base import DeploymentAction, Operation, artifact_int, extracted_int, run_scrubbed, template_literals
 
 REVISION = "deployment.kubernetes.io/revision"
@@ -100,6 +103,12 @@ class RolloutUndo(DeploymentAction):
             to_revision = older[-1]
 
         current, target = by_revision[current_revision], by_revision[to_revision]
+        if not target.get("template_digest"):
+            # Without its key the agent cannot tell at approval whether the template it would write changed.
+            return None, refusal(
+                "This agent cannot propose a rollback here: the key it fingerprints the earlier revision's template with "
+                "(TEMPORAL_PAYLOAD_ENCRYPTION_KEY) is not set. Nothing was proposed."
+            )
         now_images, then_images = _images(dep.get("template")), _images(target.get("template"))
         now_res, then_res = _resources(dep.get("template")), _resources(target.get("template"))
         rendered = []
@@ -150,6 +159,8 @@ class RolloutUndo(DeploymentAction):
             "to_revision": to_revision,
             "replicaset": target["name"],
             "replicaset_uid": target.get("uid"),
+            # A keyed fingerprint of the template the write copies (the template itself never leaves the cluster).
+            "template_digest": target["template_digest"],
             "images": then_images,
         }
         facts = {
@@ -181,11 +192,16 @@ class RolloutUndo(DeploymentAction):
         meta = raw.get("metadata") or {}
         if action.get("replicaset_uid") and meta.get("uid") != action["replicaset_uid"]:
             raise ValueError(f"ReplicaSet {action['replicaset']} was replaced since the proposal")
-        template = copy.deepcopy((raw.get("spec") or {}).get("template") or {})
-        if not template:
+        live = (raw.get("spec") or {}).get("template") or {}
+        if not live:
             raise ValueError(f"ReplicaSet {action['replicaset']} has no pod template")
+        if views.template_digest(live) != action.get("template_digest"):
+            raise StepRefused(
+                f"the pod template of ReplicaSet {action['replicaset']} (revision {artifact_int(action.get('to_revision'))}) changed "
+                "since the proposal, so it was not rolled back to. Nothing was changed."
+            )
         # The hash label is the ReplicaSet's own; the Deployment controller adds it back, as kubectl does.
-        ((template.get("metadata") or {}).get("labels") or {}).pop("pod-template-hash", None)
+        template = views.rollback_template(live)
         return [
             Operation(
                 verb="patch",
@@ -215,7 +231,7 @@ class RolloutUndo(DeploymentAction):
 
     def patch_action(self, proposal):
         return {
-            **{k: proposal.get(k) for k in ("action", "namespace", "deployment", "replicaset", "replicaset_uid")},
+            **{k: proposal.get(k) for k in ("action", "namespace", "deployment", "replicaset", "replicaset_uid", "template_digest")},
             "from_revision": artifact_int(proposal["from_revision"]),
             "to_revision": artifact_int(proposal["to_revision"]),
             "images": dict(proposal.get("images") or {}),
@@ -239,6 +255,8 @@ class RolloutUndo(DeploymentAction):
         target = next((rs for rs in state.get("replicasets") or [] if rs.get("name") == proposal.get("replicaset")), None)
         if target is None or (proposal.get("replicaset_uid") and target.get("uid") != proposal.get("replicaset_uid")):
             changes.append(f"revision {artifact_int(proposal.get('to_revision'))}'s ReplicaSet {proposal.get('replicaset')} is gone")
+        elif target.get("template_digest") != proposal.get("template_digest"):
+            changes.append(f"the pod template of revision {artifact_int(proposal.get('to_revision'))}'s ReplicaSet {proposal.get('replicaset')} changed")
         if dep.get("paused"):
             changes.append("it is paused now")
         return changes

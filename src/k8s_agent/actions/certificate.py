@@ -18,13 +18,11 @@ import re
 import time
 from datetime import datetime, timezone
 
-from ..tools import policy
+from ..tools import client_certs, policy
 from .planned import Refuse, stated
 from .request_level import RequestAction, strings
 
 _CERT_WORDS = r"(?:csrs?|certificatesigningrequests?|certificate\s+signing\s+requests?|certificates?|certs?)"
-_CLIENT_SIGNER = "kubernetes.io/kube-apiserver-client"
-_PRIVILEGED_GROUPS = ("system:masters", "kubeadm:cluster-admins")
 ISSUE_WAIT_SECONDS = 30
 POLL_SECONDS = 3
 
@@ -67,7 +65,7 @@ class _Certificate(RequestAction):
         if decided:
             raise Refuse("Already decided, so nothing was proposed: " + ", ".join(f"{n} is {t}" for n, t in decided)
                            + (". A denied request cannot be approved; ask for a new one." if any(t == "Denied" for _, t in decided) else "."))
-        bindings = await self._cluster_admins(ctx) if self.condition == "Approved" else {"groups": set(), "users": set()}
+        bindings = await self.privileged_bindings(ctx) if self.condition == "Approved" else {"groups": set(), "users": set()}
         now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         message = f"This CSR was {self.condition.lower()} by ari-k8s-agent after a person approved the proposal" + (f": {reason}" if reason else ".")
         ops, risks, shown = [], [], []
@@ -81,7 +79,7 @@ class _Certificate(RequestAction):
                         "body": {"metadata": {"uid": obj["uid"]}, "status": {"conditions": [*conditions, new]}}})
             shown.append({"name": obj["name"], "requester": facts.get("username"), "requester_groups": facts.get("groups"), "signer": facts.get("signer"),
                           "usages": facts.get("usages"), "subject": _subject_text(facts), "expiration_seconds": facts.get("expiration_seconds")})
-            risks += self._risks(obj["name"], facts, bindings)
+            risks += self.subject_risks(obj["name"], facts, bindings)
         return {
             "operations": ops,
             "action_name": f"{self.word.capitalize()} CertificateSigningRequest {', '.join(names)}",
@@ -95,37 +93,26 @@ class _Certificate(RequestAction):
             "snapshot": {"conditions": {o["name"]: sorted(c.get("type") for c in o["conditions"]) for o in objects}},
         }
 
-    async def _cluster_admins(self, ctx) -> dict:
-        """`{"groups", "users"}` a ClusterRoleBinding binds to cluster-admin: a client certificate whose organization is
-        one of the groups, or whose common name is one of the users, is an administrator."""
+    async def privileged_bindings(self, ctx) -> dict:
+        """The users and groups a ClusterRoleBinding binds to cluster-admin or to a ClusterRole with wildcard or escalation
+        rights (`client_certs.privileged_subjects`): a client certificate whose organization is one of the groups, or
+        whose common name is one of the users, is an administrator."""
         found = await ctx.tool("inspect_objects")({"kind": "ClusterRoleBinding", "apiVersion": "rbac.authorization.k8s.io/v1", "all": True})
-        admins = {"groups": set(), "users": set()}
-        for binding in found.get("objects") or []:
-            facts = binding.get("facts") or {}
-            if (facts.get("role_ref") or {}).get("name") == "cluster-admin" and (facts.get("role_ref") or {}).get("kind") == "ClusterRole":
-                admins["groups"] |= {s.get("name") for s in facts.get("subjects") or [] if s.get("kind") == "Group"}
-                admins["users"] |= {s.get("name") for s in facts.get("subjects") or [] if s.get("kind") == "User"}
-        return admins
+        bindings = [b.get("facts") or {} for b in found.get("objects") or []]
+        names = sorted({(b.get("role_ref") or {}).get("name") for b in bindings if (b.get("role_ref") or {}).get("kind") == "ClusterRole"} - {None, "cluster-admin"})
+        roles = {}
+        if names:
+            read = await ctx.tool("inspect_objects")({"kind": "ClusterRole", "apiVersion": "rbac.authorization.k8s.io/v1", "names": names})
+            roles = {o["name"]: (o.get("facts") or {}).get("rules") for o in read.get("objects") or []}
+        return client_certs.privileged_subjects(bindings, roles)
 
-    def _risks(self, name: str, facts: dict, admins: dict) -> list[dict]:
+    def subject_risks(self, name: str, facts: dict, admins: dict) -> list[dict]:
         subject = facts.get("subject") or {}
         who = f"CertificateSigningRequest {name} (signer {facts.get('signer')}, subject {_subject_text(facts)}, requested by {facts.get('username')})"
         if self.condition == "Denied":
             return [{"level": "medium", "message": f"{who} is denied for good: the requester must ask again."}]
         risks = [{"level": "high", "message": f"Approving {who} lets its signer issue a certificate that works until it expires and cannot be withdrawn."}]
-        if facts.get("signer") == _CLIENT_SIGNER:
-            groups = sorted(set(subject.get("organizations") or []) & (set(_PRIVILEGED_GROUPS) | admins["groups"]))
-            users = sorted(set(subject.get("common_name") or []) & admins["users"])
-            system = [cn for cn in subject.get("common_name") or [] if cn.startswith("system:")]
-            if users:
-                risks.append({"level": "critical", "message": f"It is a client certificate for the API server as user {', '.join(users)}, whom a ClusterRoleBinding binds to cluster-admin: its holder administers the cluster."})
-            if groups:
-                risks.append({"level": "critical", "message": f"It is a client certificate for the API server in privileged group(s) {', '.join(groups)}: its holder administers the cluster."})
-            if system:
-                risks.append({"level": "critical", "message": f"It is a client certificate for the API server as {', '.join(system)}, a Kubernetes system identity."})
-            if not subject:
-                risks.append({"level": "critical", "message": f"It is a client certificate for the API server whose subject could not be read: {facts.get('subject_error')}."})
-        return risks
+        return risks + client_certs.client_certificate_risks(who, facts.get("signer"), subject or None, admins, facts.get("subject_error"))
 
     def sealed_drift(self, ops, snapshot, observed):
         approved = snapshot.get("conditions") or {}

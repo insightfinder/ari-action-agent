@@ -5,10 +5,10 @@
 
 A change always pauses in TASK_STATE_INPUT_REQUIRED with a `pending_action`
 artifact; it is applied only by a second `message/send` on the same task
-that carries `confirm_pending_action: {id}` (see docs/DEVELOPER_GUIDE.md
-§10). Like the other kinds' samples, this script deliberately has no mode
-that approves a change — approval belongs to a person. Declining is
-`POST /tasks/{id}:cancel`.
+that carries `confirm_pending_action: {id, approval_token}` (the token is signed by
+the approving service over the proposal's digest: docs/K8S_AGENT_INTERFACE.md
+sections 2.7 and 3). This script deliberately has no mode that approves a
+change — approval belongs to a person. Declining is `POST /tasks/{id}:cancel`.
 
 Secrets come from the environment, never from this file:
     ARI_BASE_URL   default http://127.0.0.1:18002

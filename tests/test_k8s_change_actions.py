@@ -24,7 +24,7 @@ from test_k8s_capabilities import ScriptedLLM, _change, _ctx, _resolved  # noqa:
 
 from k8s_agent.capabilities import apply_approved_change, check_health, find_workload, propose_change  # noqa: E402
 from common.capabilities_base import StepRefused  # noqa: E402
-from k8s_agent.tools import policy, read, rollout, write  # noqa: E402
+from k8s_agent.tools import policy, read, rollout, views, write  # noqa: E402
 
 _RESTARTED_AT = "kubectl.kubernetes.io/restartedAt"
 
@@ -38,6 +38,8 @@ def build_cluster(monkeypatch):
     fake = fx.FakeClient(base._cluster(), logs={})
     monkeypatch.setattr(read, "get_client", lambda: fake)
     monkeypatch.setattr(write, "get_client", lambda: fake)
+    # The key the agent fingerprints probe checks and rollback templates with (TEMPORAL_PAYLOAD_ENCRYPTION_KEY).
+    monkeypatch.setattr(views, "_digest_key", lambda: b"k" * 32)
     monkeypatch.setattr(rollout, "POLL_SECONDS", 0)
     monkeypatch.setattr(rollout, "STABILITY_SECONDS", 0)
     checkout = next(d for d in fake.objects["Deployment"] if d["metadata"]["name"] == "checkout")
@@ -867,3 +869,16 @@ async def test_a_value_quoted_for_another_resource_side_is_refused(cluster):
 async def test_an_autoscaler_bound_quoted_from_the_other_bound_is_refused(cluster):
     result = await _propose("set the HPA max to 3 for web", _change(action="set_autoscaler_bounds", min=3, min_quote="HPA max to 3"), _resolved("web"))
     assert "refusal" in result and "max" in result["refusal"]["reason"], result
+
+
+
+@pytest.mark.asyncio
+async def test_delete_of_a_lone_pod_that_is_not_ready_is_not_critical(cluster):
+    # Critical only for the workload's only ready pod: a pod that is not ready takes nothing away that serves.
+    pod = _obj(cluster, "Pod", "worker-1")
+    pod["status"]["containerStatuses"] = [{"name": "app", "ready": False, "restartCount": 7, "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]
+    result = await _propose("delete pod worker-1", _change(action="delete_pod", pod="worker-1"), _resolved("worker"))
+    pa = result["pending_action"]
+    assert not [r for r in pa["risks"] if r["level"] == "critical"], pa["risks"]
+    assert pa["risk_tier"] == "medium"
+

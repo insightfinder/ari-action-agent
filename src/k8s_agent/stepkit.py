@@ -143,13 +143,33 @@ def prompt_view(results):
     """The step results as the response step's prompt gets them, at most about `PROMPT_TOTAL_CHARS`: every
     `operations_display` with its large parts replaced by their size, their first characters and a note that says
     so; then, if the whole is still too large (many dry-run diffs, a long list of matched objects), long texts and
-    lists anywhere cut with a marker. The results themselves are not touched."""
+    lists anywhere cut with a marker. The results themselves are not touched.
+
+    A long list of rows or records (a table's `rows`, a health report's `findings` and events, a read's `items`) goes
+    one compact JSON line per entry: the prompt is rendered with indentation, which would otherwise spend a line and
+    its indent on every cell and field. That happens after the cutting, so it never leaves anything out: every field
+    of every record kept is still there."""
     out = _display_bounded(results)
     for items, chars in _PROMPT_ROUNDS:
         if len(json.dumps(out, default=str)) <= PROMPT_TOTAL_CHARS:
             break
         out = _cut(out, items, chars)
-    return out
+    return _compact(out)
+
+
+# Keys whose long lists of records go to the response model one compact line per record, and how long "long" is.
+_COMPACT_KEYS = frozenset({"rows", "findings", "warning_events", "settled_events", "items", "events", "objects", "revisions", "resources"})
+_COMPACT_FROM = 4
+
+
+def _compact(value, key=None):
+    if isinstance(value, dict):
+        return {k: _compact(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        if key in _COMPACT_KEYS and len(value) >= _COMPACT_FROM and all(isinstance(v, (dict, list)) for v in value):
+            return [json.dumps(v, separators=(",", ":"), ensure_ascii=False, default=str) for v in value]
+        return [_compact(v) for v in value]
+    return value
 
 
 def _display_bounded(results):
@@ -184,8 +204,12 @@ def scrubbed_errors(run):
 
     @functools.wraps(run)
     async def wrapper(ctx):
+        from .tools.client import pod_text_scope
+
         try:
-            return await run(ctx)
+            # One step's reads share the pod Secrets they read to scrub pod text (`client.PodText`).
+            with pod_text_scope():
+                return await run(ctx)
         except Exception as exc:  # noqa: BLE001 — re-raised below, scrubbed
             from kubernetes.client.exceptions import ApiException
 

@@ -16,13 +16,14 @@ operations travel twice: once sanitized, for people (`operations_display`), and 
   digest says nothing about a low-entropy body; it is what a signature over the published artifact covers,
   and what `unseal` re-checks.
 
-Without the key, generic proposals are refused with a message that says so (`SealingUnavailable`); the typed
-actions do not need it.
+Without the key, proposals of sealed operations (generic, kubectl convenience and request-level actions) are refused
+with a message that says so (`SealingUnavailable`); a directly applied typed action is proposed without a seal.
 """
 
 import hashlib
 import json
 import os
+import re
 import secrets
 
 from cryptography.exceptions import InvalidTag
@@ -35,6 +36,7 @@ MIN_KEY_CHARS = 32
 # What one proposal's operations may weigh, sealed: it rides in an A2A artifact and in Temporal history.
 MAX_PLAINTEXT_BYTES = 256 * 1024
 _VERSION = "v1"
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 _INFO = b"ari-k8s-agent/sealed-operations/v1"
 
 
@@ -117,7 +119,9 @@ def unseal(sealed, proposal_id: str, digest) -> dict:
         plaintext = AESGCM(key).decrypt(raw[:12], raw[12:], str(proposal_id).encode("utf-8"))
     except InvalidTag:
         raise SealBroken("the sealed operations were not sealed by this worker for this proposal (or were altered)") from None
-    if not secrets.compare_digest(hashlib.sha256(plaintext).hexdigest(), str(digest or "")):
+    # Compared as bytes: a digest that is not 64 lower-case hex digits (any text a confirmation carries) is a mismatch.
+    given = str(digest or "")
+    if not _DIGEST.fullmatch(given) or not secrets.compare_digest(hashlib.sha256(plaintext).hexdigest().encode("ascii"), given.encode("ascii")):
         raise SealBroken("the operations digest of the proposal does not match its sealed operations")
     payload = json.loads(plaintext)
     payload.pop("salt", None)

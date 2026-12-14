@@ -4,9 +4,11 @@
 remove) removes, each as written in the request. The node's taints are written back whole (a taint list has no merge
 key), so a change made to them since the proposal is drift and refuses the apply.
 
-A NoExecute taint evicts every pod on the node that does not tolerate it: the proposal names them, `high`, and
-`critical` when one of them has no controller to recreate it or is the agent's own. The check after the write waits
-for those pods to leave and reports any still there.
+A NoExecute taint evicts every pod on the node that does not tolerate it, and, after its `tolerationSeconds`, every pod
+whose toleration is limited in time (every pod carries a 300 second one for not-ready and unreachable nodes): the
+proposal names them with the delay, `high`, and `critical` when one of them has no controller to recreate it or is
+the agent's own; it is not reversible. The check after the write waits for those pods to leave and reports any still
+there.
 """
 
 import re
@@ -16,7 +18,7 @@ from . import planned
 from .planned import PlannedAction, Refuse, meta, stated, stated_word
 
 EFFECTS = ("NoSchedule", "PreferNoSchedule", "NoExecute")
-_REMOVE_WORDS = re.compile(r"(?i)\b(?:remove|delete|drop|untaint|clear|take\s+off|lift)\b|删除|去掉|移除|去除")
+_REMOVE_WORD = r"(?:\b(?:remove|delete|drop|untaint|clear|take\s+off|lift)\b|删除|去掉|移除|去除)"
 _TAINT_WORDS = (
     re.compile(
         r"(?i)(?P<verb>\bkubectl\s+taint\b|(?:^|[.;,!?]\s*|\b(?:please|can\s+you|could\s+you|to|and|then)\s+)(?:un)?taint\b"
@@ -26,17 +28,46 @@ _TAINT_WORDS = (
 )
 
 
-def tolerates(pod: dict, taint: dict) -> bool:
-    """Whether one of the pod's tolerations matches the taint."""
+def _matching(pod: dict, taint: dict) -> list[dict]:
+    """The pod's tolerations that match the taint."""
+    out = []
     for t in (pod.get("spec") or {}).get("tolerations") or []:
-        if t.get("effect") and t.get("effect") != taint.get("effect"):
+        if not isinstance(t, dict) or (t.get("effect") and t.get("effect") != taint.get("effect")):
             continue
         if t.get("operator") == "Exists":
             if not t.get("key") or t.get("key") == taint.get("key"):
-                return True
+                out.append(t)
         elif t.get("key") == taint.get("key") and (t.get("value") or "") == (taint.get("value") or ""):
-            return True
-    return False
+            out.append(t)
+    return out
+
+
+def tolerates(pod: dict, taint: dict) -> bool:
+    """Whether one of the pod's tolerations matches the taint."""
+    return bool(_matching(pod, taint))
+
+
+def eviction_delay(pod: dict, taints: list[dict]) -> int | None:
+    """When the NoExecute taints evict the pod, as the node's taint manager decides it: at once (0) when one of the
+    taints has no matching toleration, after the shortest `tolerationSeconds` of the matching tolerations when they
+    have one, never (None) otherwise."""
+    seconds: list[int] = []
+    for taint in taints:
+        matching = _matching(pod, taint)
+        if not matching:
+            return 0
+        for t in matching:
+            value = t.get("tolerationSeconds")
+            if isinstance(value, int) and not isinstance(value, bool):
+                seconds.append(max(value, 0))
+    return min(seconds) if seconds else None
+
+
+def _removal_asked(prompt: str, key: str) -> bool:
+    """Whether a removal word comes right before the key in one clause ("remove taint dedicated"), with no other
+    verb or conjunction between them."""
+    pattern = rf"(?i){_REMOVE_WORD}(?P<between>[^.;,\n]{{0,40}}?)(?<![\w./-]){re.escape(key)}(?![\w./-])"
+    return any(not re.search(r"(?i)\b(?:and|then|add|set|put|apply)\b", m.group("between")) for m in re.finditer(pattern, prompt or ""))
 
 
 def _label(taint: dict) -> str:
@@ -72,7 +103,7 @@ class Taint(PlannedAction):
             raise Refuse(f"The request does not say which taint to add or remove on node {where['name']}.")
         current = [dict(t) for t in (node.get("spec") or {}).get("taints") or []]
         wanted = [dict(t) for t in current]
-        done, added = [], []
+        done, added, absent = [], [], []
         for item in asked:
             if not isinstance(item, dict):
                 raise Refuse("A taint change was not understood.")
@@ -85,12 +116,14 @@ class Taint(PlannedAction):
                 raise Refuse(f"The request does not state the effect {effect} as written.")
             if item.get("remove"):
                 written = f"{key}:{effect}-" if effect else f"{key}-"
-                if not (stated(prompt, written) or stated(prompt, f"{key}-") or (stated(prompt, key) and _REMOVE_WORDS.search(prompt or ""))):
+                if not (stated(prompt, written) or stated(prompt, f"{key}-") or _removal_asked(prompt, key)):
                     raise Refuse(f"The request does not ask for the taint {key} to be removed as written ('{key}-', or remove {key}).")
                 gone = [t for t in wanted if t.get("key") == key and (effect is None or t.get("effect") == effect)]
                 if gone:
                     wanted = [t for t in wanted if t not in gone]
                     done.append("remove " + ", ".join(_label(t) for t in gone))
+                else:
+                    absent.append(f"{key}:{effect}" if effect else key)
                 continue
             if effect is None:
                 raise Refuse(f"The request does not say the effect of the taint {key} ({', '.join(EFFECTS)}).")
@@ -114,6 +147,8 @@ class Taint(PlannedAction):
             added.append(taint)
             done.append(_label(taint))
         if wanted == current:
+            if absent:
+                raise Refuse(f"Node {where['name']} has no taint {', '.join(absent)} to remove: there is nothing to change.")
             raise Refuse(f"Node {where['name']} already has the taints the request asks for: there is nothing to change.")
 
         risks, evicted = [], []
@@ -129,25 +164,34 @@ class Taint(PlannedAction):
             for pod in pods:
                 if (pod.get("status") or {}).get("phase") in ("Succeeded", "Failed") or meta(pod).get("deletionTimestamp"):
                     continue
-                if all(tolerates(pod, t) for t in no_execute):
+                delay = eviction_delay(pod, no_execute)
+                if delay is None:
                     continue
                 m = meta(pod)
                 controller = planned.controller_of(pod)
                 evicted.append({"namespace": m.get("namespace"), "name": m.get("name"), "controller": f"{controller['kind']}/{controller['name']}" if controller else None,
-                                "own": governance.is_agent_pod(m.get("namespace"), m.get("name"), identity)})
+                                "own": governance.is_agent_pod(m.get("namespace"), m.get("name"), identity), "after_seconds": delay})
             if evicted:
-                names = ", ".join(f"{p['namespace']}/{p['name']}" for p in evicted[:20]) + (f" and {len(evicted) - 20} more" if len(evicted) > 20 else "")
+                def listed(pods):
+                    return ", ".join(f"{p['namespace']}/{p['name']}" for p in pods[:20]) + (f" and {len(pods) - 20} more" if len(pods) > 20 else "")
+
+                now, later = [p for p in evicted if not p["after_seconds"]], sorted((p for p in evicted if p["after_seconds"]), key=lambda p: p["after_seconds"])
                 bare = [p for p in evicted if not p["controller"]]
                 own = [p for p in evicted if p["own"]]
                 level = "critical" if bare or own else "high"
-                message = f"The NoExecute taint evicts {len(evicted)} pod(s) that do not tolerate it: {names}."
+                message = f"The NoExecute taint evicts {len(evicted)} pod(s)"
+                if now:
+                    message += f"; {len(now)} do not tolerate it: {listed(now)}"
+                if later:
+                    message += f"; {len(later)} tolerate it only for a time and are evicted when their tolerationSeconds pass (the shortest {later[0]['after_seconds']}s): {listed(later)}"
+                message += "."
                 if bare:
                     message += f" {len(bare)} of them have no controller and are not recreated: {', '.join(p['name'] for p in bare[:10])}."
                 if own:
                     message += " The agent's own pod is among them."
                 risks.append({"level": level, "message": message})
             else:
-                risks.append({"level": "medium", "message": f"Every pod on node {where['name']} tolerates the NoExecute taint; new pods that do not are kept off it."})
+                risks.append({"level": "medium", "message": f"Every pod on node {where['name']} tolerates the NoExecute taint for good; new pods that do not are kept off it."})
         removed = [t for t in current if not any(_same(t, w) for w in wanted)]
         notes = []
         if removed:
@@ -164,7 +208,7 @@ class Taint(PlannedAction):
             "reversible": not evicted,
             "touches_agent_itself": any(p["own"] for p in evicted),
             "target": {"kind": "Node", "namespace": None, "name": where["name"]},
-            "check": {"node": where["name"], "evicts": [{"namespace": p["namespace"], "name": p["name"]} for p in evicted]},
+            "check": {"node": where["name"], "evicts": [{"namespace": p["namespace"], "name": p["name"], "after_seconds": p["after_seconds"]} for p in evicted]},
         }
 
     async def check(self, ctx, sealed: dict, verification: dict, deadline: float) -> dict | None:

@@ -95,6 +95,36 @@ def probe_digest(probe: dict | None) -> str | None:
     return hmac.new(key, json.dumps(check, sort_keys=True, separators=(",", ":")).encode(), hashlib.sha256).hexdigest()[:16]
 
 
+def rollback_template(template: dict | None) -> dict:
+    """A ReplicaSet's pod template as a rollback writes it into its Deployment: without the ReplicaSet's own
+    `pod-template-hash` label, which the Deployment controller adds back."""
+    out = json.loads(json.dumps(template or {}))
+    ((out.get("metadata") or {}).get("labels") or {}).pop("pod-template-hash", None)
+    return out
+
+
+def template_digest(template: dict | None) -> str | None:
+    """A keyed fingerprint (HMAC-SHA256, under a subkey of the probe fingerprint key) of the pod template a rollback
+    to this ReplicaSet writes: tells whether it changed without carrying it (it holds env values). None without the
+    key."""
+    base = _digest_key()
+    if not base:
+        return None
+    key = hmac.new(base, b"pod template", hashlib.sha256).digest()
+    return hmac.new(key, json.dumps(rollback_template(template), sort_keys=True, separators=(",", ":")).encode(), hashlib.sha256).hexdigest()[:16]
+
+
+def job_template_digest(template: dict | None) -> str | None:
+    """A keyed fingerprint (HMAC-SHA256, under a subkey of the probe fingerprint key) of a CronJob's `jobTemplate` as
+    read: tells whether a run started now would differ from one started when the change was proposed, without
+    carrying the template (it holds env values). None without the key."""
+    base = _digest_key()
+    if not base:
+        return None
+    key = hmac.new(base, b"cronjob job template", hashlib.sha256).digest()
+    return hmac.new(key, json.dumps(template or {}, sort_keys=True, separators=(",", ":"), default=str).encode(), hashlib.sha256).hexdigest()[:16]
+
+
 def _probe(probe: dict | None) -> dict | None:
     """A probe's timing (Kubernetes' defaults when unset) and the kind of check it runs; never the check
     itself (an exec command can carry a password)."""
@@ -424,6 +454,8 @@ def pdb_view(raw: dict) -> dict:
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
         "selector": dict((spec.get("selector") or {}).get("matchLabels") or {}),
+        # The whole LabelSelector: None selects no pod, an empty one selects every pod of the namespace.
+        "label_selector": spec.get("selector") if isinstance(spec.get("selector"), dict) else None,
         "min_available": spec.get("minAvailable"),
         "max_unavailable": spec.get("maxUnavailable"),
         "disruptions_allowed": status.get("disruptionsAllowed"),
@@ -537,6 +569,7 @@ def replicaset_view(raw: dict) -> dict:
         "status": {"replicas": status.get("replicas", 0), "ready": status.get("readyReplicas", 0), "available": status.get("availableReplicas", 0)},
         "pod_template_hash": ((spec.get("template") or {}).get("metadata") or {}).get("labels", {}).get("pod-template-hash"),
         "template": pod_template_view(spec.get("template") or {}),
+        "template_digest": template_digest(spec.get("template")),
     }
 
 

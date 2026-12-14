@@ -546,6 +546,24 @@ and fixtures: `deploy/k8s-agent-e2e/`; live scenarios:
 `scripts/k8s_agent_live_test.py`; sample client:
 `docs/examples/k8s_sample_client.py`.
 
+### Worker settings
+
+Environment variables of the k8s worker pod (the API process reads none of them; its settings are in section 11):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `K8S_AGENT_SEALING_KEY` | none | At least 32 characters, from a Secret only the worker mounts (the API never reads it). Seals the exact operations of every sealed proposal (generic operations, the kubectl convenience and request-level actions) and the values of directly applied typed actions with AES-256-GCM, and keys the fingerprints of masked values. Without it the sealed proposals are refused with `refusal.sealing_key_missing`, and a typed action whose value redaction would alter is not proposed; changing it makes proposals waiting for approval unconfirmable |
+| `K8S_AGENT_SELF_NAMESPACE` | the pod's own namespace | The namespace the agent runs in; changes landing on it are flagged `touches_agent_itself` |
+| `K8S_AGENT_SELF_NAMES` | empty | Comma-separated names of the agent's own objects (Deployments, ServiceAccount, Secrets, ConfigMaps); a pod, ReplicaSet or object named `<name>` or `<name>-...` counts as the agent's own. Empty: everything in the agent's namespace does |
+| `K8S_API_TIMEOUT_SECONDS` | `15` | Timeout of one Kubernetes API call |
+| `K8S_READ_ATTEMPTS` | `3` | Attempts of a read that fails transiently |
+| `K8S_DISCOVERY_TTL_SECONDS` | `300` | How long API discovery is cached per worker |
+| `K8S_FEATURES_TTL_SECONDS` | `300` | How long feature-gate state is cached per worker (a failed read: 120 s) |
+| `K8S_FEATURES_MAX_NODES` | `6` | Nodes whose kubelet metrics a features read samples |
+| `K8S_FEATURE_METRICS_TIMEOUT_SECONDS` | `30` | Timeout of reading the API server's feature-gate metric |
+| `K8S_KUBELET_METRICS_TIMEOUT_SECONDS` | `10` | Timeout of reading one kubelet's metrics |
+| `LOG_LEVEL` | `info` | See "Debug logs of the k8s worker" in section 11 |
+
 ## 11. Entry security: authentication, signed approvals, the writes switch, the audit log
 
 Shared by every agent kind (`src/common/a2a_server`). This section is the
@@ -573,7 +591,7 @@ What each control is for:
 | Lockout after failed logins | `AGENT_AUTH_MAX_FAILURES` | Guessing keys |
 | Signed request tokens | `AGENT_AUTH_MODE=jwt` (or `api_key_or_jwt`) | A leaked credential being usable: a token is good for minutes, for this agent, once |
 | **Signed approvals** | `AGENT_APPROVAL_PUBLIC_KEYS[_FILE]` | **A caller approving its own proposal.** Without it, whoever can call the agent can confirm any pending action whose id it knows |
-| Writes switch | `AGENT_WRITES_ENABLED`, `AGENT_WRITES_SWITCH_FILE` | Every confirmation, while an operator has it off. Each kind changes something only on a confirmation (oncall's `publish_pr`, Jenkins' `execute_action`, k8s' `apply_approved_change`), so that is every change |
+| Writes switch | `AGENT_WRITES_ENABLED`, `AGENT_WRITES_SWITCH_FILE` | Every confirmation, while an operator has it off, and nothing else. The `k8s` kind changes its cluster only on a confirmation (`apply_approved_change`), so for that kind it is every change |
 | Audit log | `AGENT_AUDIT_LOG` | Not knowing who asked for and who approved a change |
 
 ### Settings
@@ -589,14 +607,14 @@ All are environment variables of the API process (the worker reads none of them)
 | `AGENT_TRUSTED_PROXY_CIDRS` | empty | Proxies whose `X-Forwarded-For` is believed, comma-separated CIDRs (the ingress controller's pod or node range). Empty: the header is ignored and the client address is the TCP peer |
 | `AGENT_AUTH_MAX_FAILURES` | `0` (off) | Failed authentications from one client address within the window before that address is locked out |
 | `AGENT_AUTH_FAILURE_WINDOW_SECONDS` | `60` | The window |
-| `AGENT_AUTH_LOCKOUT_SECONDS` | `300` | How long a lockout lasts. During it every request from the address gets `429` with `Retry-After`, a valid credential included |
+| `AGENT_AUTH_LOCKOUT_SECONDS` | `300` | How long a lockout lasts. During it every request from the address gets `429` with `Retry-After`, a valid credential included. With the lockout on, this and the window must be positive numbers or the process does not start |
 | `AGENT_JWT_PUBLIC_KEYS` | empty | Public keys request tokens are verified with: one or more PEM blocks (newlines may be written as `\n`), or a JWKS document |
 | `AGENT_JWT_PUBLIC_KEYS_FILE` | empty | The same from a file (PEM blocks or a JWKS). Re-read when it changes |
 | `AGENT_JWT_ISSUERS` | empty | Accepted `iss` values, comma-separated. Required in a JWT mode |
 | `AGENT_JWT_AUDIENCE` | empty = `AGENT_PUBLIC_URL` | The `aud` a token must name |
 | `AGENT_JWT_ALGORITHMS` | `EdDSA` | `EdDSA` (Ed25519). Add `ES256` to accept P-256 keys too. Nothing else is supported |
 | `AGENT_JWT_MAX_LIFETIME_SECONDS` | `300` | The longest `exp - iat` accepted |
-| `AGENT_TOKEN_CLOCK_SKEW_SECONDS` | `30` | Clock difference allowed, for request and approval tokens |
+| `AGENT_TOKEN_CLOCK_SKEW_SECONDS` | `30` | Clock difference allowed, for request and approval tokens. From 0 to 300; outside that range the process does not start while JWTs or approval tokens are verified |
 | `AGENT_APPROVAL_PUBLIC_KEYS` | empty | Public keys (Ed25519) approval tokens are verified with. **Setting this or the file makes every confirmation need an approval token** |
 | `AGENT_APPROVAL_PUBLIC_KEYS_FILE` | empty | The same from a file. Re-read when it changes |
 | `AGENT_APPROVAL_MAX_LIFETIME_SECONDS` | `300` | The longest `exp - iat` accepted for an approval token |
@@ -609,7 +627,9 @@ A control that is turned on but cannot work stops the process at start-up
 instead of running open or refusing every request: a JWT mode with no key or
 no issuer, a key that cannot be parsed, a private key where a public one
 belongs, approval settings that yield no key, an approval key that is also a
-request key. Two defaults are refused as well once any setting in this table
+request key, a clock skew outside 0 to 300 s while JWTs or approval tokens are
+verified, and a lockout (`AGENT_AUTH_MAX_FAILURES` above 0) whose window or
+lockout length is not a positive number. Two defaults are refused as well once any setting in this table
 is set: the built-in `change-me-dev-key` still being an accepted key (leave
 `AGENT_API_KEYS` unset and it is), and, in a JWT mode, an audience equal to
 the built-in `http://localhost:8000` (set `AGENT_JWT_AUDIENCE` or
@@ -667,7 +687,15 @@ A confirmation that arrives **while the task is already running** (a repeat
 sent to another API process, or after a restart) is a duplicate: nothing is
 started, the task is not failed, and the answer is the task as it is, so the
 result of the run in flight is still published on it (audit outcome
-`duplicate_confirmation`).
+`duplicate_confirmation`). The exception is a confirmation recorded as used
+whose run was never started (the API stopped between writing the record and
+starting the workflow): when the record is more than 60 s old and the latest
+run of the task's workflow is still the one that made the proposal, the repeat
+ends the task `TASK_STATE_FAILED` with "This confirmation was recorded as
+used, but the change it confirmed was never started, so nothing was changed.
+Ask again ..." (audit outcome `confirmation_not_started`). The task
+reconciler makes the same check for every unfinished task when the API
+starts.
 
 A message with no data part is answered with an invalid-params error (HTTP
 400 on REST, `-32602` on JSON-RPC) and touches no task.
@@ -694,7 +722,7 @@ is authenticated, one when the executor has read it and decided.
 |---|---|---|
 | `time` | both | UTC, ISO 8601 |
 | `phase` | both | `request` or `task` |
-| `outcome` | both | `request`: `accepted`, `auth_failed`, `rate_limited`. `task`: `accepted`, `writes_disabled`, `approval_invalid`, `approval_not_recorded`, `pending_action_not_found` |
+| `outcome` | both | `request`: `accepted`, `auth_failed`, `rate_limited`. `task`: `accepted`, `writes_disabled`, `approval_invalid`, `approval_not_recorded`, `pending_action_not_found`, `already_confirmed`, `duplicate_confirmation`, `confirmation_not_started` |
 | `reason` | failures | A fixed code: `invalid_api_key`, `missing_credentials`, `jwt_expired`, `jwt_wrong_audience`, `jwt_replayed`, `wrong_digest`, `already_confirmed`, `disabled_by_switch_file`, ... |
 | `caller` | both | The API key's id or the token's `sub`; `anonymous` when authentication failed |
 | `auth_method` | both | `api_key`, `jwt`, or `none` |

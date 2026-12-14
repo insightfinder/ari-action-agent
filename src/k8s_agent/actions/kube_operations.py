@@ -47,6 +47,7 @@ else is drift, whether the result is in place, a check of the result). `propose`
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -55,7 +56,7 @@ from common.capabilities_base import StepContext, StepRefused
 from common.llm_json import extract
 
 from ..stepkit import approval_of, finish, options, refusal, untrusted_block
-from ..tools import operations, rollout, sealing
+from ..tools import operations, quantities, rollout, sealing
 from ..tools.client import MASK_PREFIX, clean_value
 from ..tools.redact import REDACTED, bounded
 from .base import ActionSpec
@@ -252,21 +253,51 @@ async def _rate_rbac(ctx: StepContext, checked: dict) -> None:
     for i, op in enumerate(checked["operations"]):
         if not operations.is_rbac_write(op):
             continue
-        current = None
+        current, rated = None, op
         if op["verb"] == "patch":
             answer = await ctx.tool("kube_read")({"verb": "get", "kind": op["kind"], "apiVersion": f"{operations.RBAC_GROUP}/v1",
                                                   "namespace": op.get("namespace"), "name": op.get("name")})
             current = answer.get("object") if "error" not in answer else None
-        found = operations.rbac_write_risks(op, current)
+            if "error" in answer and "HTTP 404" in str(answer["error"]) and op.get("patch_type") == "apply" and isinstance(op.get("body"), dict):
+                # A server-side apply of an object that does not exist creates it: what it grants is its body.
+                rated = {**op, "verb": "create"}
+        found = operations.rbac_write_risks(rated, current)
         if found is None:
             found = [{"level": "high", "message": "what it grants once applied could not be read, so it is not rated beyond its kind."}]
-        what = operations.label(op)
-        for item in found:
-            checked["risks"].append({"level": item["level"], "message": f"{what}: {item['message']}"})
-            checked["risk_tier"] = operations.raise_tier(checked["risk_tier"], item["level"])
-            for shown in checked.get("operations_display") or []:
-                if shown.get("index") == i:
-                    shown["risk_tier"] = operations.raise_tier(shown.get("risk_tier") or "low", item["level"])
+        _add_risks(checked, i, operations.label(op), found)
+
+
+async def _rate_certificate_approvals(ctx: StepContext, checked: dict) -> None:
+    """Adds to `checked` what each generic approval of a CertificateSigningRequest lets its holder do, rated by the
+    `certificate_approve` action's own rules (a client certificate for a cluster administrator or a system identity
+    is `critical`). A request whose subject cannot be read is `critical`: what it would sign in as is not known."""
+    approvals = [(i, op) for i, op in enumerate(checked["operations"]) if operations.approves_certificate(op)]
+    if not approvals:
+        return
+    from . import REGISTRY
+
+    spec = REGISTRY["certificate_approve"]
+    found = await ctx.tool("inspect_objects")({"kind": "CertificateSigningRequest", "apiVersion": "certificates.k8s.io/v1",
+                                               "names": sorted({op["name"] for _, op in approvals})})
+    objects = {o.get("name"): o for o in found.get("objects") or [] if isinstance(o, dict)}
+    admins = await spec.privileged_bindings(ctx)
+    for i, op in approvals:
+        obj = objects.get(op["name"])
+        if obj is None:
+            found_risks = [{"level": "critical", "message": "the request could not be read, so the identity its certificate would sign in as is not known."}]
+        else:
+            found_risks = spec.subject_risks(op["name"], obj.get("facts") or {}, admins)
+        _add_risks(checked, i, operations.label(op), found_risks)
+
+
+def _add_risks(checked: dict, index: int, what: str, found: list[dict]) -> None:
+    """Each of `found` as a risk of operation `index`: the operation's and the proposal's tiers rise to it."""
+    for item in found:
+        checked["risks"].append({"level": item["level"], "message": f"{what}: {item['message']}"})
+        checked["risk_tier"] = operations.raise_tier(checked["risk_tier"], item["level"])
+        for shown in checked.get("operations_display") or []:
+            if shown.get("index") == index:
+                shown["risk_tier"] = operations.raise_tier(shown.get("risk_tier") or "low", item["level"])
 
 
 def sealed_fields(checked: dict, snapshot: dict | None = None, check: dict | None = None) -> tuple[dict | None, dict | None]:
@@ -308,6 +339,7 @@ async def propose(ctx: StepContext, target: dict, candidates: list) -> dict:
     plan, refused = await dry_run(ctx, asked)
     if refused:
         return refused
+    await _rate_certificate_approvals(ctx, plan)
     seal, refused = sealed_fields(plan)
     if refused:
         return refused
@@ -450,6 +482,12 @@ def _now(observed: dict) -> dict:
     return {k: v for k, v in observed.items() if k in ("exists", "uid", "generation", "deleting", "count")}
 
 
+# What the API server sets in an object's metadata itself: a body's value there (`creationTimestamp: null` from a
+# manifest) is not what the object holds afterwards, and is not compared.
+_SERVER_SET_META = ("uid", "resourceVersion", "managedFields", "generateName", "creationTimestamp", "generation", "selfLink",
+                    "deletionTimestamp", "deletionGracePeriodSeconds")
+
+
 def _differs(expected, actual, path: str, out: list[str]) -> None:
     """Paths where the live object does not hold what the approved body set. A value that cannot be compared
     (a `$secretRef`, anything the live read masks or scrubs) is skipped, not counted."""
@@ -462,7 +500,7 @@ def _differs(expected, actual, path: str, out: list[str]) -> None:
             out.append(path or "(the object)")
             return
         for key, value in expected.items():
-            if key.startswith("$") or (not path and key in ("status", "stringData", "apiVersion", "kind")) or (path == "metadata" and key in ("uid", "resourceVersion", "managedFields", "generateName")):
+            if key.startswith("$") or (not path and key in ("status", "stringData", "apiVersion", "kind")) or (path == "metadata" and key in _SERVER_SET_META):
                 continue
             if value is None:
                 if actual.get(key) is not None:
@@ -486,8 +524,37 @@ def _differs(expected, actual, path: str, out: list[str]) -> None:
     if isinstance(actual, str) and (MASK_PREFIX in actual or REDACTED in actual):
         return
     shown = clean_value(expected)
-    if shown != actual and str(shown) != str(actual):
+    if shown != actual and str(shown) != str(actual) and not (_holds_quantity(path) and _same_quantity(shown, actual)):
         out.append(path)
+
+
+# The maps whose values are Kubernetes quantities (a container's or a claim's resources, a quota, a node's capacity, a
+# LimitRange item, a pod's overhead), and the single fields that are one (an emptyDir's size, an HPA metric's target).
+_QUANTITY_MAPS = ("requests", "limits", "hard", "used", "capacity", "allocatable", "overhead", "podFixed",
+                  "max", "min", "default", "defaultRequest", "maxLimitRequestRatio")
+_QUANTITY_FIELDS = ("sizeLimit", "averageValue")
+# Where no quantity lives, whatever the key: an object's metadata (labels, annotations) and a ConfigMap's or Secret's data.
+_LITERAL_ROOTS = ("metadata", "data", "binaryData", "stringData")
+
+
+def _holds_quantity(path: str) -> bool:
+    """Whether the field at `path` (as `_differs` writes it) holds a Kubernetes quantity, which the API server may
+    store written another way."""
+    keys = [k for k in re.sub(r"\[[^\]]*\]", "", path).split(".") if k]
+    if len(keys) < 2 or keys[0] in _LITERAL_ROOTS:
+        return False
+    return keys[-2] in _QUANTITY_MAPS or keys[-1] in _QUANTITY_FIELDS or (keys[-2] == "target" and keys[-1] == "value")
+
+
+def _same_quantity(expected, actual) -> bool:
+    """Whether two values are the same Kubernetes quantity written differently: the API server stores `0.5` CPU as
+    `500m` and `1024Mi` as `1Gi`."""
+    if isinstance(expected, bool) or isinstance(actual, bool) or not all(isinstance(v, (str, int, float)) for v in (expected, actual)):
+        return False
+    try:
+        return quantities.parse_quantity(expected) == quantities.parse_quantity(actual)
+    except ValueError:
+        return False
 
 
 def _check(op: dict, was: dict, now: dict) -> dict:
@@ -704,6 +771,16 @@ async def apply(ctx: StepContext, proposal: dict, too_old, spec=None) -> dict:
         ) from None
     fields_only = bool(spec is not None and spec.generation_free and not retried)
     drift = _drift(ops, snapshot, observed, strict=retried, fields_only=fields_only) + (spec.sealed_drift(ops, snapshot, observed) if spec is not None else [])
+    if spec is not None:
+        try:
+            drift += await spec.approval_drift(ctx, payload, observed)
+        except Exception as exc:  # noqa: BLE001 — nothing was sent by this attempt
+            if retried:
+                return _unknown(ctx, proposal, payload, observed, f"An earlier attempt of this step was cut off, and what this change depends on could not be read again ({type(exc).__name__}: {exc}). Nothing was sent again.", spec)
+            raise StepRefused(
+                f"apply_approved_change: what this change depends on could not be read again before it was sent ({type(exc).__name__}: {exc}). "
+                "Nothing was changed. Ask again."
+            ) from None
     # Whether the cluster shows the operations applied: True, False, or None when the action cannot tell.
     placed = spec.in_place(ops, observed) if spec is not None else None
     if retried and placed:

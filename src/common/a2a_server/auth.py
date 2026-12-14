@@ -27,6 +27,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import threading
 import time
 from collections import OrderedDict, deque
@@ -182,6 +183,13 @@ class FailureLimiter:
     In memory, so each API replica counts on its own. `max_failures` 0 turns it off."""
 
     def __init__(self, max_failures: int, window_seconds: float, lockout_seconds: float, max_clients: int = 50_000):
+        if max_failures > 0 and not all(
+            math.isfinite(value) and value > 0 for value in (window_seconds, lockout_seconds)
+        ):
+            raise KeyConfigError(
+                "AGENT_AUTH_FAILURE_WINDOW_SECONDS and AGENT_AUTH_LOCKOUT_SECONDS must be positive numbers when "
+                "AGENT_AUTH_MAX_FAILURES is set"
+            )
         self.max_failures = max_failures
         self.window = window_seconds
         self.lockout = lockout_seconds
@@ -215,7 +223,7 @@ class FailureLimiter:
             recent = self._failures.setdefault(client_ip, deque())
             recent.append(now)
             self._failures.move_to_end(client_ip)
-            while recent[0] <= now - self.window:
+            while recent and recent[0] <= now - self.window:
                 recent.popleft()
             locked = len(recent) >= self.max_failures
             if locked:
@@ -233,7 +241,7 @@ class FailureLimiter:
         addresses."""
         for table, expired in (
             (self._locked, lambda until: until <= now),
-            (self._failures, lambda times: times[-1] <= now - self.window),
+            (self._failures, lambda times: not times or times[-1] <= now - self.window),
         ):
             while table:
                 address, oldest = next(iter(table.items()))

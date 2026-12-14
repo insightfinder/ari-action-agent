@@ -78,7 +78,11 @@ class Expose(PlannedAction):
 
         asked = params.get("ports") or []
         ports = []
-        for item in asked if isinstance(asked, list) else []:
+        if not isinstance(asked, list):
+            raise Refuse("The ports were not understood.")
+        for item in asked:
+            if not isinstance(item, dict):
+                raise Refuse("A port was not understood: each is a port with an optional target port and protocol.")
             port = extracted_int(item.get("port"))
             if port is None or not 0 < port < 65536 or not stated(prompt, str(port)):
                 raise Refuse(f"The request does not state the port {item.get('port')} as written.")

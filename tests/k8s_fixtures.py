@@ -927,7 +927,7 @@ class FakeClient:
             return {"json": await self.server_version(), "truncated": False}
         return {"text": client.clean_text(f"# metrics\napiserver_requests 1\ntoken={CANARY}\n", log=False), "truncated": False}
 
-    async def pod_secret_values(self, namespace, pod):
+    async def pod_secret_values(self, namespace, pod, namespace_secrets=None, spec=None):
         from k8s_agent.tools import client
 
         obj = self._find("Pod", pod, namespace)
@@ -941,7 +941,33 @@ class FakeClient:
         if obj is None:
             # A pod that is gone could have read any Secret of its namespace: all of them must be readable.
             complete = not any(s["metadata"].get("namespace") == namespace and s["metadata"]["name"] in self.unreadable_secrets for s in self.objects.get("Secret", []))
-        return list(dict.fromkeys(values + await self.namespace_secret_values(namespace))), complete
+        others = list(namespace_secrets[0]) if namespace_secrets is not None else await self.namespace_secret_values(namespace)
+        return list(dict.fromkeys(values + others)), complete
+
+    async def node_pod_secret_values(self, node):
+        values, complete = [], True
+        for pod in self.objects.get("Pod", []):
+            if (pod.get("spec") or {}).get("nodeName") == node:
+                found, ok = await self.pod_secret_values(pod["metadata"].get("namespace"), pod["metadata"]["name"])
+                values, complete = values + found, complete and ok
+        return list(dict.fromkeys(values)), complete
+
+    async def namespace_secrets(self, namespace):
+        self.namespace_secret_reads = getattr(self, "namespace_secret_reads", 0) + 1
+        readable = not any(s["metadata"].get("namespace") == namespace and s["metadata"]["name"] in self.unreadable_secrets for s in self.objects.get("Secret", []))
+        return await self.namespace_secret_values(namespace), readable
+
+    async def list_metadata(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=5000):
+        from k8s_agent.tools import client
+
+        items = await self.list(_kind_name(kind), namespace, label_selector, field_selector, max_items=10**6)
+        out = client.Listing({"metadata": client.identity_metadata(o)} for o in items[:max_items])
+        out.incomplete = len(items) > max_items
+        return out
+
+    async def count(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=5000):
+        items = await self.list_clean(kind, namespace, label_selector, field_selector, max_items)
+        return len(items), not items.incomplete
 
     async def namespace_secret_values(self, namespace):
         from k8s_agent.tools import client

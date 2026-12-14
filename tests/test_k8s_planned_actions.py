@@ -472,7 +472,8 @@ async def test_removing_a_taint_and_the_refusals(cluster):
         ("taint node node-a dedicated=gpu", [{"key": "dedicated", "value": "gpu", "effect": None}], ["does not say the effect"]),
         ("taint node node-a dedicated=gpu:NoSchedule", [{"key": "dedicated", "value": "gpu", "effect": "NoExecute"}], ["does not state the effect NoExecute"]),
         ("taint node node-a dedicated=gpu:NoSchedule", [{"key": "dedicated", "value": "cpu", "effect": "NoSchedule"}], ["does not state the taint dedicated=cpu"]),
-        ("taint node node-a dedicated-", [{"key": "dedicated", "remove": True}], ["already has", "nothing to change"]),
+        ("taint node node-a dedicated-", [{"key": "dedicated", "remove": True}], ["has no taint dedicated to remove", "nothing to change"]),
+        ("add taint a=b:NoSchedule to node node-a and delete pod x", [{"key": "a", "remove": True}], ["does not ask for the taint a to be removed"]),
         ("taint node node-a x=y:Sometimes", [{"key": "x", "value": "y", "effect": "Sometimes"}], ["is not a taint effect"]),
     ):
         result, _ = await _propose(prompt, _answer("taint", kind="node", name="node-a", taints=taints))
@@ -489,6 +490,32 @@ async def test_a_taint_changed_after_the_proposal_refuses_the_apply(cluster):
     with pytest.raises(StepRefused, match="cluster changed after this proposal"):
         await _apply(pa)
     assert _obj(cluster, "Node", "node-a")["spec"]["taints"] == [{"key": "other", "effect": "NoSchedule"}]
+
+
+@pytest.mark.asyncio
+async def test_a_no_execute_taint_reports_pods_that_tolerate_it_only_for_a_time(cluster):
+    for pod in cluster.objects["Pod"]:
+        pod["spec"]["tolerations"] = [{"key": "maintenance", "operator": "Exists", "effect": "NoExecute"}]
+    cluster.objects["Pod"].append(_pod("slow-1", {"app": "s"}, tolerations=[{"key": "maintenance", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 30}]))
+    pa = await _proposed("taint node node-a maintenance=true:NoExecute",
+                         _answer("taint", kind="node", name="node-a", taints=[{"key": "maintenance", "value": "true", "effect": "NoExecute"}]))
+    risk = next(r for r in pa["risks"] if "evicts" in r["message"])
+    assert risk["level"] == "high" and "slow-1" in risk["message"] and "tolerationSeconds" in risk["message"] and "30s" in risk["message"]
+    assert pa["reversible"] is False and pa["check"]["evicts"] == [{"namespace": "shop", "name": "slow-1", "after_seconds": 30}]
+    assert not any("tolerates the NoExecute taint for good" in r["message"] for r in pa["risks"])
+
+
+def test_the_eviction_delay_follows_the_taint_manager():
+    from k8s_agent.actions.taint import eviction_delay
+
+    taints = [{"key": "k", "effect": "NoExecute"}, {"key": "j", "effect": "NoExecute"}]
+    pod = lambda *t: {"spec": {"tolerations": list(t)}}  # noqa: E731
+    both = [{"key": "k", "operator": "Exists", "tolerationSeconds": 300}, {"key": "j", "operator": "Exists", "tolerationSeconds": 60}]
+    assert eviction_delay(pod(*both), taints) == 60
+    assert eviction_delay(pod(both[0]), taints) == 0
+    assert eviction_delay(pod({"operator": "Exists"}), taints) is None
+    assert eviction_delay(pod(), taints) == 0
+    assert eviction_delay(pod({"key": "k", "operator": "Exists", "tolerationSeconds": -5}, {"key": "j", "operator": "Exists"}), taints) == 0
 
 
 def test_tolerations_match_as_the_scheduler_matches_them():
@@ -814,6 +841,40 @@ async def test_scale_a_replicaset_through_its_scale_subresource(cluster):
 
 
 @pytest.mark.asyncio
+async def test_a_sealed_scale_is_refused_at_approval_when_an_autoscaler_now_scales_the_object(cluster):
+    cluster.objects["ReplicaSet"].append(_kinded("ReplicaSet", {"metadata": {"name": "standalone", "namespace": "shop", "uid": "uid-rs-standalone"},
+                                                                "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "s"}}}, "status": {"replicas": 1}}, "apps/v1"))
+    pa = await _proposed("scale replicaset standalone to 3 in namespace shop",
+                         _answer("scale", kind="replicaset", namespace="shop", name="standalone", replicas=3, replicas_quote="to 3"))
+    # An HPA made between the proposal and the approval would undo the change: refused like drift, nothing sent.
+    hpa = fx.hpa("standalone-hpa", "standalone")
+    hpa["spec"]["scaleTargetRef"] = {"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "standalone"}
+    cluster.objects["HorizontalPodAutoscaler"] = [hpa]
+    cluster.patches.clear()
+    with pytest.raises(StepRefused, match="HorizontalPodAutoscaler standalone-hpa now scales ReplicaSet shop/standalone.*Nothing was changed"):
+        await _apply(pa)
+    assert not [p for p in cluster.patches if not p.get("dry_run")] and _obj(cluster, "ReplicaSet", "standalone")["spec"]["replicas"] == 1
+
+
+@pytest.mark.asyncio
+async def test_an_approval_time_check_that_cannot_run_changes_nothing(cluster, monkeypatch):
+    from k8s_agent import actions
+
+    cluster.objects["ReplicaSet"].append(_kinded("ReplicaSet", {"metadata": {"name": "standalone", "namespace": "shop", "uid": "uid-rs-standalone"},
+                                                                "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "s"}}}, "status": {"replicas": 1}}, "apps/v1"))
+    pa = await _proposed("scale replicaset standalone to 3 in namespace shop",
+                         _answer("scale", kind="replicaset", namespace="shop", name="standalone", replicas=3, replicas_quote="to 3"))
+
+    async def broken(self, ctx, sealed, observed):
+        raise RuntimeError("autoscalers could not be listed")
+
+    monkeypatch.setattr(type(actions.REGISTRY["scale"]), "approval_drift", broken)
+    with pytest.raises(StepRefused, match="could not be read again before it was sent.*Nothing was changed"):
+        await _apply(pa)
+    assert _obj(cluster, "ReplicaSet", "standalone")["spec"]["replicas"] == 1
+
+
+@pytest.mark.asyncio
 async def test_scale_of_any_kind_refusals_and_the_typed_kinds_go_their_own_way(cluster):
     cluster.objects["ReplicaSet"].append(_kinded("ReplicaSet", {"metadata": {"name": "solo", "namespace": "shop", "uid": "uid-rs-solo"},
                                                                 "spec": {"replicas": 3, "selector": {"matchLabels": {"app": "solo"}}}, "status": {"replicas": 3}}, "apps/v1"))
@@ -924,6 +985,7 @@ async def test_run_creates_one_pod_and_waits_for_it_to_run(cluster):
                                  env=[{"name": "MODE", "value": "test"}]))
     assert pa["action"] == "run" and pa["target"] == {"kind": "Pod", "namespace": "shop", "name": "tmp"}
     _guardrail(pa, ["create:Pod"], ("Pod", "shop", "tmp"))
+    assert pa["reversible"] is False
     assert any("has no controller" in r["message"] for r in pa["risks"])
     done = await _apply(pa)
     assert done["status"] == "succeeded" and done["verification"]["check"]["phase"] == "Running"
@@ -972,11 +1034,37 @@ async def test_debug_adds_an_ephemeral_container_that_shares_a_containers_proces
 
 
 @pytest.mark.asyncio
+async def test_an_ephemeral_container_in_a_pod_that_shares_its_processes_touches_secrets_without_a_target(cluster):
+    _pods_start(cluster)
+    plain = await _proposed("kubectl debug pod checkout-1 -n shop --image=busybox:1.36",
+                            _answer("debug", kind="pod", namespace="shop", name="checkout-1", mode="ephemeral", image="busybox:1.36"))
+    assert plain["touches_secrets"] is False
+    _obj(cluster, "Pod", "checkout-1")["spec"]["shareProcessNamespace"] = True
+    shared = await _proposed("kubectl debug pod checkout-1 -n shop --image=busybox:1.36",
+                             _answer("debug", kind="pod", namespace="shop", name="checkout-1", mode="ephemeral", image="busybox:1.36"))
+    assert shared["touches_secrets"] is True and any("share one process namespace" in r["message"] for r in shared["risks"])
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_model_answer_is_a_refusal_not_a_crash(cluster):
+    for prompt, action, params, words in (
+        ("expose deployment checkout in namespace shop on port 80", "expose", {"kind": "deployment", "name": "checkout", "namespace": "shop", "ports": [80]}, ["port was not understood"]),
+        ("expose deployment checkout in namespace shop on port 80", "expose", {"kind": "deployment", "name": "checkout", "namespace": "shop", "ports": "80"}, ["ports were not understood"]),
+        ("kubectl run tmp -n shop --image=busybox:1.36", "run", {"namespace": "shop", "name": "tmp", "image": "busybox:1.36", "labels": [5]}, ["label was not understood"]),
+        ("kubectl run tmp -n shop --image=busybox:1.36", "run", {"namespace": "shop", "name": "tmp", "image": "busybox:1.36", "labels": "a=b"}, ["not understood"]),
+        ("kubectl run tmp -n shop --image=busybox:1.36", "run", {"namespace": "shop", "name": "tmp", "image": "busybox:1.36", "env": 5}, ["not understood"]),
+    ):
+        result, _ = await _propose(prompt, _answer(action, **params))
+        _refused(result, *words)
+    assert not cluster.creates
+
+
+@pytest.mark.asyncio
 async def test_debug_a_node_is_critical_and_mounts_the_host(cluster):
     _pods_start(cluster)
     pa = await _proposed("debug node node-a with image busybox:1.36 in namespace shop",
                          _answer("debug", kind="node", name="node-a", namespace="shop", mode="node", image="busybox:1.36"))
-    assert pa["risk_tier"] == "critical" and pa["target"] == {"kind": "Node", "namespace": None, "name": "node-a"}
+    assert pa["risk_tier"] == "critical" and pa["target"] == {"kind": "Node", "namespace": None, "name": "node-a"} and pa["reversible"] is False
     _guardrail(pa, ["create:Pod"], ("Pod", "shop", pa["after"]["pod"]))
     assert (await _apply(pa))["status"] == "succeeded"
     pod = _obj(cluster, "Pod", pa["after"]["pod"])
@@ -992,6 +1080,7 @@ async def test_debug_a_copy_of_a_pod_and_a_copy_that_would_hide_a_credential_is_
     pa = await _proposed("kubectl debug pod plain-1 -n shop --copy-to=plain-1-debug --image=busybox:1.36",
                          _answer("debug", kind="pod", namespace="shop", name="plain-1", mode="copy", image="busybox:1.36", copy_name="plain-1-debug"))
     _guardrail(pa, ["create:Pod"], ("Pod", "shop", "plain-1-debug"))
+    assert pa["reversible"] is False
     assert (await _apply(pa))["status"] == "succeeded"
     copy_ = _obj(cluster, "Pod", "plain-1-debug")
     assert "nodeName" not in copy_["spec"] and not copy_["metadata"].get("labels") and [c["name"] for c in copy_["spec"]["containers"]] == ["app", "debugger"]
@@ -1241,3 +1330,89 @@ async def test_set_subjects_rbac_reason_is_shown_once(cluster):
     pa = await _proposed("add group devs to clusterrolebinding admins",
                          _answer("set_subject", kind="clusterrolebinding", name="admins", subjects=[{"kind": "Group", "name": "devs"}]))
     assert pa["risk_tier"] == "critical" and sum("It binds cluster-admin" in r["message"] for r in pa["risks"]) == 1, pa["risks"]
+
+
+
+# ---------------------------------------------------------------- scale and autoscale under another controller
+
+
+@pytest.mark.parametrize("scaler", ["hpa", "keda"])
+@pytest.mark.asyncio
+async def test_a_sealed_scale_under_an_autoscaler_is_refused_naming_it(cluster, scaler):
+    # The autoscaler would set its own count back within seconds: the change would be silently undone.
+    cluster.objects["ReplicaSet"].append(_kinded("ReplicaSet", {"metadata": {"name": "standalone", "namespace": "shop", "uid": "uid-rs-standalone"},
+                                                                "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "s"}}}, "status": {"replicas": 1}}, "apps/v1"))
+    ref = {"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "standalone"}
+    if scaler == "hpa":
+        cluster.objects["HorizontalPodAutoscaler"] = [_kinded("HorizontalPodAutoscaler", {
+            "metadata": {"name": "standalone-hpa", "namespace": "shop", "uid": "uid-hpa"},
+            "spec": {"scaleTargetRef": ref, "minReplicas": 1, "maxReplicas": 2}}, "autoscaling/v2")]
+        expected = {"kind": "HorizontalPodAutoscaler", "name": "standalone-hpa", "min": 1, "max": 2}
+    else:
+        cluster.objects["ScaledObject"] = [_kinded("ScaledObject", {
+            "metadata": {"name": "standalone-so", "namespace": "shop", "uid": "uid-so"},
+            "spec": {"scaleTargetRef": ref, "maxReplicaCount": 4}}, "keda.sh/v1alpha1")]
+        expected = {"kind": "ScaledObject", "name": "standalone-so", "min": 0, "max": 4}
+    result, _ = await _propose("scale replicaset standalone to 3 in namespace shop",
+                               _answer("scale", kind="replicaset", namespace="shop", name="standalone", replicas=3, replicas_quote="to 3"))
+    _refused(result, "overwritten by the autoscaler", "min and/or max")
+    assert result["refusal"]["autoscaler"] == expected
+    assert not cluster.patches
+
+
+@pytest.mark.asyncio
+async def test_a_sealed_scale_is_not_refused_for_an_autoscaler_of_another_object(cluster):
+    cluster.objects["ReplicaSet"].append(_kinded("ReplicaSet", {"metadata": {"name": "standalone", "namespace": "shop", "uid": "uid-rs-standalone"},
+                                                                "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "s"}}}, "status": {"replicas": 1}}, "apps/v1"))
+    cluster.objects["HorizontalPodAutoscaler"] = [_kinded("HorizontalPodAutoscaler", {
+        "metadata": {"name": "other", "namespace": "shop", "uid": "uid-hpa"},
+        # The same kind and name in another API group is another object.
+        "spec": {"scaleTargetRef": {"apiVersion": "example.io/v1", "kind": "ReplicaSet", "name": "standalone"}, "maxReplicas": 2}}, "autoscaling/v2")]
+    pa = await _proposed("scale replicaset standalone to 3 in namespace shop",
+                         _answer("scale", kind="replicaset", namespace="shop", name="standalone", replicas=3, replicas_quote="to 3"))
+    assert pa["after"] == {"replicas": 3}
+
+
+@pytest.mark.asyncio
+async def test_autoscale_of_an_object_its_controller_scales_is_refused(cluster):
+    # An HPA on a Deployment's ReplicaSet and the Deployment controller would undo each other's replica count.
+    rs = _obj(cluster, "ReplicaSet", RS)
+    for container in rs["spec"]["template"]["spec"]["containers"]:
+        container.setdefault("resources", {}).setdefault("requests", {})["cpu"] = "100m"
+    result, _ = await _propose(f"kubectl autoscale replicaset {RS} -n shop --max=5",
+                               _answer("autoscale", kind="replicaset", namespace="shop", name=RS, max=5, max_quote="--max=5"))
+    _refused(result, "Deployment checkout controls", "autoscale the Deployment instead")
+    assert not cluster.creates
+
+
+# ---------------------------------------------------------------- set_env switching between a literal and a reference
+
+
+@pytest.mark.asyncio
+async def test_set_env_from_a_secret_over_a_literal_removes_the_literal(cluster):
+    # Env items merge by name: the literal is set to null in the patch, or the item would hold both forms (invalid).
+    pa = await _proposed("set env DB_PASSWORD from secret db-creds key password on deployment checkout",
+                         _flat("set_env", env=[{"name": "DB_PASSWORD", "secret": "db-creds", "key": "password"}]), results=CHECKOUT)
+    # Shown under a key that reads as a credential, the text is redacted; the patch below is what runs.
+    assert list(pa["after"]["env"]) == ["app.DB_PASSWORD"]
+    _no_canary(pa)
+    done = await _apply(pa)
+    assert done["status"] == "succeeded"
+    sent = [p for p in cluster.patches if not p["dry_run"]][-1]
+    [entry] = sent["body"]["spec"]["template"]["spec"]["containers"][0]["env"]
+    assert entry == {"name": "DB_PASSWORD", "valueFrom": {"secretKeyRef": {"name": "db-creds", "key": "password"}}, "value": None}
+    assert _env(cluster)["DB_PASSWORD"].get("value") is None
+    _no_canary(done)
+
+
+@pytest.mark.asyncio
+async def test_set_env_literal_over_a_reference_removes_the_reference(cluster):
+    dep = next(o for o in cluster.objects["Deployment"] if o["metadata"]["name"] == "checkout")
+    dep["spec"]["template"]["spec"]["containers"][0]["env"].append({"name": "DB_HOST", "valueFrom": {"configMapKeyRef": {"name": "db", "key": "host"}}})
+    pa = await _proposed("set env DB_HOST=db.shop on deployment checkout", _flat("set_env", env=[{"name": "DB_HOST", "value": "db.shop"}]), results=CHECKOUT)
+    assert pa["before"] == {"env": {"app.DB_HOST": "from ConfigMap db key host"}} and pa["after"] == {"env": {"app.DB_HOST": "db.shop"}}
+    assert (await _apply(pa))["status"] == "succeeded"
+    sent = [p for p in cluster.patches if not p["dry_run"]][-1]
+    assert sent["body"]["spec"]["template"]["spec"]["containers"][0]["env"] == [{"name": "DB_HOST", "value": "db.shop", "valueFrom": None}]
+    assert _env(cluster)["DB_HOST"].get("valueFrom") is None
+

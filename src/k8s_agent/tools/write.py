@@ -28,7 +28,18 @@ from .. import actions
 from ..actions.base import Operation
 from . import discovery, operations
 from ..stepkit import untrusted_block
-from .client import PATCH_JSON, PATCH_MERGE, PATCH_STRATEGIC, api_status, get_client, safe_error, scrub_literals, without_fingerprints
+from .client import (
+    PATCH_JSON,
+    PATCH_MERGE,
+    PATCH_STRATEGIC,
+    api_status,
+    get_client,
+    kubelet_lists_pods,
+    kubelet_pod,
+    safe_error,
+    scrub_literals,
+    without_fingerprints,
+)
 
 ACTIONS = actions.ACTIONS
 _PATCH_TYPES = {"merge": PATCH_MERGE, "strategic": PATCH_STRATEGIC, "json": PATCH_JSON}
@@ -182,7 +193,7 @@ async def dry_run_operations(requested: list) -> dict:
         copied = operations.ref_facts(op, me)
         if copied["exposes"]:
             facts = {**facts, "risk_tier": operations.raise_tier(facts["risk_tier"], "high"), "reversible": False}
-        template = operations.template_facts(op)
+        template = operations.template_facts(op, before)
         if template["reasons"]:
             facts = {**facts, "risk_tier": operations.raise_tier(facts["risk_tier"], "high")}
         facts = {**facts, "reasons": [*facts["reasons"], *copied["reasons"], *template["reasons"]]}
@@ -191,7 +202,7 @@ async def dry_run_operations(requested: list) -> dict:
         if owned["notes"]:
             facts = {**facts, "reasons": [*facts["reasons"], *owned["notes"]]}
         secrets = secrets or template["touches_secrets"]
-        own = operations.touches_self(op, me) or copied["touches_self"]
+        own = operations.touches_self(op, me) or operations.collection_touches_self(op, state, me) or copied["touches_self"]
         if own:
             facts = {**facts, "risk_tier": "critical", "reasons": [*facts["reasons"], "it changes the agent itself or reads its credentials"]}
         tier, reversible, touches = operations.raise_tier(tier, facts["risk_tier"]), reversible and facts["reversible"], touches or own
@@ -259,24 +270,33 @@ async def execute_operations(approved: list, snapshot: dict) -> dict:
             entry.update(outcome="failed", sent=False, error=f"a $secretRef could not be resolved: {safe_error(exc, scrub_literals(known))}")
             stopped = True
             continue
-        if connects and op["kind"] == "Pod":
+        # The pod whose own output this answers with: the target of an exec, attach, port-forward or proxy to a Pod, or
+        # the pod a kubelet path through a Node's proxy names (its log, a command run in it). The kubelet's `pods` answers
+        # with every pod on the node.
+        kubelet = op["verb"] == "proxy" and op["kind"] == "Node"
+        pod_target = (op.get("namespace"), op.get("name")) if op["kind"] == "Pod" else (kubelet_pod(op.get("path")) if kubelet else None)
+        node_pods = kubelet and kubelet_lists_pods(op.get("path"))
+        if connects and (pod_target or node_pods):
             # What runs in the pod can print the Secrets it mounts or has in its environment. When those cannot
             # be read, its output cannot be scrubbed of them, so nothing is sent.
             try:
-                values, complete = await kube.pod_secret_values(op.get("namespace"), op.get("name"))
+                values, complete = await (kube.node_pod_secret_values(op.get("name")) if node_pods else kube.pod_secret_values(*pod_target))
                 known += values
             except Exception:  # noqa: BLE001
                 complete = False
             if not complete:
                 entry.update(
                     outcome="failed", sent=False,
-                    error="the Secrets this pod references could not all be read, so what it prints could not be scrubbed "
-                    "of their values; nothing was sent to the pod",
+                    error=("the Secrets of the pods on this node could not all be read (or the node runs more pods than one "
+                           "answer scrubs), so the kubelet's answer could not be scrubbed of their values; nothing was sent to the node")
+                    if node_pods else "the Secrets this pod references could not all be read, so what it prints could not be "
+                    "scrubbed of their values; nothing was sent to the pod",
                 )
                 stopped = True
                 continue
         elif connects and op.get("namespace"):
-            # A Service: the pods behind it are in its namespace. (A Node has none; the patterns still apply.)
+            # A Service: the pods behind it are in its namespace. (A Node's other paths serve no pod's output; the patterns
+            # still apply.)
             try:
                 known += await kube.namespace_secret_values(op["namespace"])
             except Exception:  # noqa: BLE001 — best effort
@@ -292,8 +312,15 @@ async def execute_operations(approved: list, snapshot: dict) -> dict:
             entry.update(outcome="failed", sent=False, error=str(exc) if isinstance(exc, operations.Replaced) else f"its target could not be read: {safe_error(exc, scrub)}")
             stopped = True
             continue
+        # A deletecollection whose every match was recorded by name and uid deletes exactly those, one by one.
+        matched = state.get("matched") or []
+        per_object = (op["verb"] == "deletecollection" and not state.get("incomplete") and state.get("count") == len(matched)
+                      and len(matched) <= operations.MAX_MATCHED and all(m.get("uid") and m.get("name") for m in matched))
         try:
-            answer = await operations.execute(kube, bound, dry_run=False, scrub=scrub)
+            if per_object:
+                answer = await operations.delete_matched(kube, bound, matched, scrub=scrub)
+            else:
+                answer = await operations.execute(kube, bound, dry_run=False, scrub=scrub)
         except Exception as exc:  # noqa: BLE001 — reported, never raised: earlier operations may have changed things
             status = api_status(exc)
             refused = status is not None and 400 <= status < 500 and status != 408

@@ -21,6 +21,7 @@ checked against them then. A Secret is listed as a Secret always is: name, type 
 value.
 """
 
+import asyncio
 import difflib
 import re
 
@@ -203,9 +204,8 @@ async def run(ctx: StepContext) -> dict:
             else:
                 notes.append(f"the columns are what the API server prints for {display}, as kubectl get -o wide shows them")
         elif kind == catalog.CONTAINER:
-            listed = await ctx.tool("list_views")("Pod", namespace, selector)
+            listed, metrics = await asyncio.gather(ctx.tool("list_views")("Pod", namespace, selector), ctx.tool("get_pod_metrics")(namespace))
             count, incomplete = len(listed), getattr(listed, "incomplete", False)
-            metrics = await ctx.tool("get_pod_metrics")(namespace)
             if metrics.get("gap"):
                 gaps.append(f"usage columns are empty: {metrics['gap']}")
             rows = table.container_rows(listed, metrics.get("usage"))

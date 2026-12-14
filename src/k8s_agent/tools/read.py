@@ -77,9 +77,14 @@ async def _own_text_scrubbed(kind: str, raws):
 # ---------------------------------------------------------------- workloads
 
 
-async def list_deployments(namespace: str | None = None) -> list[dict]:
-    raws = await _list_dicts("Deployment", namespace=namespace)
+async def _list_names(kind: str, namespace=None) -> list[dict]:
+    """`{namespace, name}` of every object of a kind, read as metadata only (`Kube.list_metadata`)."""
+    raws = await _retry(lambda: get_client().list_metadata(kind, namespace))
     return [{"namespace": r["metadata"].get("namespace"), "name": r["metadata"].get("name")} for r in raws]
+
+
+async def list_deployments(namespace: str | None = None) -> list[dict]:
+    return await _list_names("Deployment", namespace)
 
 
 async def get_deployment(namespace: str, name: str) -> dict:
@@ -92,15 +97,19 @@ async def get_deployment(namespace: str, name: str) -> dict:
 async def list_workloads(namespace: str | None = None) -> list[dict]:
     """`{kind, namespace, name}` of every Deployment, StatefulSet, DaemonSet and CronJob. Deployments must be
     readable; a list the ServiceAccount may not read (a chart older than 0.3.14) is left out."""
-    out = [{"kind": "Deployment", **d} for d in await list_deployments(namespace)]
-    for kind in ("StatefulSet", "DaemonSet", "CronJob"):
+    async def others(kind: str) -> list[dict]:
         try:
-            raws = await _list_dicts(kind, namespace=namespace)
+            return [{"kind": kind, **w} for w in await _list_names(kind, namespace)]
         except Exception as exc:  # noqa: BLE001
             if api_status(exc) in (403, 404):
-                continue
+                return []
             raise
-        out.extend({"kind": kind, "namespace": r["metadata"].get("namespace"), "name": r["metadata"].get("name")} for r in raws)
+
+    # Four independent listings of names only, read at once.
+    deployments, *rest = await asyncio.gather(list_deployments(namespace), *(others(k) for k in ("StatefulSet", "DaemonSet", "CronJob")))
+    out = [{"kind": "Deployment", **d} for d in deployments]
+    for listed in rest:
+        out.extend(listed)
     return out
 
 
@@ -160,11 +169,13 @@ async def list_views(kind: str, namespace: str | None = None, label_selector: st
 
 
 async def namespace_names() -> list[str] | None:
-    """Every namespace's name, or None when the ServiceAccount may not list namespaces."""
+    """Every namespace's name, or None when the ServiceAccount may not list namespaces. Read as metadata only."""
     try:
-        return sorted(v.get("name") for v in await list_views("Namespace"))
-    except ReadForbidden:
-        return None
+        return sorted(n["name"] for n in await _list_names("Namespace"))
+    except Exception as exc:  # noqa: BLE001
+        if api_status(exc) == 403:
+            return None
+        raise RuntimeError(f"could not list Namespace: {safe_error(exc)}") from None
 
 
 async def get_pod(namespace: str, name: str) -> dict | None:
@@ -434,12 +445,11 @@ async def get_pvcs(namespace: str, names: list[str]) -> list[dict]:
 async def list_pvcs(namespace: str | None = None) -> list[dict]:
     """`{namespace, name}` of every PVC (in `namespace`, or all). A list the ServiceAccount may not read is empty."""
     try:
-        raws = await _list_dicts("PersistentVolumeClaim", namespace=namespace)
+        return await _list_names("PersistentVolumeClaim", namespace)
     except Exception as exc:  # noqa: BLE001
         if api_status(exc) in (403, 404):
             return []
         raise
-    return [{"namespace": r["metadata"].get("namespace"), "name": r["metadata"].get("name")} for r in raws]
 
 
 async def get_pvc(namespace: str, name: str) -> dict | None:
@@ -677,5 +687,11 @@ async def get_cronjob_state(namespace: str, name: str) -> dict:
     except Exception as exc:
         raise RuntimeError(f"could not read CronJob {namespace}/{name}: {safe_error(exc)}") from None
     pod_spec = ((((raw.get("spec") or {}).get("jobTemplate") or {}).get("spec") or {}).get("template") or {}).get("spec") or {}
-    return {**catalog.get("CronJob").view(raw), "reads_secrets": bool(pod_secret_refs(pod_spec) or pod_spec.get("imagePullSecrets"))}
+    template = (raw.get("spec") or {}).get("jobTemplate") or {}
+    return {
+        **catalog.get("CronJob").view(raw),
+        "reads_secrets": bool(pod_secret_refs(pod_spec) or pod_spec.get("imagePullSecrets")),
+        # With no digest key there is no fingerprint, and the generation stands in.
+        "template_digest": views.job_template_digest(template),
+    }
 

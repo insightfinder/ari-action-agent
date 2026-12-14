@@ -8628,3 +8628,77 @@ the 10.3 wordings and the can-i wording, and the risk_tier bug. Not verified liv
 Verified live on images 2612140530-test (built from test 23fee2e): a scale proposal for Helm-rendered e2e-helm-labelled
 now has risk_tier medium with its medium owner risk; an unowned e2e-plain scale stays low with no risks. Both proposals
 were cancelled; nothing changed.
+
+## 2026-12-14 - Full branch review of II-25901: fixes, performance, and the slow-run report from stg
+
+**Review.** Six parallel reviewers (entry security, client and leak layer, generic operations and propose/apply,
+workload typed actions, other typed actions, docs and scripts) and one independent verifier of the fixes. Every
+finding was fixed; each fix has a regression test that asserts the correct behaviour.
+
+Leaks closed: `wait` judged and returned watch-event pod text without PodText scrubbing (also an oracle on pod text,
+no approval needed); a Secret value cut by a size limit left its prefix (literal scrub now drops trailing and leading
+fragments of 4+ characters, pattern redaction runs before the bound); a Node proxy to kubelet pod paths
+(containerLogs, run/exec/attach, portForward, logs/pods) is scrubbed of that pod's Secrets and sends nothing when they
+cannot all be read; the kubelet's `/pods` is read whole (up to 32 MB), cleaned as Pods, then bounded, and withheld when
+it cannot be parsed; `pod_secret_values` reports incomplete when a pod's own values exceed the cap.
+
+What executes vs what was approved: `rollout_undo` and `create_job_from_cronjob` record a keyed digest of the template
+(own HKDF/HMAC subkeys) and refuse at approval and again just before the write when it changed; `rollout_undo` now
+needs TEMPORAL_PAYLOAD_ENCRYPTION_KEY to propose; a deletecollection with up to 500 listed matches runs as per-object
+deletes with uid preconditions (`result.deleted`, `result.skipped`); above 500 the selector delete and its window stay
+(documented); sealed `scale` refuses under an HPA or KEDA ScaledObject at proposal and again at approval (new async
+`PlannedAction.approval_drift` hook).
+
+Risk metadata raised: server-side apply that creates an RBAC object is rated on its body (critical where create is);
+generic Pod/ephemeralcontainers is high and not reversible, touches_secrets with targetContainerName or
+shareProcessNamespace; token requests and certificate approvals set touches_secrets, and generic CSR approvals use the
+typed rules (`tools/client_certs.py`, also critical for groups bound to a wildcard/escalate/bind/impersonate
+ClusterRole; a kubelet client CSR for system:node:* rates critical as a system identity, kept critical by user
+decision 2026-12-14); Node proxy is high except
+GET/HEAD on healthz, stats/summary and metrics paths; cluster-scoped deletecollection sets touches_agent_itself from
+its matches; taint eviction honours tolerationSeconds; create_job, run, node/copy debug are not reversible;
+delete_pod is critical only when the deleted pod is the only ready one.
+
+Other fixes: set_env switching literal <-> valueFrom nulls the other form; autoscale refuses a controller-owned
+object; expand_pvc keeps Helm annotations after the write; create_token refuses < 600 s at plan time; expose/run refuse
+malformed model output; drain PDB selectors use full LabelSelector semantics; `_differs` compares quantities
+numerically only in quantity fields and skips server-set metadata; a named wait watches without a resourceVersion and
+an expired (410) version is never reused. Entry security (kind-agnostic, other kinds unchanged with no setting set): a
+confirmation recorded as used whose workflow never started is failed with a fixed "ask again" text (reconciler at start,
+or a repeat confirmation once the marker is 60 s old; audit outcome `confirmation_not_started`); clock skew 0..300 s is
+checked whenever approvals are required; lockout window/length must be positive when AGENT_AUTH_MAX_FAILURES > 0;
+`workflow_input["approval"]` and `Settings.api_key_set` removed. Docs: interface doc sections 1.4, 2.7, 2.8, 3, 3.5
+(exact float formatting of the approval digest), 3.6, 3.9, 4.5, 5.3, 5.6-5.10, 6.1, 6.4, 8.2, 11; DEVELOPER_GUIDE worker
+settings table and section 11; deploy/k8s-agent-e2e/README.md chart path (sealingKeySecret, rbac.allowClusterAdmin,
+api.security.approvals.allowUnsigned; checked with helm template against charts main 821db72). Live script: every
+approval goes through one chokepoint that requires the scenario's guard (AST test), and a kubectl-proxy URL is checked
+to reach the test cluster (kube-system namespace uid). local_fullstack.py no longer echoes the Secret manifest.
+
+**The slow-run report (Slack #911-stg, 2026-12-02).** Two OnCallInvestigationWorkflow runs in stg mcp-oncall took about
+2.5 h. In both, the sub-agent calls finished in the first minutes and the gap was inside mcp-service; the cause was an
+exponentially backtracking redaction regex in mcp-service (fixed by insightfinder-mcp-service PR #92, merged
+2026-12-08). Not an agent problem. The k8s agent's own Temporal histories (read-only, namespace k8s-ari-agent):
+stg (main-branch image 2612091430-staging, claude-haiku-4-5, 77 runs since 12-07) p50 13 s, p90 23 s, max 43 s, most of
+it in model calls: respond 4-24.5 s (inputs up to 101 KB, answers up to 11 KB), query_resources 5.5-11.7 s, one
+find_workload 16.1 s; test (this branch, claude-haiku-5-5, 459 runs since 12-10) p50 11 s; apply_approved_change up to
+660 s is rollout verification, by design.
+
+**Performance.** Workload/PVC/namespace/Flux name listings are metadata-only and concurrent; check_health,
+query_resources and read_resources run independent reads concurrently; Secret values are read once per namespace/pod
+per step; namespace_contents counts with a one-item metadata list; watch/proxy/raw/non-resource reads stream with byte,
+event and wall-clock caps and a collection watch starts from a fresh list's resourceVersion; the k8s prompt_view
+compacts records only after its cutting rounds (src/common/respond.py untouched). Local benchmark (fake API server,
+20 ms per call, 300 namespaces x 20 Deployments, 50 nodes), HEAD -> working tree: find_workload by name 0.86 s/13 calls ->
+0.40 s/4; check_health of a 240-pod namespace 2.83 s/105 -> 0.35 s/46; query_resources 1.18 s/23 -> 0.62 s/4;
+read_resources 0.93 s/15 -> 0.65 s/7; respond prompt 102 K -> 61 K characters.
+
+**Verified.** Full suite on Python 3.12: 3953 passed, 148 skipped, 0 failed; ruff F/E9 clean on the changed files
+(one F401 in tests/test_k8s_security_fixes.py predates this branch); every k8s_agent module imports on 3.12; the
+original review repros that asserted defects now fail; the benchmark above. Kind integration suite on a throwaway
+local v1.37 cluster (1 control plane + 2 workers, Flux CRDs): 60 of 60, including the new
+tests/integration/kind/test_read_paths_kind.py (metadata-only listings, remainingItemCount counting, watch from a fresh
+resourceVersion, named wait, byte caps, a real kubelet's /pods and containerLogs scrubbed) and
+test_generic_fixes_kind.py (per-object deletecollection with replaced/gone/new objects, SSA RoleBinding to
+cluster-admin critical, sealed scale refused at approval after an HPA appears). **Not verified:** any live run on test
+with these changes (needs a new image), a real kubelet /pods answer over 64 KB (unit-tested only), the model-time
+effect of the smaller respond prompt.

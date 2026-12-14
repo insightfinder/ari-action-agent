@@ -166,8 +166,10 @@ run against the fixtures in [`deploy/k8s-agent-e2e/`](deploy/k8s-agent-e2e/READM
 cluster (see that directory's README). Without `--allow-writes` it only reads and
 cancels its proposals; with it, it approves changes to the fixtures, typed and
 generic (create, patch, delete and deletecollection of ConfigMaps and Secrets, exec in a
-fixture pod, a StatefulSet scale), and approves a generic proposal only when it is
-exactly what the scenario asked for, in the `ari-k8s-e2e` namespace.
+fixture pod, a StatefulSet scale), and approves a proposal, typed or generic, only when it is
+exactly what the scenario asked for, in the `ari-k8s-e2e` namespace (every approval goes through one
+function that sends only proposals the scenario's guard passed). Through a `kubectl proxy` URL it first checks that the
+proxy reaches the same cluster as `kubectl --context test`.
 `--allow-cluster-scope` adds the scenarios that touch a node or the agent's own
 switch ConfigMap. It checks that no canary (plain or base64) leaks into any
 artifact or reply. With key files in the environment (`E2E_JWT_PRIVATE_KEY_FILE`,
