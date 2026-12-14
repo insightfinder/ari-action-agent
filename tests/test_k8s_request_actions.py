@@ -1346,3 +1346,64 @@ async def test_the_configmap_generator_is_offered_for_a_replace_as_one_change(cl
     line = next(l for l in llm.prompts[0].splitlines() if l.startswith("- create_configmap:"))
     assert "replace an existing ConfigMap" in line and "one change, not two" in line
 
+
+# ---------------------------------------------------------------- generators asked for in plain words
+
+
+@pytest.mark.asyncio
+async def test_a_quota_limit_written_before_its_resource_is_stated(cluster):
+    pa, _ = await _pending("Create a ResourceQuota named q1 in namespace shop with a hard limit of 500 configmaps.", "create_quota",
+                           name="q1", namespace="shop", hard=[{"resource": "configmaps", "value": "500"}])
+    assert pa["action"] == "create_quota"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [
+    "Create a ClusterIP Service named web2 in namespace shop with port 80 targeting port 8080.",
+    "Create a ClusterIP Service named web2 in namespace shop on port 80, forwarding to container port 8080.",
+])
+async def test_service_ports_written_in_words_are_stated(cluster, prompt):
+    pa, _ = await _pending(prompt, "create_service", name="web2", namespace="shop", service_type="clusterip", tcp=["80:8080"])
+    assert pa["action"] == "create_service"
+
+
+@pytest.mark.asyncio
+async def test_service_ports_in_words_must_be_the_ones_written(cluster):
+    result, _ = await _propose("Create a ClusterIP Service named web2 in namespace shop with port 80 targeting port 8080.",
+                               _change(action="create_service", params={"name": "web2", "namespace": "shop", "service_type": "clusterip", "tcp": ["80:9090"]}))
+    assert "pending_action" not in result and "80:9090" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_an_ingress_rule_said_in_words_is_built_from_its_parts(cluster):
+    prompt = "Create an Ingress named ing1 in namespace shop that sends every path of host shop.example.com to service web on port 80."
+    pa, _ = await _pending(prompt, "create_ingress", name="ing1", namespace="shop",
+                           routes=[{"host": "shop.example.com", "path": None, "service": "web", "port": "80"}])
+    assert pa["action"] == "create_ingress"
+
+
+@pytest.mark.asyncio
+async def test_an_ingress_route_whose_parts_are_not_written_is_refused(cluster):
+    prompt = "Create an Ingress named ing1 in namespace shop that sends every path of host shop.example.com to service web on port 80."
+    result, _ = await _propose(prompt, _change(action="create_ingress", params={"name": "ing1", "namespace": "shop",
+                               "routes": [{"host": "evil.example.com", "path": None, "service": "web", "port": "80"}]}))
+    assert "pending_action" not in result
+
+
+def test_a_taint_said_in_words_is_stated():
+    from k8s_agent.actions import taint
+
+    prompt = "Taint node ip-1 with key e2e-taint, value yes and effect PreferNoSchedule."
+    assert taint._key_and_value_in_words(prompt, "e2e-taint", "yes")
+    assert not taint._key_and_value_in_words(prompt, "e2e-taint", "no")
+
+
+@pytest.mark.parametrize("prompt,force", [
+    ("Reconcile helmrelease podinfo and force the upgrade even if nothing changed.", True),
+    ("force a helm upgrade of podinfo", True),
+    ("force a reconcile of podinfo", False),
+])
+def test_a_forced_helm_upgrade_said_in_words(prompt, force):
+    from k8s_agent.tools import policy
+
+    assert policy.flux_reconcile_flags(prompt)["force"] is force

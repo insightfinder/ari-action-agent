@@ -42,6 +42,13 @@ def _matching(pod: dict, taint: dict) -> list[dict]:
     return out
 
 
+def _key_and_value_in_words(prompt: str, key: str, value: str) -> bool:
+    """A taint said in words: "with key e2e-taint, value yes and effect ..." (the value right after its key)."""
+    return re.search(
+        rf"(?i)\bkey\s+{re.escape(key)}\s*,?\s+(?:and\s+)?(?:with\s+)?(?:the\s+)?value\s+{re.escape(value)}(?![\w.-])", prompt
+    ) is not None
+
+
 def tolerates(pod: dict, taint: dict) -> bool:
     """Whether one of the pod's tolerations matches the taint."""
     return bool(_matching(pod, taint))
@@ -132,7 +139,7 @@ class Taint(PlannedAction):
                 if not planned.label_value(value):
                     raise Refuse(f"{value!r} is not a valid taint value.")
                 # Beside its own key (key=value[:effect], "key value"): a value the request gives another taint is not this one's.
-                if not policy.labelled(prompt, (key,), value):
+                if not (policy.labelled(prompt, (key,), value) or _key_and_value_in_words(prompt, key, value)):
                     raise Refuse(f"The request does not state the taint {key}={value} as written.")
             elif not (stated(prompt, f"{key}:{effect}") or stated(prompt, key)):
                 raise Refuse(f"The request does not state the taint key {key} as written.")
