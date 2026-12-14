@@ -1353,3 +1353,19 @@ async def test_a_workload_named_like_the_namespace_the_request_names_is_not_the_
     result = await propose_change.run(_ctx("propose_change", prompt, results={"find_workload": found}, llm=llm))
     # The generic path was taken (the request is about namespace shop), not a typed action on Deployment shop.
     assert "Deployment shop" not in json.dumps(result) and "The request is about namespace shop" in "\n".join(llm.prompts)
+
+
+@pytest.mark.asyncio
+async def test_a_workload_named_beside_a_namespace_named_like_another_is_named_by_the_request(cluster):
+    _web_pair(cluster)
+    cluster.objects["Deployment"] += [fx.deployment("shop", namespace="shop")]
+    llm = ScriptedLLM()
+    result = await find_workload.run(_ctx("find_workload", "give deployment pay-api in namespace shop 2 minutes to start", llm=llm))
+    assert result["named_by"] == "request" and result["resolution"]["name"] == "pay-api" and llm.prompts == []
+
+
+@pytest.mark.asyncio
+async def test_a_quote_of_a_whole_name_fits_that_workload_only(cluster):
+    _web_pair(cluster)
+    result = await find_workload.run(_ctx("find_workload", "scale pay-api and keep pay-api-gateway as is", llm=_picked("pay-api", "pay-api")))
+    assert result["unique_in_request"] is True and result["quote_fits"] == ["shop/pay-api"]
