@@ -573,3 +573,18 @@ async def test_a_size_in_the_pvcs_own_name_is_not_the_size_asked_for(cluster):
     assert not policy.requested_storage("expand pvc pg-50g")[0]
     pa = (await _propose("expand pvc pg-50g in namespace shop to 60Gi", "pg-50g"))["pending_action"]
     assert "60Gi" in json.dumps(pa["after"])
+
+
+
+@pytest.mark.asyncio
+async def test_the_result_of_growing_a_pvc_helm_annotates_reads_it_as_rendered_from_git(cluster):
+    # A PVC Helm owns only through its release annotation is described the same way after the write as in the proposal.
+    pvc = fx.pvc("data-db-1", annotations={"meta.helm.sh/release-name": "db", "meta.helm.sh/release-namespace": "shop"})
+    cluster.objects["PersistentVolumeClaim"] = [p for p in cluster.objects["PersistentVolumeClaim"] if p["metadata"]["name"] != "data-db-1"] + [pvc]
+    pa = await _approved(cluster, "expand pvc data-db-1 in namespace shop to 20Gi", "data-db-1")
+    assert "rendered from Git" in pa["drift_notice"]
+    assert expand_pvc.ExpandPvc().changed_object({}, {"pvc": {"labels": {}, "applier_annotations": {"meta.helm.sh/release-name": "db"}}})["annotations"] == {"meta.helm.sh/release-name": "db"}
+    cluster.auto_expand = True
+    result = await _apply(pa)
+    assert result["status"] == "succeeded" and "rendered from Git" in result["drift_notice"]
+

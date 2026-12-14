@@ -25,12 +25,18 @@ TEMPORAL_HOST=temporal-frontend.insightfinder.svc.cluster.local:7233   # on the 
 # 2. Agent namespace, RBAC, secret (values come from your environment), then the agent
 kubectl --context $CTX create namespace ari-k8s-agent
 kubectl --context $CTX apply -f docs/examples/k8s-rbac.yaml
+# secret values go through files in a private directory, never through a command line
+KEYS=$(mktemp -d)                                  # mode 0700
+printf %s "$ARI_API_KEY" > $KEYS/AGENT_API_KEYS
+openssl rand -base64 32 > $KEYS/TEMPORAL_PAYLOAD_ENCRYPTION_KEY
+openssl rand -base64 48 > $KEYS/sealing-key
 kubectl --context $CTX -n ari-k8s-agent create secret generic ari-k8s-agent-env \
-  --from-literal=AGENT_API_KEYS="$ARI_API_KEY" \
-  --from-literal=TEMPORAL_PAYLOAD_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+  --from-file=AGENT_API_KEYS=$KEYS/AGENT_API_KEYS \
+  --from-file=TEMPORAL_PAYLOAD_ENCRYPTION_KEY=$KEYS/TEMPORAL_PAYLOAD_ENCRYPTION_KEY
 # worker only: seals the operations of a generic proposal (>= 32 characters); without it every generic scenario ends in a refusal
 kubectl --context $CTX -n ari-k8s-agent create secret generic ari-k8s-agent-sealing \
-  --from-literal=key="$(openssl rand -base64 48)"
+  --from-file=key=$KEYS/sealing-key
+rm -r $KEYS
 kubectl --context $CTX apply -f <(sed "s|__IMAGE_TAG__|$TAG|g; s|__TEMPORAL_HOST__|$TEMPORAL_HOST|g" deploy/k8s-agent-e2e/agent.yaml)
 
 # 3. Fixtures, in this order (see "Fixtures" below)
@@ -52,20 +58,37 @@ ARI_BASE_URL=http://127.0.0.1:18001/api/v1/namespaces/ari-k8s-agent/services/ari
 
 ### Agent from the chart
 
-The chart must set the worker's `K8S_AGENT_SEALING_KEY` (and `K8S_AGENT_SELF_NAMESPACE`/`K8S_AGENT_SELF_NAMES`);
-a chart without it leaves every generic and request-level scenario at `refusal.sealing_key_missing`.
+The chart reads the worker's `K8S_AGENT_SEALING_KEY` from the Secret named by `ariK8sAgent.sealingKeySecret.name`
+(key `ariK8sAgent.sealingKeySecret.key`); without it every generic and request-level scenario ends at
+`refusal.sealing_key_missing`. The chart's default RBAC rules contain `*` and render only with
+`ariK8sAgent.rbac.allowClusterAdmin=true`.
+
+The API of the `k8s` kind does not start without approval public keys (`AGENT_APPROVAL_PUBLIC_KEYS` or
+`AGENT_APPROVAL_PUBLIC_KEYS_FILE`) unless `AGENT_ALLOW_UNSIGNED_APPROVALS=true` is set, which this script's default run
+(a bare confirmation) needs. In the chart, `ariK8sAgent.api.security.approvals.allowUnsigned=true` renders
+`AGENT_ALLOW_UNSIGNED_APPROVALS=true` (the default run below); for signed approvals set
+`ariK8sAgent.api.security.approvals.publicKeys` instead and run the script with `E2E_APPROVAL_PRIVATE_KEY_FILE`.
 
 ```bash
-# From the charts repo (charts/oncallari); keys are generated in place and never written down.
+# From the charts repo (charts/oncallari); the keys go through files in a private directory, never a command line.
 # fullnameOverride "ari": the chart adds "-k8s-*" itself (ari-k8s-api, ari-k8s-worker).
+KEYS=$(mktemp -d)                                  # mode 0700
+printf %s "$(openssl rand -hex 24)" > $KEYS/api-keys
+openssl rand -base64 32 | tr -d '\n' > $KEYS/payload-key
+openssl rand -hex 32 | tr -d '\n' > $KEYS/sealing-key
 kubectl --context $CTX create namespace ari-k8s-agent
+kubectl --context $CTX -n ari-k8s-agent create secret generic ari-k8s-sealing --from-file=K8S_AGENT_SEALING_KEY=$KEYS/sealing-key
 helm --kube-context $CTX install ari-k8s charts/oncallari -n ari-k8s-agent \
   --set fullnameOverride=ari --set ariK8sAgent.enabled=true \
   --set ariK8sAgent.api.image.tag=$TAG --set ariK8sAgent.worker.image.tag=$TAG \
   --set ariK8sAgent.temporalHost=$TEMPORAL_HOST \
   --set ariK8sAgent.agentPublicUrl=http://ari-k8s-api.ari-k8s-agent \
-  --set ariK8sAgent.agentApiKeys="$(openssl rand -hex 24)" \
-  --set ariK8sAgent.temporalPayloadEncryptionKey="$(openssl rand -base64 32)"
+  --set-file ariK8sAgent.agentApiKeys=$KEYS/api-keys \
+  --set-file ariK8sAgent.temporalPayloadEncryptionKey=$KEYS/payload-key \
+  --set ariK8sAgent.sealingKeySecret.name=ari-k8s-sealing \
+  --set ariK8sAgent.rbac.allowClusterAdmin=true \
+  --set ariK8sAgent.api.security.approvals.allowUnsigned=true
+rm -r $KEYS
 kubectl --context $CTX proxy --port=18001 &
 ARI_BASE_URL=http://127.0.0.1:18001/api/v1/namespaces/ari-k8s-agent/services/ari-k8s-api:80/proxy \
 ARI_API_KEY="$(kubectl --context $CTX -n ari-k8s-agent get secret ari-k8s-secret -o jsonpath='{.data.AGENT_API_KEYS}' | base64 -d)" \
@@ -75,7 +98,9 @@ KUBE_CONTEXT=$CTX python scripts/k8s_agent_live_test.py --allow-writes
 
 `KUBE_CONTEXT` must be `test`: the script refuses to start otherwise and runs every
 kubectl command, writes included, with `--context test`, never the current context.
-Start `kubectl proxy` with `--context test` too.
+Start `kubectl proxy` with `--context test` too: through a proxy URL the script compares the uid of namespace
+`kube-system` read through the proxy with the one `kubectl --context test` reads, and exits on a mismatch (a
+port-forward URL cannot be compared and is reported as unverified).
 
 The scenarios reach the API through `kubectl proxy` (the API server's
 service proxy) rather than `kubectl port-forward`. A port-forward is one

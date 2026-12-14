@@ -6,7 +6,8 @@ the request names). A value is either a literal the request writes, a reference 
 the value never leaves the cluster), a reference to a ConfigMap key, or a Secret key's value copied in when the
 approved change runs (`$secretRef`). A literal that looks like a credential is refused by the generic layer (it
 could not be shown to the approver as it is): such a value comes from a Secret. The write is a strategic merge
-patch of the named variables only, so nothing read from the template is written back.
+patch of the named variables only, so nothing read from the template is written back. A variable that changes from a
+literal to a reference (or back) has its other form set to null in the patch, which removes it.
 
 `set_service_account` sets `serviceAccountName`. A ServiceAccount that does not exist is a risk (the pods cannot
 be created until it does), not a refusal.
@@ -61,6 +62,15 @@ def _ref_text(entry: dict) -> str:
         ref = entry["value"].get("$secretRef") or {}
         return f"the value of Secret {ref.get('name')} key {ref.get('key')}, copied in when it runs"
     return planned.shown(entry.get("value"), str(entry.get("name") or "value"))
+
+
+def _replacing(entry: dict, was: dict | None) -> dict:
+    """`entry` as a strategic merge patch writes it over `was`: env items merge by name, so the form `entry` does not
+    use (`value` or `valueFrom`) is set to null, which removes it; an item with both is invalid."""
+    if not was:
+        return entry
+    other = "value" if "valueFrom" in entry else "valueFrom"
+    return {**entry, other: None} if was.get(other) is not None else entry
 
 
 def parse_env(prompt: str, asked: list, namespace: str) -> tuple[list[dict], bool]:
@@ -182,7 +192,7 @@ class SetEnv(_TemplateAction):
                     if was is not None:
                         changes.append(entry)
                 elif was is None or {k: v for k, v in was.items() if k != "name"} != {k: v for k, v in entry.items() if k != "name"}:
-                    changes.append(entry)
+                    changes.append(_replacing(entry, was))
             if not changes:
                 continue
             patch_containers.append({"name": c.get("name"), "env": changes})

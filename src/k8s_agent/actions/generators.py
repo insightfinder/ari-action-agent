@@ -35,9 +35,14 @@ _RBAC_VERBS = ("get", "list", "watch", "create", "update", "patch", "delete", "d
 _ARTICLES = r"(?:\s+(?:a|an|the|new|another))*"
 
 
-def _gate(words: str, not_after: str | None = None):
+def _gate(words: str, not_after: str | None = None, skip: str | None = None, next_not: str | None = None):
+    """The request's words that ask to create `words`. `not_after`: a pattern that must not follow within the
+    sentence; `skip`: a word that must not stand between the verb and `words` ("cluster" in "create a cluster role" is
+    another kind); `next_not`: a pattern that must not follow `words` at once ("role" in "role binding")."""
     tail = rf"(?![^.\n]{{0,60}}{not_after})" if not_after else ""
-    return (re.compile(rf"(?i)(?P<verb>\b(?:create|generate)\b){_ARTICLES}\s+(?:[\w.:/-]+\s+){{0,2}}?(?:{words})\b{tail}"),)
+    tail += rf"(?!{next_not})" if next_not else ""
+    between = rf"(?!(?:{skip})\b)" if skip else ""
+    return (re.compile(rf"(?i)(?P<verb>\b(?:create|generate)\b){_ARTICLES}\s+(?:{between}[\w.:/-]+\s+){{0,2}}?(?:{words})\b{tail}"),)
 
 
 def _unstated(values, prompt: str) -> list[str]:
@@ -76,12 +81,15 @@ class Generator(RequestAction):
     api_version = "v1"
     namespaced = True
     kind_words = ""
+    # Words that must not stand before, or follow at once, the kind's words in a request that asks for it (`_gate`).
+    gate_skip: str | None = None
+    gate_next_not: str | None = None
     # A Secret's values or a credential: the proposal's `touches_secrets`.
     touches_secrets = False
     common_fields = '"name": "<the object name as written>", "namespace": "<as written, or null>", '
 
     def accepts(self, prompt):
-        return policy._asks(_gate(self.kind_words), prompt, reported=True)
+        return policy._asks(_gate(self.kind_words, skip=self.gate_skip, next_not=self.gate_next_not), prompt, reported=True)
 
     @property
     def extract_fields(self):
@@ -286,6 +294,8 @@ class CreateRole(Generator):
     kind = "Role"
     api_version = f"{_RBAC_GROUP}/v1"
     kind_words = r"roles?"
+    gate_skip = "cluster"
+    gate_next_not = r"\s+bindings?\b"
     example = "role pod-reader --verb=get,list --resource=pods -n shop"
     prompt_line = "create a Role (kubectl create role) with the verbs, resources and resource names written in the request."
     fields = ('"verbs": ["<each verb as written>"], "resources": ["<each resource as written, e.g. pods, deployments.apps, pods/log>"], '
@@ -318,11 +328,6 @@ class CreateRole(Generator):
             rules.append({"nonResourceURLs": urls, "verbs": verbs})
         return self._manifest(name, namespace, rules=rules)
 
-    async def analyse(self, ctx, body, namespace):
-        # What its rules grant is rated by the generic layer from the object it writes, once.
-        return {"risks": [], "notes": []}
-
-
 class CreateClusterRole(CreateRole):
     name = "create_clusterrole"
     kind = "ClusterRole"
@@ -340,6 +345,7 @@ class CreateRoleBinding(Generator):
     kind = "RoleBinding"
     api_version = f"{_RBAC_GROUP}/v1"
     kind_words = r"rolebindings?|role\s+bindings?"
+    gate_skip = "cluster"
     example = "rolebinding read-pods --role=pod-reader --user=jane -n shop"
     prompt_line = "create a RoleBinding (kubectl create rolebinding) of a Role or ClusterRole to users, groups and ServiceAccounts."
     fields = ('"role": "<Role name as written, or null>", "clusterrole": "<ClusterRole name as written, or null>", '
@@ -540,6 +546,7 @@ class CreateService(Generator):
     name = "create_service"
     kind = "Service"
     kind_words = r"services?|svc"
+    gate_next_not = r"\s+accounts?\b"
     example = "service clusterip web --tcp=80:8080 -n shop"
     prompt_line = "create a Service (kubectl create service clusterip / nodeport / loadbalancer / externalname) selecting pods labelled app=<name>."
     fields = ('"service_type": "clusterip" | "nodeport" | "loadbalancer" | "externalname", "tcp": ["<port:targetPort as written>"], '
@@ -562,18 +569,22 @@ class CreateService(Generator):
             if not stated(prompt, mapping) or not port.isdigit() or (target and not target.isdigit()):
                 raise Refuse(f"The port {mapping!r} is not written in the request as port[:targetPort]. Nothing was proposed.")
             ports.append({"name": f"{port}-{target or port}", "port": int(port), "targetPort": int(target or port), "protocol": "TCP"})
-        if kind != "externalname" and not ports:
+        headless = p.get("headless") is True and kind == "clusterip" and re.search(r"(?i)\bheadless\b|clusterip[= ]+[\"']?none", prompt) is not None
+        # kubectl takes no ports for a headless Service.
+        if kind != "externalname" and not ports and not headless:
             raise Refuse("A Service needs its ports (port:targetPort) written in the request. Nothing was proposed.")
         node_port = stated_number(prompt, p.get("node_port")) if p.get("node_port") is not None else None
         if p.get("node_port") is not None and (node_port is None or kind != "nodeport" or len(ports) != 1):
             raise Refuse("The node port is not written in the request for a single-port nodeport Service. Nothing was proposed.")
+        if node_port is not None and not policy.labelled(prompt, ("node-port", "nodeport", "node port"), node_port, number_first=True):
+            raise Refuse(f"The node port {node_port} is not written beside the node port in the request (--node-port={node_port}). Nothing was proposed.")
         if node_port:
             ports[0]["nodePort"] = node_port
         if ports:
             spec["ports"] = ports
         if kind != "externalname":
             spec["selector"] = {"app": name}
-        if p.get("headless") is True and kind == "clusterip" and re.search(r"(?i)\bheadless\b|clusterip[= ]+[\"']?none", prompt):
+        if headless:
             spec["clusterIP"] = "None"
         return self._manifest(name, namespace, spec=spec)
 
@@ -614,8 +625,9 @@ class CreateIngress(Generator):
             backend = self._backend(target) if sep else None
             if backend is None:
                 raise Refuse(f"The rule {text!r} is not host/path=service:port. Nothing was proposed.")
+            # As kubectl reads it: a trailing * makes a Prefix path, anything else an Exact one, the path as written.
             prefix = path.endswith("*")
-            http_path = {"path": "/" + path.rstrip("*").rstrip("/") if slash else "/", "pathType": "Prefix" if prefix or not slash else "Exact", "backend": backend}
+            http_path = {"path": "/" + path.rstrip("*") if slash else "/", "pathType": "Prefix" if prefix or not slash else "Exact", "backend": backend}
             rule = {"http": {"paths": [http_path]}, **({"host": host} if host else {})}
             rules.append(rule)
             if extra.startswith("tls"):
@@ -672,13 +684,16 @@ class CreateJob(Generator):
     kind = "Job"
     api_version = "batch/v1"
     kind_words = r"jobs?"
+    gate_skip = r"cron"
+    # A created Job runs its command at once; deleting the Job does not undo what it did.
+    reversible = False
     example = "job once --image=busybox:1.36 -n shop -- date"
     prompt_line = "create a Job (kubectl create job) from an image and a command written in the request (not a run of a CronJob)."
     fields = '"image": ["<full image reference as written>"], "command": ["<each word as written>"]'
 
     def accepts(self, prompt):
         # `create job --from=cronjob/...` is a CronJob's run: `create_job_from_cronjob`.
-        return policy._asks(_gate(self.kind_words, r"(?:--from\b|\bfrom\s+(?:the\s+)?cron\s*job)"), prompt, reported=True)
+        return policy._asks(_gate(self.kind_words, r"(?:--from\b|\bfrom\s+(?:the\s+)?cron\s*job)", skip=self.gate_skip), prompt, reported=True)
 
     async def build(self, ctx, p, prompt, name, namespace):
         images, command, why = _image_and_command(p, prompt)
@@ -693,6 +708,8 @@ class CreateJob(Generator):
 
 _DURATION = re.compile(r"^(\d+)\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)?$", re.I)
 _SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+# The shortest lifetime the API server gives a token.
+MIN_TOKEN_SECONDS = 600
 
 
 class CreateToken(Generator):
@@ -718,7 +735,10 @@ class CreateToken(Generator):
             match = _DURATION.match(duration)
             if not match or duration not in prompt:
                 raise Refuse("The token's duration is not written in the request as a number of seconds, minutes, hours or days. Nothing was proposed.")
-            spec["expirationSeconds"] = int(match.group(1)) * _SECONDS[(match.group(2) or "s")[0].lower()]
+            seconds = int(match.group(1)) * _SECONDS[(match.group(2) or "s")[0].lower()]
+            if seconds < MIN_TOKEN_SECONDS:
+                raise Refuse(f"The API server issues no token that lives less than {MIN_TOKEN_SECONDS} seconds (10 minutes); the request asks for {seconds}. Nothing was proposed.")
+            spec["expirationSeconds"] = seconds
         audiences = strings(p.get("audiences"))
         if _unstated(audiences, prompt):
             raise Refuse("An audience is not written in the request as it is. Nothing was proposed.")

@@ -252,7 +252,7 @@ async def test_a_request_level_delete_of_a_workloads_pod_goes_to_delete_pod(clus
 async def test_the_extraction_offers_only_the_specs_whose_gate_passes(cluster):
     _, llm = await _propose("create a service account builder2 in namespace shop", _change(action="none"), 'OPERATIONS_JSON: {"none": true}')
     offered = [line.split(":")[0][2:] for line in llm.prompts[0].splitlines() if line.startswith("- ")]
-    assert offered == ["create_serviceaccount", "create_service", "other", "none"]
+    assert offered == ["create_serviceaccount", "other", "none"]
 
 
 # ---------------------------------------------------------------- delete
@@ -593,6 +593,42 @@ async def test_quota_priorityclass_pdb_service_ingress_cronjob_and_job_are_built
 
 
 @pytest.mark.asyncio
+async def test_a_headless_service_takes_no_ports_and_an_ingress_path_is_kept_as_written(cluster):
+    pa, _ = await _pending("create service clusterip db --clusterip=None -n shop", "create_service", name="db", namespace="shop", service_type="clusterip", headless=True)
+    assert pa["operations_display"][0]["body"]["spec"] == {"type": "ClusterIP", "clusterIP": "None", "selector": {"app": "db"}}
+    pa, _ = await _pending('create ingress web --rule="shop.example.com/api/=web:80" --rule="shop.example.com/img/*=web:80" -n shop', "create_ingress", name="web",
+                           namespace="shop", rules=["shop.example.com/api/=web:80", "shop.example.com/img/*=web:80"])
+    paths = [r["http"]["paths"][0] for r in pa["operations_display"][0]["body"]["spec"]["rules"]]
+    assert [(p["path"], p["pathType"]) for p in paths] == [("/api/", "Exact"), ("/img/", "Prefix")]
+    pa, _ = await _pending("create service nodeport web --tcp=80:8080 --node-port=30080 -n shop", "create_service", name="web", namespace="shop",
+                           service_type="nodeport", tcp=["80:8080"], node_port=30080)
+    assert pa["operations_display"][0]["body"]["spec"]["ports"][0]["nodePort"] == 30080
+
+
+@pytest.mark.parametrize("prompt,offered", [
+    ("create a cron job nightly in namespace shop", ["create_cronjob"]),
+    ("create a job once in namespace shop", ["create_job"]),
+    ("create a role binding x in namespace shop", ["create_rolebinding"]),
+    ("create a cluster role binding x", ["create_clusterrolebinding"]),
+    ("create a cluster role reader", ["create_clusterrole"]),
+    ("create a role reader in namespace shop", ["create_role"]),
+    ("create a service account builder in namespace shop", ["create_serviceaccount"]),
+    ("create a service web in namespace shop", ["create_service"]),
+])
+def test_a_request_that_names_one_kind_is_offered_only_that_generator(prompt, offered):
+    assert [s.name for s in request_level.offered(prompt) if s.name.startswith("create_")] == offered
+
+
+@pytest.mark.asyncio
+async def test_a_created_job_is_not_reversible_for_it_runs_at_once(cluster):
+    pa, _ = await _pending("create job once --image=busybox:1.36 -n shop -- date", "create_job", name="once", namespace="shop", image=["busybox:1.36"], command=["date"])
+    _guardrail(pa, ["create:Job"], False)
+    pa, _ = await _pending('create cronjob nightly --image=busybox:1.36 --schedule="0 2 * * *" -n shop -- date', "create_cronjob", name="nightly", namespace="shop",
+                           image=["busybox:1.36"], schedule="0 2 * * *", command=["date"])
+    _guardrail(pa, ["create:CronJob"], True)
+
+
+@pytest.mark.asyncio
 async def test_a_deployment_is_created_and_its_rollout_verified(cluster):
     pa, _ = await _pending("create deployment web --image=registry.example/web:2 --replicas=2 -n shop", "create_deployment", name="web", namespace="shop",
                            image=["registry.example/web:2"], replicas=2)
@@ -664,6 +700,43 @@ async def test_approving_a_plain_client_certificate_is_high_and_shows_who_asked(
 async def test_approving_a_client_certificate_for_a_privileged_identity_is_critical(cluster, name, text):
     pa, _ = await _pending(f"approve csr {name}", "certificate_approve", names=[name])
     _risk(pa, "critical", text)
+
+
+@pytest.mark.parametrize("name,orgs,signer,level,text", [
+    ("csr-devs", ["devs"], "kubernetes.io/kube-apiserver-client", "critical", "ClusterRole wide, which grants a wildcard"),
+    ("csr-viewers", ["viewers"], "kubernetes.io/kube-apiserver-client", "high", None),
+    ("csr-kubelet", ["system:nodes"], "kubernetes.io/kube-apiserver-client-kubelet", "critical", "system:node:node-a"),
+    ("csr-serving", ["system:nodes"], "kubernetes.io/kubelet-serving", "high", None),
+])
+@pytest.mark.asyncio
+async def test_a_client_certificate_for_a_group_bound_to_a_wildcard_role_is_critical(cluster, name, orgs, signer, level, text):
+    cn = "system:node:node-a" if "kubelet" in signer else "dave"
+    cluster.objects["CertificateSigningRequest"].append(_csr(name, cn, orgs, signer=signer))
+    cluster.objects["ClusterRoleBinding"].append(_crb("view-binding", "view", ["viewers"]))
+    pa, _ = await _pending(f"approve csr {name}", "certificate_approve", names=[name])
+    assert pa["risk_tier"] == level, pa["risks"]
+    if text:
+        _risk(pa, "critical", text)
+
+
+def test_the_client_certificate_rating_is_one_function_for_every_caller():
+    from k8s_agent.tools import client_certs
+
+    bindings = [
+        {"role_ref": {"kind": "ClusterRole", "name": "cluster-admin"}, "subjects": [{"kind": "Group", "name": "ops"}, {"kind": "User", "name": "root"}]},
+        {"role_ref": {"kind": "ClusterRole", "name": "esc"}, "subjects": [{"kind": "Group", "name": "ci"}]},
+        {"role_ref": {"kind": "ClusterRole", "name": "ro"}, "subjects": [{"kind": "Group", "name": "ro-group"}]},
+        {"role_ref": {"kind": "Role", "name": "cluster-admin"}, "subjects": [{"kind": "Group", "name": "ns-only"}]},
+    ]
+    roles = {"esc": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["escalate"]}], "ro": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]}
+    privileged = client_certs.privileged_subjects(bindings, roles)
+    assert privileged == {"groups": {"ops": "cluster-admin", "ci": "esc"}, "users": {"root": "cluster-admin"}}
+    client = "kubernetes.io/kube-apiserver-client"
+    risks = client_certs.client_certificate_risks("csr x", client, {"common_name": ["root"], "organizations": ["ci", "ro-group"]}, privileged)
+    assert [r["level"] for r in risks] == ["critical", "critical"]
+    assert client_certs.client_certificate_risks("csr x", client, {"common_name": ["amy"], "organizations": ["ro-group", "ns-only"]}, privileged) == []
+    assert client_certs.client_certificate_risks("csr x", "example.com/custom", {"common_name": ["root"]}, privileged) == []
+    assert client_certs.client_certificate_risks("csr x", client, None, privileged, "unreadable")[0]["level"] == "critical"
 
 
 @pytest.mark.asyncio
@@ -820,6 +893,10 @@ async def test_more_delete_refusals(cluster, prompt, params, reason):
     ("create job j -n shop --image=busybox:1.36 -- date", "create_job", {"name": "j", "namespace": "shop", "image": ["busybox:1.36"], "command": ["rm", "-rf"]}, "word for word"),
     ("create a token for serviceaccount builder -n shop for a while", "create_token", {"name": "builder", "namespace": "shop", "duration": "a while"}, "duration"),
     ("create a token for serviceaccount builder -n shop", "create_token", {"name": "builder", "namespace": "shop", "audiences": ["vault"]}, "audience"),
+    ("create a token for serviceaccount builder -n shop --duration=5m", "create_token", {"name": "builder", "namespace": "shop", "duration": "5m"}, "less than 600 seconds"),
+    ("create a token for serviceaccount builder -n shop --duration=0", "create_token", {"name": "builder", "namespace": "shop", "duration": "0"}, "less than 600 seconds"),
+    ("create service nodeport svc -n shop --tcp=80:30080 --node-port=31000", "create_service",
+     {"name": "svc", "namespace": "shop", "service_type": "nodeport", "tcp": ["80:30080"], "node_port": 30080}, "not written beside the node port"),
 ])
 @pytest.mark.asyncio
 async def test_every_generator_refusal(cluster, prompt, action, params, reason):

@@ -57,6 +57,7 @@ from .client import (
     mask_values,
     nonresource_path,
     pod_secret_refs,
+    safe_error,
     sub_path,
     without_fingerprints,
 )
@@ -1240,8 +1241,21 @@ def risk(op: dict) -> dict:
         tier, reversible = "high", False
         reasons.append("a port-forward sends raw bytes to a port inside the pod; what they do there cannot be dry-run or undone")
     elif verb == "proxy":
-        tier, reversible = ("medium" if op.get("method") in ("GET", "HEAD") else "high"), False
+        reads = op.get("method") in ("GET", "HEAD")
+        kubelet = op["kind"] == "Node" and not op["resource"]["group"]
+        tier, reversible = ("medium" if reads and (not kubelet or node_proxy_safe(op)) else "high"), False
         reasons.append("a proxied request reaches the workload directly; what it does there cannot be dry-run")
+        if kubelet and tier == "high":
+            reasons.append(
+                f"it reaches the node's kubelet API ({op.get('path') or '/'}), which serves node log files, its configuration "
+                "and every pod spec on the node: data that pattern scrubbing cannot be sure to clean"
+            )
+    elif sub == "ephemeralcontainers":
+        tier, reversible = "high", False
+        reasons.append(
+            "an ephemeral container runs a command inside a running pod with that pod's access, like exec, and it cannot be "
+            "removed from the pod afterwards"
+        )
     elif sub in ("eviction", "binding", "token", "approval"):
         tier, reversible = "high", False
         reasons.append({
@@ -1262,6 +1276,17 @@ def risk(op: dict) -> dict:
         if not reversible:
             reasons.append(f"a change to a {kind} cannot be put back from what this proposal shows")
     return {"risk_tier": tier, "reversible": reversible, "reasons": reasons}
+
+
+# kubelet paths a GET through a Node's proxy may read at the medium tier: health, resource statistics and metrics,
+# which hold no log text, configuration or pod spec.
+NODE_PROXY_SAFE_PATHS = ("/healthz", "/stats/summary", "/metrics", "/metrics/resource", "/metrics/cadvisor", "/metrics/probes")
+
+
+def node_proxy_safe(op: dict) -> bool:
+    """Whether a proxied request to a Node is a GET or HEAD of one of `NODE_PROXY_SAFE_PATHS`."""
+    path = "/" + str(op.get("path") or "/").strip("/")
+    return op.get("method") in ("GET", "HEAD") and path in NODE_PROXY_SAFE_PATHS
 
 
 SELF_NAMESPACE_ENV = "K8S_AGENT_SELF_NAMESPACE"
@@ -1298,6 +1323,18 @@ def touches_self(op: dict, identity: dict) -> bool:
     if op.get("namespace") != namespace:
         return False
     return op["verb"] == "deletecollection" or not names or named
+
+
+def collection_touches_self(op: dict, state: dict, identity: dict) -> bool:
+    """Whether a deletecollection of a cluster-scoped kind matches the agent itself, from the objects its selector
+    matched (`observe`): its namespace (a Namespace delete), an object named like one of its own, or more matches
+    than are listed by name (what the rest holds cannot be told)."""
+    if op["verb"] != "deletecollection" or op["resource"]["namespaced"] or not identity.get("namespace"):
+        return False
+    matched = [m for m in state.get("matched") or [] if isinstance(m, dict)]
+    if (state.get("count") or 0) > len(matched):
+        return True
+    return any(touches_self({**op, "verb": "delete", "name": m.get("name")}, identity) for m in matched)
 
 
 # ---------------------------------------------------------------- what people see
@@ -1553,11 +1590,14 @@ _TEMPLATE_WORDS = {
 }
 
 
-def template_facts(op: dict) -> dict:
+def template_facts(op: dict, current: dict | None = None) -> dict:
     """What a write to a pod template (a Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob) adds to
     its rating: `{"reasons", "touches_secrets"}`. A privileged container, the node's filesystem, network or
     process namespaces, another ServiceAccount, or a Secret mounted or read into the environment each make it at
-    least `high`: whoever gets the pod gets what it can reach."""
+    least `high`: whoever gets the pod gets what it can reach. An ephemeral container that targets a container, or
+    is added to a pod (`current`, read sanitized) that shares its process namespace, can read the other
+    containers' environment and mounted Secrets. A token request issues a credential and a certificate approval
+    lets a certificate be signed: both touch secrets."""
     reasons: list[str] = []
     secrets = False
     body = op.get("body")
@@ -1583,8 +1623,38 @@ def template_facts(op: dict) -> dict:
             found = [word for word in _TEMPLATE_WORDS if word in text and (word != "privileged" or '"privileged": true' in text or "/privileged" in text)]
             reasons += list(dict.fromkeys(_TEMPLATE_WORDS[word] for word in found))
             secrets = any("ecret" in word for word in found)
-    touches_secrets = secrets or (op["kind"] == "Secret" and not op["resource"]["group"]) or has_refs(body)
+    if op["verb"] in ("update", "patch") and _is_pod(op) and op.get("subresource") == "ephemeralcontainers":
+        current_spec = (current or {}).get("spec") if isinstance(current, dict) else None
+        shared = isinstance(current_spec, dict) and current_spec.get("shareProcessNamespace") is True
+        if "targetContainerName" in json.dumps(body) or shared:
+            secrets = True
+            reasons.append("it shares the processes of the pod's containers, whose environment and mounted Secrets it can read")
+    issues = op.get("subresource") == "token" and op["kind"] == "ServiceAccount" and not op["resource"]["group"]
+    touches_secrets = secrets or (op["kind"] == "Secret" and not op["resource"]["group"]) or has_refs(body) or issues or approves_certificate(op)
     return {"reasons": reasons, "touches_secrets": touches_secrets}
+
+
+def _is_pod(op: dict) -> bool:
+    return op["kind"] == "Pod" and not op["resource"]["group"]
+
+
+def approves_certificate(op: dict) -> bool:
+    """Whether a write to a CertificateSigningRequest's `approval` subresource sets an `Approved` condition (a
+    merge, strategic or apply body, an update's object, or a JSON patch value)."""
+    if op["verb"] not in ("update", "patch") or op["kind"] != "CertificateSigningRequest" or op.get("subresource") != "approval":
+        return False
+
+    def approved(value) -> bool:
+        if isinstance(value, dict):
+            if value.get("type") == "Approved" and value.get("status") in (None, "True"):
+                return True
+            return any(approved(v) for v in value.values())
+        if isinstance(value, list):
+            return any(approved(v) for v in value)
+        return False
+
+    body = op.get("body")
+    return approved([s.get("value") for s in body if isinstance(s, dict)] if isinstance(body, list) else body)
 
 
 def _mask_all(value):
@@ -1821,6 +1891,30 @@ async def execute(kube, op: dict, dry_run: bool, scrub: tuple = ()) -> dict:
     raise ValueError(f"unknown verb {verb!r}")
 
 
+async def delete_matched(kube, op: dict, matched: list[dict], scrub: tuple = ()) -> dict:
+    """An approved deletecollection run as one delete per object its selector matched when it was proposed, each with
+    that object's uid as a precondition, so that nothing matching only now is deleted. An object already gone (404) or
+    replaced by another of its name (409, the uid differs) is skipped. A failure before any delete is raised as it
+    is (nothing was deleted); one after some were deleted is raised without a status, saying how many were."""
+    kind = kind_of({**op, "subresource": None})
+    options = {k: v for k, v in (op.get("options") or {}).items() if k in ("gracePeriodSeconds", "propagationPolicy")}
+    deleted, skipped = [], []
+    for item in matched:
+        try:
+            raw = await kube.delete_clean(kind, item["name"], item.get("namespace") or op.get("namespace"), False,
+                                          {**options, "preconditions": {"uid": item["uid"]}}, scrub=scrub)
+        except Exception as exc:  # noqa: BLE001
+            status = api_status(exc)
+            if status in (404, 409):
+                skipped.append({"name": item["name"], "why": "already gone" if status == 404 else "replaced by another object of that name"})
+                continue
+            if not deleted:
+                raise
+            raise RuntimeError(f"{len(deleted)} of {len(matched)} object(s) were deleted, then the delete of {item['name']} failed: {safe_error(exc, scrub)}") from None
+        deleted.append(identity(raw) if isinstance(raw, dict) else {"name": item["name"]})
+    return {"items": deleted, "skipped": skipped, "per_object": True}
+
+
 def summarize(op: dict, raw) -> dict:
     """What an answer says in a few fields: enough for a result, never the whole object."""
     if op["verb"] == "portforward":
@@ -1842,6 +1936,8 @@ def summarize(op: dict, raw) -> dict:
         out = {"kind": "Status", "status": raw.get("status"), **({"message": bounded(str(raw["message"]), 300)} if raw.get("message") else {})}
     if op["verb"] == "deletecollection" and isinstance(raw.get("items"), list):
         out["deleted"] = len(raw["items"])
+        if raw.get("skipped"):
+            out["skipped"] = raw["skipped"]
     if op.get("subresource") == "scale" and isinstance(raw.get("spec"), dict):
         out["replicas"] = raw["spec"].get("replicas")
     if is_review(op) and isinstance(raw.get("status"), dict):

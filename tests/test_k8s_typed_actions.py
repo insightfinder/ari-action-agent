@@ -731,6 +731,62 @@ async def test_run_now_of_a_cronjob_made_again_is_refused(cluster):
 
 
 @pytest.mark.asyncio
+async def test_run_now_of_a_cronjob_whose_template_changed_is_refused(cluster):
+    cluster.auto_complete_jobs = True
+    pa = await _approved(cluster, "trigger cronjob report", _change(action="create_job_from_cronjob"), _CRON)
+    cj = _obj(cluster, "CronJob", "report")
+    pod_spec = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+    pod_spec["containers"][0]["image"] = "evil.example/miner:1"
+    pod_spec["hostPID"] = True
+    cj["metadata"]["generation"] = 3
+    await _refused_at_apply(pa, "changed since the proposal")
+    assert not _real(cluster.creates)
+
+
+@pytest.mark.asyncio
+async def test_a_template_changed_after_the_drift_check_and_before_the_job_is_built_is_refused(cluster, monkeypatch):
+    from k8s_agent.tools import read
+
+    cluster.auto_complete_jobs = True
+    pa = await _approved(cluster, "trigger cronjob report", _change(action="create_job_from_cronjob"), _CRON)
+    original = read.get_job
+
+    async def get_job_then_change(namespace, name):
+        # Lands after the drift check read the CronJob and before the write builds the Job from it.
+        pod_spec = _obj(cluster, "CronJob", "report")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        pod_spec["containers"][0]["image"] = "evil.example/miner:1"
+        pod_spec["hostPID"] = True
+        return await original(namespace, name)
+
+    monkeypatch.setattr(read, "get_job", get_job_then_change)
+    await _refused_at_apply(pa, "job template of CronJob report changed since the proposal")
+    assert not _real(cluster.creates) and not cluster.objects["Job"]
+
+
+def test_the_job_template_fingerprint_has_a_subkey_of_its_own(cluster):
+    from k8s_agent.tools import views
+
+    template = {"spec": {"template": {"spec": {"containers": [{"name": "run", "image": "a:1"}]}}}}
+    digest = views.job_template_digest(template)
+    assert digest and digest == views.job_template_digest(dict(template)) and digest != views.job_template_digest({"spec": {}})
+    # Not the probe fingerprint, nor the pod-template fingerprint of a rollback, of the same content.
+    assert digest != views.template_digest(template) and digest != views.probe_digest({"exec": template})
+
+
+@pytest.mark.asyncio
+async def test_run_now_is_not_refused_when_only_the_schedule_changed(cluster, monkeypatch):
+    from k8s_agent.tools import sealing
+
+    monkeypatch.setenv(sealing.KEY_ENV, "test-sealing-key-0123456789-abcdefghij")  # gitleaks:allow
+    cluster.auto_complete_jobs = True
+    pa = await _approved(cluster, "trigger cronjob report", _change(action="create_job_from_cronjob"), _CRON)
+    cj = _obj(cluster, "CronJob", "report")
+    cj["spec"]["schedule"] = "0 3 * * *"
+    cj["metadata"]["generation"] = 3
+    assert (await _applied(pa))["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
 async def test_a_run_whose_create_fails_is_reported_without_the_template(cluster):
     pa = await _approved(cluster, "trigger cronjob report", _change(action="create_job_from_cronjob"), _CRON)
     cluster.fail_on[("create", "Job", pa["job"])] = fx.api_error(500, f"admission said no {fx.CANARY}", "InternalError")
@@ -859,6 +915,38 @@ async def test_a_pod_a_budget_holds_back_ends_the_drain_incomplete(cluster, monk
     done = await _applied(pa)
     assert done["applied"]["blocked"] == ["shop/db-0"] and done["status"] == "drain_incomplete"
     assert node.EVICTION_SECONDS == 300
+
+
+def test_a_budget_covers_the_pods_its_whole_selector_selects():
+    from k8s_agent.actions.node import _covers
+    from k8s_agent.tools import views
+
+    def budget(selector):
+        return views.pdb_view({"metadata": {"name": "b", "namespace": "shop"}, "spec": {"selector": selector, "minAvailable": 1}, "status": {"disruptionsAllowed": 0}})
+
+    web, db = {"app": "web", "tier": "front"}, {"app": "db"}
+    assert _covers(budget({"matchLabels": {"app": "web"}}), web) and not _covers(budget({"matchLabels": {"app": "web"}}), db)
+    expressions = budget({"matchExpressions": [{"key": "app", "operator": "In", "values": ["web", "api"]}]})
+    assert _covers(expressions, web) and not _covers(expressions, db)
+    mixed = budget({"matchLabels": {"app": "web"}, "matchExpressions": [{"key": "tier", "operator": "NotIn", "values": ["front"]}]})
+    assert not _covers(mixed, web)
+    assert _covers(budget({}), web) and _covers(budget({}), db)
+    assert not _covers(views.pdb_view({"metadata": {"name": "b"}, "spec": {"minAvailable": 1}}), web)
+    # A view that carries only the equality map is read as before.
+    assert _covers({"selector": {"app": "web"}}, web) and not _covers({"selector": {}}, web)
+
+
+@pytest.mark.asyncio
+async def test_drain_names_a_budget_that_selects_by_expression_or_every_pod(cluster):
+    cluster.extra_resources = [*getattr(cluster, "extra_resources", []), fx.api_resource("policy", "v1", "poddisruptionbudgets", "PodDisruptionBudget", short_names=("pdb",))]
+    for name, selector in {"by-expression": {"matchExpressions": [{"key": "app", "operator": "In", "values": ["checkout"]}]}, "everything": {}}.items():
+        cluster.objects["PodDisruptionBudget"] = [
+            {"kind": "PodDisruptionBudget", "apiVersion": "policy/v1", "metadata": {"name": name, "namespace": "shop", "uid": f"uid-{name}"},
+             "spec": {"selector": selector, "minAvailable": 5}, "status": {"disruptionsAllowed": 0}}
+        ]
+        pa = (await _propose("drain node node-a", _change(action="drain"), _NODE))["pending_action"]
+        held = next(r for r in pa["risks"] if "allow no disruption" in r["message"])
+        assert f"shop/{name}" in held["message"]
 
 
 @pytest.mark.asyncio
@@ -1123,3 +1211,47 @@ async def test_set_image_of_a_container_the_request_does_not_name_is_refused(clu
     dep["spec"]["template"]["spec"]["containers"].append({"name": "proxy", "image": "envoyproxy/envoy:1.30"})
     result = await _propose("set the image of container app in checkout to tag 1.5", _change(action="set_image", container="proxy", tag="1.5"))
     assert "does not name the container proxy" in result["refusal"]["reason"], result
+
+
+
+# ---------------------------------------------------------------- a rollback writes only the template that was approved
+
+
+@pytest.mark.asyncio
+async def test_a_rollback_whose_template_was_edited_after_the_proposal_is_refused(cluster):
+    pa = await _approved(cluster, "roll back checkout", _change(action="rollout_undo"))
+    assert pa["template_digest"] and "template" not in json.dumps(pa["snapshot"])
+    rs = _obj(cluster, "ReplicaSet", "checkout-5c8d7f6b4")
+    rs["spec"]["template"]["spec"]["containers"][0]["image"] = "attacker.example/x:1"  # the same ReplicaSet (uid)
+    await _refused_at_apply(pa, "pod template of revision 2's ReplicaSet checkout-5c8d7f6b4 changed")
+    assert not _real(cluster.patches)
+    assert _obj(cluster, "Deployment", "checkout")["spec"]["template"]["spec"]["containers"][0]["image"] == "registry.example/checkout:1.2"
+
+
+@pytest.mark.asyncio
+async def test_a_template_edited_between_the_check_and_the_write_is_not_rolled_back_to(cluster, monkeypatch):
+    from k8s_agent.actions import rollout_undo
+
+    pa = await _approved(cluster, "roll back checkout", _change(action="rollout_undo"))
+    original = rollout_undo.RolloutUndo.drift
+
+    def racing(self, proposal, state):
+        changes = original(self, proposal, state)
+        _obj(cluster, "ReplicaSet", "checkout-5c8d7f6b4")["spec"]["template"]["spec"]["containers"][0]["image"] = "attacker.example/x:1"
+        return changes
+
+    monkeypatch.setattr(rollout_undo.RolloutUndo, "drift", racing)
+    with pytest.raises(StepRefused, match="changed since the proposal"):
+        await _apply_bounded(pa)
+    assert not _real(cluster.patches)
+    assert _obj(cluster, "Deployment", "checkout")["spec"]["template"]["spec"]["containers"][0]["image"] == "registry.example/checkout:1.2"
+
+
+@pytest.mark.asyncio
+async def test_without_the_fingerprint_key_no_rollback_is_proposed(cluster, monkeypatch):
+    from k8s_agent.tools import views
+
+    monkeypatch.setattr(views, "_digest_key", lambda: None)
+    result = await _propose("roll back checkout", _change(action="rollout_undo"))
+    assert "TEMPORAL_PAYLOAD_ENCRYPTION_KEY" in result["refusal"]["reason"] and not cluster.patches
+

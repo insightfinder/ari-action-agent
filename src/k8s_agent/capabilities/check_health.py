@@ -7,6 +7,7 @@ about an hour; metrics-server may be absent; RBAC may deny a read) — an
 absent signal is never presented as a healthy one.
 """
 
+import asyncio
 import re
 from datetime import datetime, timezone
 
@@ -341,18 +342,23 @@ async def run(ctx: StepContext) -> dict:
         pods = [p for p in selected if governance.owned_by(p, target["kind"], target["name"])]
         workload_incomplete = getattr(selected, "incomplete", False)
     else:
-        deployments = await ctx.tool("list_deployment_views")(namespace)
-        pods = await ctx.tool("list_pods")(namespace)
+        deployments, pods = await asyncio.gather(ctx.tool("list_deployment_views")(namespace), ctx.tool("list_pods")(namespace))
     # The filtered list of a workload's pods is a plain list: the listing's flag is kept separately.
     incomplete = getattr(pods, "incomplete", False) or (scope == "workload" and workload_incomplete)
     if incomplete:
         gaps.append(f"more pods than one listing reads: only the first {len(pods)} were checked")
 
-    try:
-        events = await ctx.tool("list_events")(namespace)
-    except Exception as exc:  # noqa: BLE001 — events are supporting evidence
-        events = []
+    # Events, probe kills and usage are independent reads: read at once.
+    events, kills, metrics = await asyncio.gather(
+        ctx.tool("list_events")(namespace), ctx.tool("list_probe_kills")(namespace), ctx.tool("get_pod_metrics")(namespace), return_exceptions=True
+    )
+    if isinstance(metrics, BaseException):
+        raise metrics
+    if isinstance(events, Exception):  # events are supporting evidence
+        exc, events = events, []
         gaps.append(f"events could not be read: {exc}")
+    elif isinstance(events, BaseException):
+        raise events
     if scope in ("deployment", "workload", "node"):
         own_pods = {p.get("name") for p in pods}
         events = [
@@ -367,14 +373,12 @@ async def run(ctx: StepContext) -> dict:
             "means nothing recent was recorded — not that nothing happened."
         )
 
-    try:
-        # What restarted a container: a probe kill is a Normal event, so list_events (Warning only) misses it.
-        kills = await ctx.tool("list_probe_kills")(namespace)
-    except Exception as exc:  # noqa: BLE001 — supporting evidence, like the events
-        kills = []
+    # What restarted a container: a probe kill is a Normal event, so list_events (Warning only) misses it.
+    if isinstance(kills, Exception):  # supporting evidence, like the events
+        exc, kills = kills, []
         gaps.append(f"probe kills (Killing events) could not be read: {exc}")
-
-    metrics = await ctx.tool("get_pod_metrics")(namespace)
+    elif isinstance(kills, BaseException):
+        raise kills
     usage = metrics.get("usage") or {}
     if metrics.get("gap"):
         gaps.append(metrics["gap"])
@@ -400,16 +404,17 @@ async def run(ctx: StepContext) -> dict:
 
     if options(ctx).get("include_logs", True):
         get_log = ctx.tool("get_pod_log")
+        # A crash loop's previous log, and a probe-killed container's (a slow start mostly shows as running,
+        # restarted now and then, not as CrashLoopBackOff): what it was doing when it was stopped. The first
+        # `_LOG_TAILS` that have one, read a batch at a time.
+        wanted = [
+            f for f in findings
+            if f["kind"] == "Pod" and (str(f["reason"]).startswith("CrashLoopBackOff") or f.get("killed_by") in ("startup_probe", "liveness_probe"))
+        ]
         tails = 0
-        for finding in findings:
-            if tails >= _LOG_TAILS:
-                break
-            # A crash loop's previous log, and a probe-killed container's (a slow start mostly shows as running,
-            # restarted now and then, not as CrashLoopBackOff): what it was doing when it was stopped.
-            if finding["kind"] == "Pod" and (
-                str(finding["reason"]).startswith("CrashLoopBackOff") or finding.get("killed_by") in ("startup_probe", "liveness_probe")
-            ):
-                tail = await get_log(finding["namespace"], finding["name"], finding.get("container"), True)
+        while wanted and tails < _LOG_TAILS:
+            batch, wanted = wanted[: _LOG_TAILS - tails], wanted[_LOG_TAILS - tails:]
+            for finding, tail in zip(batch, await asyncio.gather(*(get_log(f["namespace"], f["name"], f.get("container"), True) for f in batch))):
                 if tail:
                     finding["previous_log_tail"] = untrusted_block(tail)
                     tails += 1

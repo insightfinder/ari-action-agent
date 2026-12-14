@@ -5,8 +5,9 @@ import structlog
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskManager, TaskStore, TaskUpdater
-from a2a.types import Task
+from a2a.types import Part, Task
 
+from common.a2a_server.approval_token import NOT_STARTED, confirmation_never_started
 from common.a2a_server.executor import _publish_result
 from common.a2a_server.task_store import FileTaskStore
 from common.orchestration.temporal_client import get_temporal_client
@@ -24,10 +25,14 @@ class _CollectingQueue(EventQueue):
         self.events.append(event)
 
 
-async def _persist(store: TaskStore, context: ServerCallContext, task: Task, result: dict) -> None:
+async def _persist(store: TaskStore, context: ServerCallContext, task: Task, result: dict | None) -> None:
+    """Publishes `result` on the task, or with None fails the task with the fixed NOT_STARTED text."""
     queue = _CollectingQueue()
     updater = TaskUpdater(queue, task.id, task.context_id)
-    await _publish_result(updater, result)
+    if result is None:
+        await updater.failed(message=updater.new_agent_message([Part(text=NOT_STARTED)]))
+    else:
+        await _publish_result(updater, result)
     manager = TaskManager(store, context, task.id, task.context_id, None)
     for event in queue.events:
         await manager.process(event)
@@ -36,6 +41,12 @@ async def _persist(store: TaskStore, context: ServerCallContext, task: Task, res
 async def _reconcile_one(store: TaskStore, context: ServerCallContext, task: Task, client) -> None:
     handle = client.get_workflow_handle(task.id)
     result = await handle.result()
+    if confirmation_never_started(task, result):
+        # The API stopped after recording the confirmation as used and before starting its run: the latest run
+        # is still the proposal, so publishing it again would offer a proposal that can no longer be confirmed.
+        logger.warning("task_reconciled_confirmation_not_started", task_id=task.id)
+        await _persist(store, context, task, None)
+        return
     await _persist(store, context, task, result)
 
 

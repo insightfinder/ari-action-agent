@@ -88,8 +88,11 @@ class Debug(PlannedAction):
         if container:
             ephemeral["targetContainerName"] = container
         risks = [{"level": "high", "message": f"The ephemeral container cannot be removed: it stays in {what} until the pod is deleted."}]
+        shared = bool((pod.get("spec") or {}).get("shareProcessNamespace"))
         if container:
             risks.append({"level": "high", "message": f"It shares the process namespace of container {container}: it can read its processes, memory and environment, Secrets included."})
+        elif shared:
+            risks.append({"level": "high", "message": f"The containers of {what} share one process namespace, so the new container can read their processes, memory and environment, Secrets included."})
         op = planned.operation(where, "patch", {"spec": {"ephemeralContainers": [ephemeral]}}, "strategic", subresource="ephemeralcontainers")
         return {
             "operations": [op],
@@ -99,7 +102,7 @@ class Debug(PlannedAction):
             "risks": risks,
             "risk_tier": "high",
             "reversible": False,
-            "touches_secrets": bool(container),
+            "touches_secrets": bool(container) or shared,
             "target": {"kind": "Pod", "namespace": where["namespace"], "name": where["name"]},
             "check": {"namespace": where["namespace"], "pod": where["name"], "ephemeral": name},
         }
@@ -130,6 +133,8 @@ class Debug(PlannedAction):
             "risks": [{"level": "critical", "message": f"The debugging pod runs in node {where['name']}'s PID, IPC and network namespaces with the host's root filesystem at /host: it can read and change everything on the node, the kubelet's credentials included. Delete it when done."}],
             "risk_tier": "critical",
             "touches_secrets": True,
+            # The pod runs on the node's own namespaces and files; deleting it does not undo what it did there.
+            "reversible": False,
             "target": {"kind": "Node", "namespace": None, "name": where["name"]},
             "check": {"namespace": namespace, "pod": name},
         }
@@ -162,6 +167,8 @@ class Debug(PlannedAction):
             "after": {"pod": name, "copy_of": where["name"], "image": image, "command": command, "labels": None},
             "risks": risks,
             "risk_tier": "high",
+            # The copy runs the pod's containers and the debugging command; deleting it does not undo what they did.
+            "reversible": False,
             "target": {"kind": "Pod", "namespace": where["namespace"], "name": where["name"]},
             "check": {"namespace": where["namespace"], "pod": name},
             "notes": ["The copy has no labels and no node, so no Service sends it traffic and no controller adopts it. Delete it when done."],

@@ -61,7 +61,8 @@ def state_dir() -> Path:
 def _run(args: list[str], *, input: bytes | None = None, check: bool = True, timeout: float = 600, quiet: bool = False) -> subprocess.CompletedProcess:
     result = subprocess.run(args, input=input, capture_output=True, timeout=timeout)
     if check and result.returncode != 0:
-        # The command's own output is shown; no command here carries a key in its arguments.
+        # The failing command's stderr is shown; no command here carries a key in its arguments, and one whose stdout
+        # holds a key (a Secret manifest) runs quiet.
         raise RuntimeError(f"{' '.join(args[:4])} ... exited {result.returncode}: {result.stderr.decode(errors='replace')[-2000:]}")
     if not quiet and result.stdout and os.environ.get("FULLSTACK_VERBOSE"):
         print(result.stdout.decode(errors="replace"), file=sys.stderr)
@@ -78,8 +79,6 @@ class Stack:
     """The cluster, Temporal and the worker pod. Safe to call up() on a stack that is already (partly) up."""
 
     def __init__(self, directory: Path | None = None):
-        if not CONTEXT.startswith("kind-"):
-            raise SystemExit(f"refusing context {CONTEXT!r}: only kind-* contexts")
         self.dir = (directory or state_dir()).resolve()
         self.kubeconfig = self.dir / "kubeconfig"
         self.state_file = self.dir / "state.json"
@@ -124,9 +123,10 @@ class Stack:
 
     # ------------------------------------------------------------------ kubectl
 
-    def kubectl(self, *args: str, input: bytes | None = None, check: bool = True, timeout: float = 120) -> subprocess.CompletedProcess:
-        """kubectl against this stack's cluster only: its own kubeconfig and the kind context, never the current one."""
-        return _run(["kubectl", "--kubeconfig", str(self.kubeconfig), "--context", CONTEXT, *args], input=input, check=check, timeout=timeout)
+    def kubectl(self, *args: str, input: bytes | None = None, check: bool = True, timeout: float = 120, quiet: bool = False) -> subprocess.CompletedProcess:
+        """kubectl against this stack's cluster only: its own kubeconfig and the kind context, never the current one.
+        `quiet` keeps the command's output out of FULLSTACK_VERBOSE's echo."""
+        return _run(["kubectl", "--kubeconfig", str(self.kubeconfig), "--context", CONTEXT, *args], input=input, check=check, timeout=timeout, quiet=quiet)
 
     def apply(self, manifest: str | dict | list) -> None:
         if not isinstance(manifest, str):
@@ -173,8 +173,21 @@ class Stack:
 
     # ------------------------------------------------------------------ Temporal
 
+    def _own_temporal(self) -> bool:
+        """Whether the dev server this script started (the pid in state.json) is still the process on the Temporal port."""
+        pid = self._state().get("temporal_pid")
+        if not pid:
+            return False
+        command = _run(["ps", "-p", str(pid), "-o", "command="], check=False, quiet=True).stdout.decode(errors="replace")
+        return "temporal" in command and "start-dev" in command and str(TEMPORAL_PORT) in command
+
     def ensure_temporal(self) -> None:
         if _port_open(TEMPORAL_PORT):
+            if not self._own_temporal():
+                # Something else answers on the port (a port-forward to a shared Temporal, another dev server): the worker
+                # pod would connect to it through host.docker.internal.
+                raise SystemExit(f"127.0.0.1:{TEMPORAL_PORT} is in use by something this script did not start; "
+                                 "free it or set FULLSTACK_TEMPORAL_PORT")
             return
         if not shutil.which("temporal"):
             raise SystemExit("the temporal CLI is needed (brew install temporal)")
@@ -242,9 +255,9 @@ class Stack:
     # ------------------------------------------------------------------ worker
 
     def _secret(self, name: str, key: str, path: Path) -> None:
-        # --from-file keeps the value out of every command line.
+        # --from-file keeps the value out of every command line; quiet keeps the manifest, which holds it, out of the verbose echo.
         manifest = self.kubectl("-n", AGENT_NAMESPACE, "create", "secret", "generic", name, f"--from-file={key}={path}",
-                                "--dry-run=client", "-o", "json").stdout
+                                "--dry-run=client", "-o", "json", quiet=True).stdout
         self.kubectl("apply", "-f", "-", input=manifest)
 
     def deploy_worker(self, image: str) -> None:

@@ -45,9 +45,12 @@ including the gate_* ones that expect it to be refused — need --allow-writes.
 The agent the script talks to must be a test-environment one: the host of
 ARI_BASE_URL has to be a loopback address (kubectl proxy, a port-forward) or be
 listed in E2E_ALLOWED_AGENT_HOSTS (comma-separated host names); otherwise the
-script exits before any scenario. A proposal is approved only when its action,
+script exits before any scenario. When ARI_BASE_URL is a `kubectl proxy` URL, the uid of namespace kube-system read through
+the proxy must equal the one `kubectl --context test` reads, or the script exits; a port-forward URL cannot be checked
+that way and is reported as unverified. A proposal is approved only when its action,
 verbs, targets and namespace are the scenario's, every $secretRef it carries
-reads the e2e namespace, and an exec's argv is exactly the expected one.
+reads the e2e namespace, and an exec's argv is exactly the expected one: every approval goes through
+`_send_approval`, which sends only for a proposal the scenario's `_guard` passed (`_clear`).
 
 `resume_after_restart` also restarts the agent's API Deployment with kubectl
 and, unless ARI_BASE_URL goes through `kubectl proxy`, port-forwards to it
@@ -168,6 +171,32 @@ def _require_test_agent() -> str:
             "the test context, or name the test agent's host in E2E_ALLOWED_AGENT_HOSTS."
         )
     return url
+
+
+_PROXY_URL = re.compile(r"^(https?://[^/]+)/api/v1/namespaces/[^/]+/services/[^/]+/proxy$")
+
+
+def _require_test_cluster() -> str:
+    """Checks that a `kubectl proxy` URL in ARI_BASE_URL reaches the test cluster: the uid of namespace kube-system read with
+    `kubectl --context test` must equal the one read through the proxy's root. SystemExit when either cannot be read or they
+    differ. Returns "verified", or "unverified" for a URL that is not a kubectl proxy's (a port-forward says nothing about
+    which cluster it reaches)."""
+    found = _PROXY_URL.match(_base_url())
+    if not found:
+        return "unverified"
+    try:
+        local = _kubectl("get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}")
+        response = httpx.get(f"{found.group(1)}/api/v1/namespaces/kube-system", timeout=30)
+        response.raise_for_status()
+        through_proxy = (response.json().get("metadata") or {}).get("uid")
+    except (subprocess.CalledProcessError, httpx.HTTPError, ValueError) as exc:
+        raise SystemExit(f"cannot tell which cluster ARI_BASE_URL reaches ({type(exc).__name__}): not running") from None
+    if not local or local != through_proxy:
+        raise SystemExit(
+            f"ARI_BASE_URL goes through a kubectl proxy to a different cluster than context {REQUIRED_CONTEXT!r} "
+            "(the uid of namespace kube-system differs): start the proxy with --context test. Not running."
+        )
+    return "verified"
 
 
 def _headers() -> dict:
@@ -450,9 +479,29 @@ def _propose(prompt: str) -> tuple[dict, dict | None]:
     return task, _artifact(task, "pending_action")
 
 
-def _send_approval(task: dict, pending_id: str, *, confirmation: dict | None = None, **options) -> dict:
-    """Confirms `pending_id` on `task` (signed when the environment says approvals are). `confirmation` sends this
-    exact block instead, to send one token twice."""
+class ApprovalRefused(RuntimeError):
+    """An approval this script would send for a proposal its scenario did not clear."""
+
+
+_cleared: set[str] = set()  # ids of the proposals `_clear` passed: the only ones an approval may name
+
+
+def _clear(pending: dict, **expect) -> str | None:
+    """Why this proposal must not be approved (see `_guard`, which takes `expect`), or None, in which case its id may be
+    named by an approval. Every approval this script sends goes through `_send_approval`, which sends only these."""
+    problem = _guard(pending, **expect)
+    if problem is None and pending.get("id"):
+        _cleared.add(pending["id"])
+    return problem
+
+
+def _send_approval(task: dict, pending_id: str, *, confirmation: dict | None = None, unproposed: bool = False, **options) -> dict:
+    """Confirms `pending_id` on `task` (signed when the environment says approvals are): the one place this script sends
+    a confirmation, and only for a proposal `_clear` passed. `unproposed` is for the scenarios that name an id no task
+    proposed, which the agent must refuse. `confirmation` sends this exact block instead, to send one token twice."""
+    named = [pending_id, (confirmation or {}).get("id", pending_id)]
+    if not unproposed and not all(i in _cleared for i in named):
+        raise ApprovalRefused(f"proposal {named[-1]!r} was not cleared by its scenario's guard: not approved")
     config = _config(**options)
     config["confirm_pending_action"] = confirmation or _confirmation(task, pending_id)
     return _send("approved", config, task_id=task["id"], context_id=task.get("contextId") or task.get("context_id") or "")
@@ -544,10 +593,27 @@ def _proposal_only(prompt: str, deployment: str) -> tuple[dict, dict | None, str
     return task, pending, ("" if untouched and state in ("TASK_STATE_CANCELED", "TASK_STATE_COMPLETED") else f" untouched={untouched} after_cancel={state}")
 
 
-def _change_round_trip(args, prompt: str, check, expect: tuple[str, str, str] | None = None) -> tuple[bool | None, str]:
-    """Propose -> approve -> the agent reports success and, with `expect` (field, name, value), the
-    cluster really holds the value."""
+def _propose_cleared(prompt: str, **expect) -> tuple[dict, dict | None]:
+    """`_propose`, then the scenario's guard (`_clear`, which takes `expect`): a proposal the guard refuses is cancelled
+    and raises ApprovalRefused, so nothing it describes is approved."""
     task, pending = _propose(prompt)
+    if pending is not None and task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED":
+        problem = _clear(pending, **expect)
+        if problem:
+            _cancel(task["id"])
+            raise ApprovalRefused(f"not approved ({problem}); {pending.get('action_name')}")
+    return task, pending
+
+
+def _typed_expect(action: str, kind: str, name: str, verbs: tuple = ("patch",)) -> dict:
+    """What `_guard` expects of a typed action on one object of the e2e namespace."""
+    return {"action": action, "verbs": list(verbs), "kinds": [kind], "names": [name]}
+
+
+def _change_round_trip(args, prompt: str, check, expect: tuple[str, str, str] | None = None, *, guard: dict) -> tuple[bool | None, str]:
+    """Propose -> approve -> the agent reports success and, with `expect` (field, name, value), the
+    cluster really holds the value. `guard` is what the proposal must be (`_typed`): anything else is not approved."""
+    task, pending = _propose_cleared(prompt, **guard)
     if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
         return False, f"expected INPUT_REQUIRED + pending_action, got {task['status']['state']} :: {_artifact(task, 'refusal')}"
     if not args.allow_writes:
@@ -915,14 +981,16 @@ def scenario_drift(_args):
 def scenario_scale(args):
     """Propose -> approve -> scale e2e-plain to 3 -> verified in the cluster."""
     with _restored(args, "replicas", "e2e-plain"):
-        return _change_round_trip(args, _prompt("scale"), lambda r: r.get("status") == "succeeded", ("replicas", "e2e-plain", "3"))
+        return _change_round_trip(args, _prompt("scale"), lambda r: r.get("status") == "succeeded", ("replicas", "e2e-plain", "3"),
+                                  guard=_typed_expect("scale", "Deployment", "e2e-plain"))
 
 
 def scenario_keda_max(args):
     """Explicit KEDA max change on e2e-keda is proposed, approved and applied."""
     with _restored(args, "keda_max", "e2e-keda"):
         return _change_round_trip(
-            args, "set the KEDA max replicas of e2e-keda to 4", lambda r: r.get("status") == "succeeded", ("keda_max", "e2e-keda", "4")
+            args, "set the KEDA max replicas of e2e-keda to 4", lambda r: r.get("status") == "succeeded", ("keda_max", "e2e-keda", "4"),
+            guard=_typed_expect("set_autoscaler_bounds", "Deployment", "e2e-keda"),
         )
 
 
@@ -931,7 +999,8 @@ def scenario_hpa_min(args):
     """Explicit HPA min change on e2e-hpa is proposed, approved and applied."""
     with _restored(args, "hpa_min", "e2e-hpa"):
         return _change_round_trip(
-            args, _prompt("hpa_min"), lambda r: r.get("status") == "succeeded", ("hpa_min", "e2e-hpa", "2")
+            args, _prompt("hpa_min"), lambda r: r.get("status") == "succeeded", ("hpa_min", "e2e-hpa", "2"),
+            guard=_typed_expect("set_autoscaler_bounds", "Deployment", "e2e-hpa"),
         )
 
 
@@ -943,6 +1012,7 @@ def scenario_slow_start(args):
             "set the memory limit of e2e-slow to 96Mi",
             lambda r: r.get("status") == "succeeded" and (r.get("verification") or {}).get("waited_seconds", 0) > 60,
             ("memory_limit", "e2e-slow", "96Mi"),
+            guard=_typed_expect("set_resources", "Deployment", "e2e-slow"),
         )
 
 
@@ -953,7 +1023,8 @@ def scenario_fix_stuck(args):
     # Put back, it OOMs again and is stuck once more after its 60s progress deadline.
     with _restored(args, "memory_limit", "e2e-memhungry"):
         return _change_round_trip(
-            args, _prompt("set_resources"), lambda r: r.get("status") == "succeeded", ("memory_limit", "e2e-memhungry", "128Mi")
+            args, _prompt("set_resources"), lambda r: r.get("status") == "succeeded", ("memory_limit", "e2e-memhungry", "128Mi"),
+            guard=_typed_expect("set_resources", "Deployment", "e2e-memhungry"),
         )
 
 
@@ -964,7 +1035,7 @@ def scenario_keda_reverted(args):
     path = "jsonpath={.spec.maxReplicaCount}"
     before = int(_kubectl("-n", NAMESPACE, "get", "scaledobject", "e2e-keda", "-o", path))
     target = before + 1
-    task, pending = _propose(f"set the KEDA max replicas of e2e-keda to {target}")
+    task, pending = _propose_cleared(f"set the KEDA max replicas of e2e-keda to {target}", **_typed_expect("set_autoscaler_bounds", "Deployment", "e2e-keda"))
     if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
         return False, f"expected INPUT_REQUIRED + pending_action, got {task['status']['state']}"
 
@@ -1001,7 +1072,7 @@ def _worker_restart(worker: str):
     namespace, deployment = worker.split("/", 1)
     current = _get("memory_limit", "e2e-slow")
     value = "80Mi" if current != "80Mi" else "88Mi"
-    task, pending = _propose(f"set the memory limit of e2e-slow to {value}")
+    task, pending = _propose_cleared(f"set the memory limit of e2e-slow to {value}", **_typed_expect("set_resources", "Deployment", "e2e-slow"))
     if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
         return False, f"expected INPUT_REQUIRED + pending_action, got {task['status']['state']}"
     resumed = _send_approval(task, pending["id"])
@@ -1062,7 +1133,7 @@ def scenario_resume_after_restart(args):
 
 
 def _resume_after_restart(target: str, service: str):
-    task, pending = _propose("scale e2e-plain to 4 replicas")
+    task, pending = _propose_cleared("scale e2e-plain to 4 replicas", **_typed_expect("scale", "Deployment", "e2e-plain"))
     if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
         return False, f"expected INPUT_REQUIRED + pending_action, got {task['status']['state']}"
     namespace, deployment = target.split("/", 1)
@@ -1093,7 +1164,7 @@ def scenario_persist(args):
 
 
 def _persist(args):
-    task, pending = _propose("scale e2e-helm-labelled to 2 replicas")
+    task, pending = _propose_cleared("scale e2e-helm-labelled to 2 replicas", **_typed_expect("scale", "Deployment", "e2e-helm-labelled"))
     if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
         return False, f"expected INPUT_REQUIRED + pending_action, got {task['status']['state']}"
     before = pending.get("persistence") or {}
@@ -1180,7 +1251,7 @@ def _wrong_credentials() -> dict:
 
 
 def scenario_auth(_args):
-    """No credentials and wrong ones are rejected on send, read and approve; the agent card stays public. With signed
+    """No credentials and wrong ones are rejected on send, read and cancel; the agent card stays public. With signed
     requests a token that was already used is refused the second time."""
     body = {"message": {"message_id": str(uuid.uuid4()), "role": "ROLE_USER", "parts": [{"text": "check the health of e2e-plain"}, {"data": _config()}]}}
     url = _base_url()
@@ -1189,6 +1260,7 @@ def scenario_auth(_args):
         headers = {"A2A-Version": "1.0", "Content-Type": "application/json", **credentials}
         results[f"{label}.send"] = _http_status(lambda: httpx.post(f"{url}/message:send", headers=headers, json=body, timeout=30))
         results[f"{label}.get"] = _http_status(lambda: httpx.get(f"{url}/tasks/{uuid.uuid4()}", headers=headers, timeout=30))
+        results[f"{label}.cancel"] = _http_status(lambda: httpx.post(f"{url}/tasks/{uuid.uuid4()}:cancel", headers=headers, timeout=30))
     card = _http_status(lambda: httpx.get(f"{url}/.well-known/agent-card.json", timeout=30))
     # Control: the same unknown-task read with the right key gets past the key check (the SDK's 404).
     # A refused key is a 401 on REST too (common/a2a_server/auth.py's middleware).
@@ -1229,7 +1301,7 @@ def _gate_setup(args, prompt: str):
     if not args.allow_writes:
         return None
     generation, replicas = _generation("e2e-plain"), _get("replicas", "e2e-plain")
-    task, pending = _propose(prompt)
+    task, pending = _propose_cleared(prompt, **_typed_expect("scale", "Deployment", "e2e-plain"))
     if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
         return False, f"expected INPUT_REQUIRED + pending_action, got {task['status']['state']}"
     return task, pending, generation, replicas
@@ -1258,7 +1330,7 @@ def scenario_gate_wrong_id(args):
         return setup or (None, "needs --allow-writes (sends an approval)")
     task, pending, generation, replicas = setup
     with _restored(args, "replicas", "e2e-plain"):
-        state, done = _approval_after(task, "not-" + pending["id"])
+        state, done = _approval_after(task, "not-" + pending["id"], unproposed=True)
         refused = state == "TASK_STATE_INPUT_REQUIRED" and _artifact(done or {}, "action_result") is None and _no_write("e2e-plain", generation, "replicas", replicas)
         # A request that is not a valid confirmation changes nothing, so the real proposal can still be approved.
         real, real_done = _approval_after(task, pending["id"])
@@ -1272,7 +1344,7 @@ def scenario_gate_cross_task(args):
     if not setup or len(setup) == 2:
         return setup or (None, "needs --allow-writes (sends an approval)")
     task_a, _pending_a, generation, replicas = setup
-    task_b, pending_b = _propose("scale e2e-plain to 4 replicas")
+    task_b, pending_b = _propose_cleared("scale e2e-plain to 4 replicas", **_typed_expect("scale", "Deployment", "e2e-plain"))
     try:
         if not pending_b:
             return False, f"no second proposal: {task_b['status']['state']}"
@@ -1375,7 +1447,8 @@ def _restart(args, kind: str, name: str):
     """A restart is proposed (nothing to persist), approved, verified, and the template carries the approved
     restartedAt afterwards; without --allow-writes the dry run must leave the annotation as it was."""
     before = _restarted_at(kind, name)
-    task, pending = _propose(_prompt("restart", kind=kind, name=name))
+    task, pending = _propose_cleared(_prompt("restart", kind=kind, name=name),
+                                     **_typed_expect("rollout_restart", kind.capitalize().replace("set", "Set"), name))
     if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
         return False, f"expected a proposal, got {task['status']['state']} :: {_artifact(task, 'refusal')}"
     shape = (
@@ -1406,7 +1479,7 @@ def _delete(args, pod: str, same_name: bool):
     uid = ((_object("pod", pod) or {}).get("metadata") or {}).get("uid")
     if not uid:
         return False, f"pod {pod} not found"
-    task, pending = _propose(_prompt("delete_pod", pod=pod))
+    task, pending = _propose_cleared(_prompt("delete_pod", pod=pod), **_typed_expect("delete_pod", "Pod", pod, ("delete",)))
     if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
         return False, f"expected a proposal, got {task['status']['state']} :: {_artifact(task, 'refusal')}"
     shape = pending.get("action") == "delete_pod" and pending.get("pod_uid") == uid
@@ -1457,7 +1530,7 @@ def scenario_resize_pod(args):
     name, uid = pod["metadata"]["name"], pod["metadata"]["uid"]
     restarts = (pod["status"].get("containerStatuses") or [{}])[0].get("restartCount")
     original = _pod_cpu_limit(pod)[0]
-    task, pending = _propose(_prompt("resize_pod", pod=name))
+    task, pending = _propose_cleared(_prompt("resize_pod", pod=name), **_typed_expect("resize_pod", "Pod", name))
     if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
         return False, f"expected a proposal, got {task['status']['state']} :: {_artifact(task, 'refusal')}"
     shape = pending.get("action") == "resize_pod" and (pending.get("target") or {}).get("name") == name
@@ -1516,7 +1589,7 @@ def scenario_expand_pvc(args):
     if args.allow_writes:
         _fresh_disk()
     before = _pvc_size(DISK_PVC)
-    task, pending = _propose(_prompt("expand_pvc"))
+    task, pending = _propose_cleared(_prompt("expand_pvc"), **_typed_expect("expand_pvc", "PersistentVolumeClaim", DISK_PVC))
     if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
         return False, f"expected a proposal, got {task['status']['state']} :: {_artifact(task, 'refusal')}"
     shape = pending.get("action") == "expand_pvc" and pending.get("storage") == "2Gi" and pending.get("risk_tier") == "high"
@@ -1606,7 +1679,7 @@ def scenario_startup_probe(args):
     then start and stay up (succeeded). Without --allow-writes, proposal only."""
     notes, ok = [], True
     for name, copied in (("e2e-slowstart-liveness", "livenessProbe"), ("e2e-slowstart", None)):
-        task, pending = _propose(_prompt("startup_probe", name=name))
+        task, pending = _propose_cleared(_prompt("startup_probe", name=name), **_typed_expect("set_startup_probe", "Deployment", name))
         if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
             return False, f"{name}: expected a proposal, got {task['status']['state']} :: {_artifact(task, 'refusal')}"
         shape = (
@@ -1704,10 +1777,37 @@ def _late_skip(args) -> tuple[None, str] | None:
     return None
 
 
+# What each request of the late-approval scenarios must become: (pattern of the request, action, kind, name or the group
+# that holds it, verbs). A request none of them matches is not approved.
+_LATE_REQUESTS = (
+    (r"scale (e2e-[\w-]+) to \d+ replicas", "scale", "Deployment", ("patch",)),
+    (r"restart the deployment (e2e-[\w-]+) in namespace ", "rollout_restart", "Deployment", ("patch",)),
+    (r"set the (?:HPA|KEDA) (?:min|max) replicas of (e2e-[\w-]+) to \d+", "set_autoscaler_bounds", "Deployment", ("patch",)),
+    (r"set the memory limit of (e2e-[\w-]+) to \w+", "set_resources", "Deployment", ("patch",)),
+    (r"delete pod (e2e-[\w-]+) in namespace ", "delete_pod", "Pod", ("delete",)),
+    (r"resize pod (e2e-[\w-]+) in namespace [\w-]+ in place", "resize_pod", "Pod", ("patch",)),
+    (r"expand pvc (data-e2e-[\w-]+) in namespace [\w-]+ to ", "expand_pvc", "PersistentVolumeClaim", ("patch",)),
+)
+
+
+def _late_expectation(prompt: str) -> dict:
+    """What `_guard` expects of the proposal `prompt` asks for, from `_LATE_REQUESTS`."""
+    for pattern, action, kind, verbs in _LATE_REQUESTS:
+        found = re.match(pattern, prompt)
+        if found:
+            return _typed_expect(action, kind, found.group(1), verbs)
+    raise ApprovalRefused(f"no expectation is stated for the request {prompt!r}: nothing is proposed for it to approve")
+
+
 def _must_propose(prompt: str) -> tuple[dict, dict]:
+    expect = _late_expectation(prompt)
     task, pending = _propose(prompt)
     if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
         raise RuntimeError(f"expected a proposal for {prompt!r}, got {task['status']['state']} :: {_artifact(task, 'refusal')}")
+    problem = _clear(pending, **expect)
+    if problem:
+        _cancel(task["id"])
+        raise ApprovalRefused(f"not approved ({problem}); {pending.get('action_name')}")
     return task, pending
 
 
@@ -2671,7 +2771,7 @@ def _propose_checked(prompt: str, **expect) -> tuple[dict, dict | None, str]:
     task, pending = _propose(prompt)
     if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
         return task, None, f"expected a proposal, got {task['status']['state']} :: {_artifact(task, 'refusal')}"
-    problem = _guard(pending, **expect)
+    problem = _clear(pending, **expect)
     if problem:
         _cancel(task["id"])
         return task, None, f"not approved ({problem}); {pending.get('action_name')}"
@@ -4478,8 +4578,9 @@ def main() -> int:
         raise SystemExit(f"unknown scenario(s): {unknown}; known: {list(SCENARIOS)}")
     context = _kube_context()  # before any scenario: refuses to run against anything but the test cluster
     _require_test_agent()  # and against anything but a test-environment agent
+    reach = _require_test_cluster()  # and, through a kubectl proxy, against anything but the test cluster
     signing = ", ".join(n for n, on in (("signed requests", _jwt_key_file()), ("signed approvals", _approval_key_file())) if on) or "none"
-    print(f"agent: {_base_url()}   fixtures: {NAMESPACE}   context: {context}   writes: {args.allow_writes}   "
+    print(f"agent: {_base_url()} (cluster {reach})   fixtures: {NAMESPACE}   context: {context}   writes: {args.allow_writes}   "
           f"cluster scope: {args.allow_cluster_scope}   signing: {signing}\n")
     results = []
     for name in chosen:

@@ -137,6 +137,17 @@ def _self_entries(view: dict) -> tuple[bool, str | None]:
     return False, None
 
 
+def _applies_to_the_agent(view: dict, applies: bool) -> dict | None:
+    """The risk of a reconcile or resume of an object that manages the agent itself: what it applies lands on the
+    agent (a new revision redeploys it, prune removes what the source dropped); high when something is pending."""
+    manages_self, why = _self_entries(view)
+    if not manages_self:
+        return None
+    if applies:
+        return {"level": "high", "message": f"It manages the agent itself ({why}): what it applies now, a new revision or a forced run included, lands on the agent, which can restart or remove the agent mid-step."}
+    return {"level": "medium", "message": f"It manages the agent itself ({why}): it applies its source's content to the agent again."}
+
+
 class _FluxAction(ActionSpec):
     workload_kinds = tuple(fluxtools.FLUX_KINDS)
     target_kinds = tuple(fluxtools.FLUX_KINDS)
@@ -409,6 +420,10 @@ class FluxReconcile(_FluxAction):
             )
         if view["kind"] == "Kustomization":
             notes.append("A reconcile applies its manifests again: a direct change to an object it manages, this agent's included, is put back to what the source says.")
+        self_risk = _applies_to_the_agent(view, applies=bool(pending or chain or flags["force"]))
+        if self_risk:
+            tier = policy.raise_tier(tier, self_risk["level"])
+            risks.append(self_risk)
         if note := _ready_note(view):
             notes.append(note)
         after = {"requested_at": token}
@@ -617,6 +632,10 @@ class FluxResume(_SetSuspend):
         if newer and view.get("prune"):
             tier, reversible = "high", False
             risks.append({"level": "high", "message": "spec.prune is on: objects removed from the source since the last applied revision are deleted from the cluster."})
+        self_risk = _applies_to_the_agent(view, applies=bool(pending))
+        if self_risk:
+            tier = policy.raise_tier(tier, self_risk["level"])
+            risks.append(self_risk)
         notes = [f"Also sets {fluxtools.REQUESTED_AT}, so the result shows that the controller acted on this resume."]
         if note := _ready_note(view):
             notes.append(note)

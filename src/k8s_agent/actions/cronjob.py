@@ -15,7 +15,9 @@ Each is proposed only when the request itself asks for it (`policy.asks_suspend_
   what is approved, so a retried apply finds the Job and only verifies. The body is built from the live CronJob
   inside the write tools (`build_operations`), never carried in the proposal (a template holds env values), with
   an owner reference to the approved CronJob (its uid) and the `cronjob.kubernetes.io/instantiate: manual`
-  annotation, as kubectl writes them. A run that started cannot be undone: `reversible` is false. The CronJob
+  annotation, as kubectl writes them. The template is read when the write runs, so the proposal holds a keyed
+  fingerprint of it and an apply after the template changed is refused as drift. A run that started cannot be undone:
+  `reversible` is false. The CronJob
   controller does not count a manual Job among its active runs (checked on test, 2026-11-25), so
   `concurrencyPolicy` does not hold a scheduled run back beside it: with a run already active it is a `high` risk.
   Verified by the Job itself (`rollout.wait_job`): complete, failed, or started and still running.
@@ -25,8 +27,10 @@ import copy
 import secrets
 import string
 
+from common.capabilities_base import StepRefused
+
 from ..stepkit import refusal
-from ..tools import governance, policy
+from ..tools import governance, policy, views
 from .base import ActionSpec, Operation, run_scrubbed, template_literals, with_uid
 
 INSTANTIATE = "cronjob.kubernetes.io/instantiate"
@@ -274,7 +278,11 @@ class CreateJobFromCronJob(_CronJobAction):
         meta = raw.get("metadata") or {}
         if action.get("cronjob_uid") and meta.get("uid") != action["cronjob_uid"]:
             raise ValueError(f"CronJob {action['cronjob']} was deleted and created again since the proposal")
-        template = copy.deepcopy((raw.get("spec") or {}).get("jobTemplate") or {})
+        live = (raw.get("spec") or {}).get("jobTemplate") or {}
+        # The template read for the drift check can have changed since: the Job is made only from the one approved.
+        if action.get("template_digest") and views.job_template_digest(live) != action["template_digest"]:
+            raise StepRefused(f"the job template of CronJob {action['cronjob']} changed since the proposal, so no Job was made from it. Nothing was changed.")
+        template = copy.deepcopy(live)
         template_meta = template.get("metadata") or {}
         body = {
             "apiVersion": "batch/v1",
@@ -306,7 +314,10 @@ class CreateJobFromCronJob(_CronJobAction):
         return {"resource": "Job", "name": meta.get("name") or action.get("job"), "created": True}
 
     def patch_action(self, proposal):
-        return {k: proposal.get(k) for k in ("action", "namespace", "deployment", "cronjob", "cronjob_uid", "job")}
+        return {
+            **{k: proposal.get(k) for k in ("action", "namespace", "deployment", "cronjob", "cronjob_uid", "job")},
+            "template_digest": (proposal.get("snapshot") or {}).get("template_digest"),
+        }
 
     async def load_apply_state(self, ctx, target, proposal):
         """At approval also the Job the proposal named: an earlier attempt of this step may have made it."""
@@ -315,13 +326,22 @@ class CreateJobFromCronJob(_CronJobAction):
         return state
 
     def snapshot(self, state):
-        return {"uid": state["cronjob"].get("uid")}
+        cj = state["cronjob"]
+        return {"uid": cj.get("uid"), "generation": cj.get("generation"), "template_digest": cj.get("template_digest")}
 
     def drift(self, proposal, state):
         cj, snapshot = state["cronjob"], proposal["snapshot"]
         changes = []
         if snapshot.get("uid") and cj.get("uid") != snapshot.get("uid"):
             changes.append(f"CronJob {cj['name']} was deleted and created again")
+        else:
+            # The Job is built from the CronJob as it is when it runs: a template that changed since the proposal
+            # was not rated or approved.
+            if snapshot.get("template_digest"):
+                if cj.get("template_digest") != snapshot["template_digest"]:
+                    changes.append(f"the job template of CronJob {cj['name']} changed since the proposal")
+            elif snapshot.get("generation") is not None and cj.get("generation") != snapshot["generation"]:
+                changes.append(f"CronJob {cj['name']} changed since the proposal (generation {snapshot['generation']} -> {cj.get('generation')})")
         if state.get("job") is not None:
             # Only an earlier attempt of this step can have made a Job of this name (it was drawn at random when
             # the proposal was made); the first attempt treats it as someone else's.

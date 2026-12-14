@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -663,6 +664,7 @@ def agent(keys, monkeypatch):
 
     monkeypatch.setattr(live.httpx, "post", post)
     monkeypatch.setattr(live.httpx, "get", get)
+    monkeypatch.setattr(live, "_cleared", {APP_PENDING["id"]})  # the proposal the scenario's guard passed
     yield temporal, APP_PENDING
     reset_caches()
 
@@ -681,7 +683,8 @@ def test_the_script_proposes_waits_and_approves_through_the_real_app_with_signed
     paused_again, _ = live._wait(live._send_approval(task, "pa1", confirmation=block)["id"])
     assert paused_again["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"  # the first change ran; a second proposal waits
     [confirmed] = temporal.confirmations
-    assert confirmed["approval"]["approver"] == "carol@example.com" and confirmed["approval"]["pending_action_id"] == "pa1"
+    approval = confirmed["config"]["verified_approval"]
+    assert approval["approver"] == "carol@example.com" and approval["pending_action_id"] == "pa1"
 
     # Replayed, either way: refused, and nothing more runs. The task keeps waiting on its second proposal (a refused
     # confirmation used to end the task, which let one bad request cost a pending approval).
@@ -1257,14 +1260,28 @@ def test_every_new_scenario_runs_to_its_end_without_an_error_of_its_own(monkeypa
     pending = {"id": "p", "action": live.GENERIC, "action_name": "x", "verbs": ["create"], "targets": [{"kind": "ConfigMap", "namespace": live.NAMESPACE, "name": "x"}],
                "categories": [], "risk_tier": "high", "reversible": False, "dry_run": [{"status": "ok"}], "operations_display": [{}]}
     result = {"ran": True, "kubernetes_change": True, "action": live.GENERIC, "status": "succeeded", "applied": {"done": 1.0}, "operations": [{"outcome": "done", "result": {}}]}
-    monkeypatch.setattr(live, "_propose", lambda prompt: (_task("TASK_STATE_INPUT_REQUIRED", pending_action=pending), pending))
+    restart = {**pending, "action": "rollout_restart", "verbs": ["patch"], "restarted_at": "t", "persistence": {"needed": False},
+               "target": {"kind": "StatefulSet", "namespace": live.NAMESPACE, "name": live.STS},
+               "targets": [{"kind": "StatefulSet", "namespace": live.NAMESPACE, "name": live.STS}]}
+    restart_result = {**result, "action": "rollout_restart", "restarted_at": "t"}
+
+    def propose(prompt):
+        # A typed scenario gets the typed proposal it asked for, so the guard passes it and what follows an approval runs.
+        made = restart if prompt.startswith("restart the statefulset") else pending
+        return _task("TASK_STATE_INPUT_REQUIRED", pending_action=made), made
+
+    monkeypatch.setattr(live, "_propose", propose)
     monkeypatch.setattr(live, "_run", lambda prompt, **options: (_task(), 1.0))
     monkeypatch.setattr(live, "_cancel", lambda task_id: "TASK_STATE_CANCELED")
-    monkeypatch.setattr(live, "_approve", lambda task, p: (_task(action_result=result), 1.0))
+    monkeypatch.setattr(live, "_approve", lambda task, p: (_task(action_result=restart_result if p is restart else result), 1.0))
     if writes:
-        monkeypatch.setattr(live, "_guard", lambda p, **expect: None)  # past the guard, into what follows an approval
+        guard = live._guard
+        # past the guard, into what follows an approval, for the generic stand-in; the typed proposal must pass the real one
+        monkeypatch.setattr(live, "_guard", lambda p, **expect: guard(p, **expect) if p is restart else None)
     ok, note = live.SCENARIOS[name](argparse.Namespace(allow_writes=writes, allow_cluster_scope=True))
     assert ok in (True, False, None) and isinstance(note, str)
+    if name == "statefulset_restart":
+        assert "proposal only" in note if not writes else "succeeded" in note
 
 
 # ---------------------------------------------------------------- fixtures of the new scenarios
@@ -1301,3 +1318,226 @@ def test_the_flux_fixtures_are_the_objects_the_flux_scenarios_name_all_in_the_e2
     assert found[("Kustomization", live.FLUX_KS)]["spec"]["targetNamespace"] == live.NAMESPACE
     assert found[("HelmRelease", live.FLUX_HR)]["spec"]["chart"]["spec"]["sourceRef"] == {"kind": "HelmRepository", "name": live.FLUX_HELMREPO}
     assert not any(d["spec"].get("suspend") for d in docs)  # a suspended object refuses a reconcile
+
+
+# ---------------------------------------------------------------- every approval goes through the guard
+
+
+def _fresh_cleared(monkeypatch):
+    monkeypatch.setattr(live, "_cleared", set())
+
+
+def _scale_pending(pid="p1", **overrides):
+    pending = {"id": pid, "action": "scale", "action_name": "Scale", "verbs": ["patch"], "touches_agent_itself": False,
+               "targets": [{"kind": "Deployment", "namespace": live.NAMESPACE, "name": "e2e-plain"}]}
+    return {**pending, **overrides}
+
+
+def test_a_proposal_the_guard_passed_may_be_approved_and_one_it_refused_may_not(monkeypatch):
+    _fresh_cleared(monkeypatch)
+    sent = []
+    monkeypatch.setattr(live, "_config", lambda **options: {"options": options})
+    monkeypatch.setattr(live, "_send", lambda prompt, config, **kwargs: sent.append(config["confirm_pending_action"]["id"]) or {"id": "t"})
+    task = {"id": "t"}
+    expect = live._typed_expect("scale", "Deployment", "e2e-plain")
+    assert live._clear(_scale_pending("ok"), **expect) is None
+    assert live._clear(_scale_pending("bad", targets=[{"kind": "Deployment", "namespace": "kube-system", "name": "e2e-plain"}]), **expect)
+    live._send_approval(task, "ok")
+    with pytest.raises(live.ApprovalRefused):
+        live._send_approval(task, "bad")
+    with pytest.raises(live.ApprovalRefused):
+        live._send_approval(task, "never-seen")
+    assert sent == ["ok"]
+
+
+def test_an_approval_block_naming_another_proposal_is_held_to_the_same_rule(monkeypatch):
+    _fresh_cleared(monkeypatch)
+    sent = []
+    monkeypatch.setattr(live, "_config", lambda **options: {"options": options})
+    monkeypatch.setattr(live, "_send", lambda prompt, config, **kwargs: sent.append(config) or {"id": "t"})
+    live._clear(_scale_pending("ok"), **live._typed_expect("scale", "Deployment", "e2e-plain"))
+    with pytest.raises(live.ApprovalRefused):
+        live._send_approval({"id": "t"}, "ok", confirmation={"id": "other"})
+    assert sent == []
+
+
+def test_an_id_no_task_proposed_may_be_sent_only_when_the_scenario_says_so(monkeypatch):
+    _fresh_cleared(monkeypatch)
+    sent = []
+    monkeypatch.setattr(live, "_config", lambda **options: {"options": options})
+    monkeypatch.setattr(live, "_send", lambda prompt, config, **kwargs: sent.append(config["confirm_pending_action"]["id"]) or {"id": "t"})
+    with pytest.raises(live.ApprovalRefused):
+        live._send_approval({"id": "t"}, "not-a-proposal")
+    live._send_approval({"id": "t"}, "not-a-proposal", unproposed=True)
+    assert sent == ["not-a-proposal"]
+
+
+def test_a_proposal_that_is_not_what_the_scenario_asked_is_cancelled_and_never_approved(monkeypatch):
+    _fresh_cleared(monkeypatch)
+    cancelled = []
+    wrong = _scale_pending("w", action="kube_operations")
+    monkeypatch.setattr(live, "_propose", lambda prompt: (_task("TASK_STATE_INPUT_REQUIRED", pending_action=wrong), wrong))
+    monkeypatch.setattr(live, "_cancel", lambda task_id: cancelled.append(task_id) or "TASK_STATE_CANCELED")
+    with pytest.raises(live.ApprovalRefused, match="not 'scale'"):
+        live._propose_cleared("scale e2e-plain to 3 replicas", **live._typed_expect("scale", "Deployment", "e2e-plain"))
+    assert cancelled == ["t1"] and "w" not in live._cleared
+
+
+@pytest.mark.parametrize(
+    ("prompt", "action", "kind", "name", "verbs"),
+    [
+        ("scale e2e-plain to 3 replicas", "scale", "Deployment", "e2e-plain", ["patch"]),
+        ("restart the deployment e2e-plain in namespace ari-k8s-e2e", "rollout_restart", "Deployment", "e2e-plain", ["patch"]),
+        ("set the HPA min replicas of e2e-hpa to 2", "set_autoscaler_bounds", "Deployment", "e2e-hpa", ["patch"]),
+        ("set the memory limit of e2e-plain to 48Mi", "set_resources", "Deployment", "e2e-plain", ["patch"]),
+        ("delete pod e2e-plain-abc-1 in namespace ari-k8s-e2e", "delete_pod", "Pod", "e2e-plain-abc-1", ["delete"]),
+        ("resize pod e2e-plain-abc-1 in namespace ari-k8s-e2e in place: cpu limit 100m", "resize_pod", "Pod", "e2e-plain-abc-1", ["patch"]),
+        (live._EXPAND, "expand_pvc", "PersistentVolumeClaim", live.DISK_PVC, ["patch"]),
+    ],
+)
+def test_each_late_request_states_what_it_must_become(prompt, action, kind, name, verbs):
+    assert live._late_expectation(prompt) == {"action": action, "verbs": verbs, "kinds": [kind], "names": [name]}
+
+
+def test_a_late_request_with_no_stated_expectation_proposes_nothing(monkeypatch):
+    monkeypatch.setattr(live, "_propose", lambda prompt: pytest.fail("proposed a request nothing says what to expect of"))
+    with pytest.raises(live.ApprovalRefused, match="no expectation"):
+        live._must_propose("delete everything")
+
+
+_APPROVAL_HELPERS = {"_approve", "_send_approval", "_approval_after", "_late_approve", "_apply_checked"}
+_CLEARING = {"_clear", "_propose_checked", "_propose_cleared", "_must_propose", "_gate_setup", "_step", "_steps", "_proposal_checked_only"}
+
+
+def _functions():
+    import ast
+
+    return [n for n in ast.parse((ROOT / "scripts" / "k8s_agent_live_test.py").read_text()).body if isinstance(n, ast.FunctionDef)]
+
+
+def _calls(fn) -> set[str]:
+    import ast
+
+    return {n.func.id for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+
+
+def test_only_send_approval_builds_a_confirmation():
+    import ast
+
+    for fn in _functions():
+        holds = any(isinstance(n, ast.Constant) and n.value == "confirm_pending_action" for n in ast.walk(fn))
+        assert holds == (fn.name == "_send_approval"), fn.name
+
+
+def test_send_approval_checks_the_guard_before_it_sends():
+    body = next(fn for fn in _functions() if fn.name == "_send_approval")
+    import ast
+
+    assert any(isinstance(n, ast.Name) and n.id == "_cleared" for n in ast.walk(body))
+    assert any(isinstance(n, ast.Raise) for n in ast.walk(body))
+
+
+def test_no_function_sends_an_approval_without_first_clearing_a_proposal_through_the_guard():
+    """Every function that approves (directly or through a helper) either clears its proposal in the same function or is
+    one of the helpers that receive a proposal cleared by their caller; the check that cannot be skipped is in _send_approval."""
+    unguarded = [fn.name for fn in _functions() if _calls(fn) & _APPROVAL_HELPERS and fn.name not in _APPROVAL_HELPERS and not _calls(fn) & _CLEARING]
+    assert unguarded == []
+
+
+# ---------------------------------------------------------------- the agent URL reaches the test cluster
+
+PROXY = "http://127.0.0.1:18001/api/v1/namespaces/ari-k8s-agent/services/ari-k8s-api:80/proxy"
+
+
+class _Reply:
+    def __init__(self, uid=None, status=200):
+        self.status_code, self._uid = status, uid
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise live.httpx.HTTPStatusError("x", request=None, response=self)
+
+    def json(self):
+        return {"metadata": {"uid": self._uid}}
+
+
+def _cluster_check(monkeypatch, *, url=PROXY, local="uid-test", proxied=_Reply("uid-test")):
+    monkeypatch.setenv("ARI_BASE_URL", url)
+    seen = []
+    monkeypatch.setattr(live, "_kubectl", lambda *args: seen.append(args) or local)
+    monkeypatch.setattr(live.httpx, "get", lambda url, **kwargs: seen.append(url) or proxied)
+    return seen
+
+
+def test_a_proxy_that_reaches_the_test_cluster_is_verified_by_the_uid_of_kube_system(monkeypatch):
+    seen = _cluster_check(monkeypatch)
+    assert live._require_test_cluster() == "verified"
+    assert ("get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}") in seen
+    assert "http://127.0.0.1:18001/api/v1/namespaces/kube-system" in seen  # the proxy's root, not the agent's path
+
+
+def test_a_proxy_to_another_cluster_stops_the_run(monkeypatch):
+    _cluster_check(monkeypatch, proxied=_Reply("uid-prod"))
+    with pytest.raises(SystemExit, match="different cluster"):
+        live._require_test_cluster()
+
+
+@pytest.mark.parametrize("local", ["", None])
+def test_a_cluster_uid_nobody_could_read_stops_the_run(monkeypatch, local):
+    _cluster_check(monkeypatch, local=local, proxied=_Reply(None))
+    with pytest.raises(SystemExit, match="different cluster"):
+        live._require_test_cluster()
+
+
+def test_a_proxy_that_does_not_answer_stops_the_run(monkeypatch):
+    _cluster_check(monkeypatch, proxied=_Reply(status=502))
+    with pytest.raises(SystemExit, match="cannot tell which cluster"):
+        live._require_test_cluster()
+    monkeypatch.setattr(live, "_kubectl", lambda *args: (_ for _ in ()).throw(live.subprocess.CalledProcessError(1, "kubectl")))
+    with pytest.raises(SystemExit, match="cannot tell which cluster"):
+        live._require_test_cluster()
+
+
+def test_a_url_that_is_not_a_kubectl_proxy_is_reported_unverified_and_nothing_is_read(monkeypatch):
+    seen = _cluster_check(monkeypatch, url="http://127.0.0.1:18002")
+    assert live._require_test_cluster() == "unverified"
+    assert seen == []
+
+
+def test_main_checks_the_cluster_before_any_scenario(monkeypatch):
+    monkeypatch.setenv("KUBE_CONTEXT", "test")
+    _cluster_check(monkeypatch, proxied=_Reply("uid-prod"))
+    monkeypatch.setattr("sys.argv", ["k8s_agent_live_test.py", "health"])
+    ran = []
+    monkeypatch.setitem(live.SCENARIOS, "health", lambda args: ran.append(1) or (True, ""))
+    with pytest.raises(SystemExit, match="different cluster"):
+        live.main()
+    assert not ran
+
+
+def test_the_auth_scenario_covers_send_read_and_cancel(monkeypatch):
+    monkeypatch.setenv("ARI_BASE_URL", "http://127.0.0.1:18002")
+    monkeypatch.setenv("ARI_API_KEY", "k")
+    monkeypatch.setenv("LLM_API_KEY", "x")
+    seen = []
+
+    def status(method, url, **kwargs):
+        seen.append((method, url.rsplit("/", 1)[-1]))
+        authorised = kwargs.get("headers", {}).get("x-api-key") == "k"
+        return types.SimpleNamespace(status_code=200 if url.endswith("agent-card.json") else 404 if authorised else 401)
+
+    monkeypatch.setattr(live.httpx, "post", lambda url, **kwargs: status("POST", url, **kwargs))
+    monkeypatch.setattr(live.httpx, "get", lambda url, **kwargs: status("GET", url, **kwargs))
+    ok, note = live.scenario_auth(argparse.Namespace())
+    assert ok, note
+    assert note.count("cancel") == 2 and sum(1 for m, tail in seen if m == "POST" and tail.endswith(":cancel")) == 2
+
+
+def test_the_chart_free_worker_takes_only_the_payload_key_from_the_shared_secret():
+    docs = [d for d in yaml.safe_load_all((ROOT / "deploy" / "k8s-agent-e2e" / "agent.yaml").read_text()) if d]
+    containers = {d["metadata"]["name"]: d["spec"]["template"]["spec"]["containers"][0] for d in docs if d["kind"] == "Deployment"}
+    worker = containers["ari-k8s-worker"]
+    assert "envFrom" not in worker  # the API keys in the Secret are the API's
+    keys = {e["name"]: e["valueFrom"]["secretKeyRef"] for e in worker["env"] if "valueFrom" in e}
+    assert keys["TEMPORAL_PAYLOAD_ENCRYPTION_KEY"] == {"name": "ari-k8s-agent-env", "key": "TEMPORAL_PAYLOAD_ENCRYPTION_KEY"}
+    assert containers["ari-k8s-api"]["envFrom"] == [{"secretRef": {"name": "ari-k8s-agent-env"}}]

@@ -32,7 +32,7 @@ it is where the operator's controls sit, each off until its setting is set
 confirmation, and signed approvals (approval_token.py) accept one only with
 a token from the approving service that names this task, this pending
 action and the digest of the proposal as stored here. A refused
-confirmation fails the task before any workflow is started.
+confirmation starts no workflow, and a task paused on a proposal stays paused.
 
 Deliberately out of scope (documented, not an oversight): no fine-grained
 per-capability progress (e.g. "now running verify") as separate status
@@ -41,9 +41,11 @@ executor reports SUBMITTED → WORKING → one terminal state.
 """
 
 import asyncio
+import time
 
 from google.protobuf import json_format
 from google.protobuf.struct_pb2 import Value
+from temporalio.client import WorkflowExecutionStatus
 
 from a2a.server.agent_execution import AgentExecutor, RequestContext, SimpleRequestContextBuilder
 from a2a.server.events import EventQueue
@@ -54,10 +56,14 @@ from a2a.utils.errors import InvalidParamsError
 from common import tracing
 from common.a2a_server.approval_token import (
     CONSUMED_PREFIX,
+    NOT_STARTED,
     VERIFIED_APPROVAL_KEY,
     ApprovalVerifier,
     bare_marker,
+    confirmation_never_started,
+    consumed_at,
     content_digest,
+    last_confirmed_action_id,
     refusal_text,
 )
 from common.a2a_server.audit import AuditLog
@@ -72,6 +78,9 @@ from common.settings import get_settings
 # refused instead (see `_approval_recorded`): 250 x 20 ms.
 _MARKER_WAIT_STEPS = 250
 _MARKER_WAIT_SECONDS = 0.02
+# How old the latest single-use record must be before a repeat confirmation checks whether its run was ever
+# started (see `_confirmed_run_lost`): far longer than the API takes from the record to starting the workflow.
+_LOST_RUN_AFTER_SECONDS = 60
 
 _TERMINAL_STATE_BY_STATUS = {
     "completed": TaskState.TASK_STATE_COMPLETED,
@@ -279,6 +288,23 @@ class AriAgentExecutor(AgentExecutor):
             await asyncio.sleep(_MARKER_WAIT_SECONDS)
         return False
 
+    @staticmethod
+    async def _confirmed_run_lost(task: Task) -> bool:
+        """Whether the latest confirmation recorded on this running task never got its workflow run: its record is
+        older than `_LOST_RUN_AFTER_SECONDS` and the latest run of the task's workflow is a completed one that
+        proposed the confirmed action. False whenever that cannot be told."""
+        action_id = last_confirmed_action_id(task)
+        recorded = consumed_at(task, action_id) if action_id else None
+        if recorded is None or time.time() - recorded < _LOST_RUN_AFTER_SECONDS:
+            return False
+        try:
+            handle = (await get_temporal_client()).get_workflow_handle(task.id)
+            if (await handle.describe()).status != WorkflowExecutionStatus.COMPLETED:
+                return False
+            return confirmation_never_started(task, await handle.result())
+        except Exception:  # noqa: BLE001 - when it cannot be told, the repeat is a duplicate
+            return False
+
     def _audit_task(self, context: RequestContext, method: str, outcome: str, **fields) -> None:
         caller = _caller_of(context)
         self._audit.emit(
@@ -364,6 +390,11 @@ class AriAgentExecutor(AgentExecutor):
             # run again, and the task is not failed, so the result of the run in flight is still published on it.
             used = bool(action_id) and CONSUMED_PREFIX + action_id in metadata
             if task is not None and task.status.state in (TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_SUBMITTED):
+                if await self._confirmed_run_lost(task):
+                    self._audit_task(context, "message/send", "confirmation_not_started", **audit_fields)
+                    await self._begin(context, event_queue, updater)
+                    await self._refuse(updater, NOT_STARTED)
+                    return
                 self._audit_task(context, "message/send", "duplicate_confirmation", **audit_fields)
                 return
             # The operator's switch comes first: with writes off, nothing about the confirmation
@@ -444,8 +475,6 @@ class AriAgentExecutor(AgentExecutor):
             "config": config,
             "confirmed_action": confirmed_action,
         }
-        if approval is not None:
-            workflow_input["approval"] = approval.as_config()
 
         try:
             client = await get_temporal_client()

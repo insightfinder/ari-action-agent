@@ -28,6 +28,7 @@ alone: a chart's HelmRelease and Deployment are often named alike. Several match
 candidates. Any other request that names the same name resolves to the workload.
 """
 
+import asyncio
 import json
 import re
 
@@ -413,12 +414,9 @@ async def run(ctx: StepContext) -> dict:
             }
         )
 
-    # Nodes are read only when no single workload settles it, and a failed read only loses the node match.
-    try:
-        nodes = _nodes_mentioned(ctx.prompt, await ctx.tool("list_nodes")())
-    except Exception:  # noqa: BLE001
-        nodes = []
-    node = nodes[0] if len(nodes) == 1 else None
+    # Nodes are read only when no single workload settles it, while the model decides; a failed read only loses the
+    # node match.
+    nodes_read = asyncio.ensure_future(ctx.tool("list_nodes")())
 
     shortlist = hits or _shortlist(ctx.prompt, workloads, default_ns)
     user_prompt = (
@@ -436,7 +434,14 @@ async def run(ctx: StepContext) -> dict:
         'Use scope "deployment" for a Deployment and "workload" (with its kind) for a StatefulSet, DaemonSet or '
         "CronJob."
     )
-    raw = await ctx.tool("llm_complete")(ctx.config["llm"], _SYSTEM, user_prompt)
+    try:
+        raw = await ctx.tool("llm_complete")(ctx.config["llm"], _SYSTEM, user_prompt)
+    finally:
+        try:
+            nodes = _nodes_mentioned(ctx.prompt, await nodes_read)
+        except Exception:  # noqa: BLE001
+            nodes = []
+    node = nodes[0] if len(nodes) == 1 else None
     try:
         parsed = extract(raw, _SENTINEL)
     except RuntimeError:

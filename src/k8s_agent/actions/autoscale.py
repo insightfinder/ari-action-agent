@@ -4,7 +4,9 @@ The bounds come from the request, each backed by its own words: the maximum alwa
 (the HPA's default, 1, otherwise), the CPU utilization target when it gives one (the HPA controller's default, 80%,
 otherwise). The HPA takes the workload's name unless the request names it.
 
-Refused when it could not work or is not asked: the workload has no scale subresource; an HPA or a KEDA
+Refused when it could not work or is not asked: the workload has no scale subresource; another object controls it
+(a Deployment's ReplicaSet, an operator's StatefulSet: its controller sets the replica count back; as for `scale`, a
+Deployment is not judged by its owner); an HPA or a KEDA
 ScaledObject already scales it (change its bounds with `set_autoscaler_bounds`, or delete it, instead); an HPA of
 that name exists; a container of the pod template has no CPU request (CPU utilization is a share of the request, so
 the HPA could never compute it); min above max. Not having a metrics API is a risk: the HPA is created and waits
@@ -59,6 +61,11 @@ class Autoscale(PlannedAction):
             scale = await planned.read(ctx, kind, namespace, name, where.get("apiVersion"), "scale")
         except Refuse:
             raise Refuse(f"A {kind} has no scale subresource, so an autoscaler cannot scale it.") from None
+        # As `scale` judges it: a Deployment is scaled whatever owns it; any other kind's controller sets its count back.
+        owner = planned.controller_of(obj) if kind != "Deployment" else None
+        if owner:
+            # The autoscaler and the controller would undo each other's replica count.
+            raise Refuse(f"{owner.get('kind')} {owner.get('name')} controls {what} and sets its replica count: autoscale the {owner.get('kind')} instead.")
         maximum = extracted_int(params.get("max"))
         if maximum is None or not policy.quote_in_prompt(params.get("max_quote"), prompt, maximum):
             raise Refuse(f"The request does not state the maximum replica count for the autoscaler of {what}.")

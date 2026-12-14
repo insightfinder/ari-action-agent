@@ -59,8 +59,9 @@ def _summary(obj: dict) -> dict:
 
 
 async def _count(kube, kind, namespace=None, field_selector=None) -> dict:
-    items = await kube.list_clean(kind, namespace, None, field_selector, max_items=MAX_COUNTED)
-    return {"count": len(items), "more": bool(getattr(items, "incomplete", False))}
+    """How many objects match, without reading their content (`Kube.count`): exact, or MAX_COUNTED and `more`."""
+    count, exact = await kube.count(kind, namespace, None, field_selector, max_items=MAX_COUNTED)
+    return {"count": count, "more": not exact}
 
 
 async def namespace_contents(kube, namespace: str) -> dict:

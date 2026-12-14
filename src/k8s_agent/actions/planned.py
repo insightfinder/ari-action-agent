@@ -307,7 +307,9 @@ class PlannedAction(ActionSpec):
       earlier attempt or someone else may have done it), and `retry_before_write` should be False, so an attempt that failed before sending is not retried into
       that doubt;
     - `sealed_drift(ops, snapshot, observed)`: what else about the targets refuses an approval, beside the uid,
-      generation, content and selector matches `kube_operations` compares (a CSR's conditions).
+      generation, content and selector matches `kube_operations` compares (a CSR's conditions);
+    - `approval_drift(ctx, sealed, observed)` (async): the same for what must be read from the cluster again when the
+      approval is applied (an autoscaler that now scales the target).
     """
 
     # Offered on a resolved workload or node through the typed branch of propose_change; request-level otherwise.
@@ -336,6 +338,12 @@ class PlannedAction(ActionSpec):
 
     def in_place(self, ops: list[dict], observed: list[dict]) -> bool | None:
         return None
+
+    async def approval_drift(self, ctx: StepContext, sealed: dict, observed: list[dict]) -> list[str]:
+        """What else, read from the cluster when the approval is applied, refuses it like drift (an autoscaler that now
+        scales the target): one line per finding, none by default. `sealed` is the opened seal, `observed` each
+        target as it is now."""
+        return []
 
     def sealed_drift(self, ops: list[dict], snapshot: dict, observed: list[dict]) -> list[str]:
         then = snapshot.get("touched")

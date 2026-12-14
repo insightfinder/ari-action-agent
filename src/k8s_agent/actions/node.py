@@ -28,6 +28,7 @@ from ..stepkit import refusal
 from ..tools import capacity, governance, operations, policy
 from ..tools.client import api_status, safe_error
 from .base import ActionSpec, Operation, with_uid
+from .planned import selects
 
 EVICTION_SECONDS = 300
 _EVICTION_RETRY_SECONDS = 10
@@ -225,8 +226,18 @@ def _ready(pod: dict) -> bool:
     return pod.get("phase") == "Running" and not pod.get("deleting") and bool(containers) and all(c.get("ready") for c in containers)
 
 
-def _matches(selector: dict, labels: dict) -> bool:
-    return bool(selector) and all(labels.get(k) == v for k, v in selector.items())
+def _covers(budget: dict, labels: dict) -> bool:
+    """Whether the PodDisruptionBudget's selector selects a pod with these labels: as the API reads a LabelSelector
+    (matchLabels and matchExpressions; an empty selector selects every pod of the namespace, a missing one none)."""
+    if "label_selector" not in budget:
+        selector = budget.get("selector") or {}
+        return bool(selector) and all(labels.get(k) == v for k, v in selector.items())
+    selector = budget["label_selector"]
+    if selector is None:
+        return False
+    if not selector.get("matchLabels") and not selector.get("matchExpressions"):
+        return True
+    return selects(selector, labels)
 
 
 class Drain(_NodeAction):
@@ -252,7 +263,8 @@ class Drain(_NodeAction):
         node = await ctx.tool("get_node_state")(target["name"])
         pods = await ctx.tool("list_node_pods")(target["name"]) if node else []
         namespaces = sorted({p.get("namespace") for p in pods if p.get("namespace")})
-        pdbs = {ns: await ctx.tool("list_pdbs")(ns) for ns in namespaces}
+        listed = await asyncio.gather(*(ctx.tool("list_pdbs")(ns) for ns in namespaces))
+        pdbs = dict(zip(namespaces, listed, strict=True))
         return {"node": node, "pods": pods, "pdbs": pdbs}
 
     # ------------------------------------------------------------ plan
@@ -303,7 +315,7 @@ class Drain(_NodeAction):
         # Disruption budgets, per evicted pod.
         held, refused_pdb = set(), set()
         for pod in evict:
-            covering = [b for b in (state.get("pdbs") or {}).get(pod.get("namespace")) or [] if _matches(b.get("selector") or {}, pod.get("labels") or {})]
+            covering = [b for b in (state.get("pdbs") or {}).get(pod.get("namespace")) or [] if _covers(b, pod.get("labels") or {})]
             if len(covering) > 1:
                 refused_pdb.add(f"{pod['namespace']}/{pod['name']} ({', '.join(b['name'] for b in covering)})")
             elif covering and covering[0].get("disruptions_allowed") == 0:

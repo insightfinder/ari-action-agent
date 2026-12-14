@@ -30,6 +30,7 @@ from tests.a2a_security_fakes import (  # noqa: I001 - sets sys.path
     status_text,
 )
 
+import common.a2a_server.approval_token as approval_token_module
 import common.a2a_server.executor as executor_module
 from common.a2a_server.approval_token import canonical_json, content_digest, normalize
 from common.a2a_server.jws import KeyConfigError
@@ -164,8 +165,9 @@ def test_a_signed_approval_is_applied_and_names_the_approver_to_the_run(monkeypa
     assert done["status"]["state"] == COMPLETED
     (confirmation,) = temporal.confirmations
     expected = {"approver": "alice@example.com", "pending_action_id": "pa1", "digest": digest_of(task), "approval_id": claims["jti"]}
-    assert expected.items() <= confirmation["approval"].items()
-    assert confirmation["config"]["verified_approval"] == confirmation["approval"]
+    assert expected.items() <= confirmation["config"]["verified_approval"].items()
+    # The run gets the approval in its config only.
+    assert set(confirmation) == {"prompt", "history", "config", "confirmed_action"}
     # The token itself goes no further than the executor.
     assert "confirm_pending_action" not in confirmation["config"]
     # Recorded on the task: who approved what, and that this approval is spent.
@@ -427,7 +429,7 @@ def test_the_second_proposal_of_a_task_is_approved_with_its_own_token(monkeypatc
     done = confirm(client, paused_again, good_token(approver, paused_again, "pa2"), "pa2")
 
     assert done["status"]["state"] == COMPLETED
-    assert [c["approval"]["pending_action_id"] for c in temporal.confirmations] == ["pa1", "pa2"]
+    assert [c["config"]["verified_approval"]["pending_action_id"] for c in temporal.confirmations] == ["pa1", "pa2"]
     assert {"approval_consumed:pa1", "approval_consumed:pa2"} <= set(done["metadata"])
 
 
@@ -839,3 +841,141 @@ def test_a_message_without_a_data_part_is_a_client_error(monkeypatch, temporal):
     # Nothing was started, and the paused task was not touched.
     assert len(temporal.started) == 1
     assert client.get(f"/tasks/{task['id']}", headers=headers(**{"x-api-key": API_KEY})).json()["status"]["state"] == PAUSED
+
+
+
+# --- start-up checks of the approval settings -----------------------------------------------------
+
+
+@pytest.mark.parametrize("skew", ["-1", "301", "86400", "nan"])
+def test_approvals_refuse_to_start_with_a_clock_skew_out_of_range_in_api_key_mode(monkeypatch, temporal, approver, skew):
+    with pytest.raises(KeyConfigError, match="AGENT_TOKEN_CLOCK_SKEW_SECONDS"):
+        approving_client(monkeypatch, temporal, approver, AGENT_TOKEN_CLOCK_SKEW_SECONDS=skew)
+
+
+@pytest.mark.parametrize("skew", ["0", "300"])
+def test_approvals_start_with_a_clock_skew_in_range(monkeypatch, temporal, approver, skew):
+    assert approving_client(monkeypatch, temporal, approver, AGENT_TOKEN_CLOCK_SKEW_SECONDS=skew).get("/healthz").status_code == 200
+
+
+# --- a confirmation recorded as used whose run was never started ---------------------------------
+
+
+class _LostBeforeStart(FakeTemporal):
+    """The API process stops after the confirmation is recorded as used and before its workflow is started."""
+
+    async def start_workflow(self, _run, workflow_input, id, task_queue):  # noqa: A002 - Temporal's own name
+        if workflow_input.get("confirmed_action"):
+            import asyncio
+
+            raise asyncio.CancelledError()
+        return await super().start_workflow(_run, workflow_input, id, task_queue)
+
+
+class _LatestRun:
+    def __init__(self, status, result: dict):
+        self._status, self._result = status, result
+
+    async def describe(self):
+        return MagicMock(status=self._status)
+
+    async def result(self) -> dict:
+        return self._result
+
+
+class _TemporalWithLatestRun(FakeTemporal):
+    """Answers for the latest run of every workflow id with the given status and result."""
+
+    def __init__(self, status, result: dict):
+        super().__init__()
+        self.latest = _LatestRun(status, result)
+
+    def get_workflow_handle(self, workflow_id):
+        return self.latest
+
+
+THE_PROPOSAL_RUN = {"status": "needs_approval", "message": "please approve", "pending_action": dict(PENDING)}
+
+
+def _lose_the_api_before_the_run(monkeypatch, tmp_path, approver=None):
+    env = {"TASK_STORE_ROOT": str(tmp_path / "tasks")}
+    if approver is not None:
+        env["AGENT_APPROVAL_PUBLIC_KEYS"] = approver.public_pem
+    client = make_client(monkeypatch, _LostBeforeStart(), **env)
+    task = propose(client)
+    send(client, {"confirm_pending_action": {"id": "pa1", **({"approval_token": good_token(approver, task)} if approver else {})}}, task)
+    return task, env
+
+
+def _stored(client, task: dict) -> dict:
+    return client.get(f"/tasks/{task['id']}", headers=headers(**{"x-api-key": API_KEY})).json()
+
+
+@pytest.mark.parametrize("signed", [False, True])
+def test_a_repeat_fails_a_confirmation_whose_run_was_never_started(monkeypatch, tmp_path, approver, signed):
+    task, env = _lose_the_api_before_the_run(monkeypatch, tmp_path, approver if signed else None)
+    monkeypatch.setattr(executor_module, "_LOST_RUN_AFTER_SECONDS", 0)
+    from temporalio.client import WorkflowExecutionStatus
+
+    temporal = _TemporalWithLatestRun(WorkflowExecutionStatus.COMPLETED, THE_PROPOSAL_RUN)
+    client = make_client(monkeypatch, temporal, **env)
+    assert _stored(client, task)["status"]["state"] == "TASK_STATE_WORKING"
+
+    again = confirm(client, task, good_token(approver, task) if signed else None)
+
+    assert temporal.started == []
+    assert again["status"]["state"] == FAILED and status_text(again) == approval_token_module.NOT_STARTED
+    assert _stored(client, task)["status"]["state"] == FAILED
+
+
+@pytest.mark.parametrize("latest", ["running", "the confirmed run", "too recent"])
+def test_a_repeat_while_the_confirmed_run_exists_is_still_a_duplicate(monkeypatch, tmp_path, latest):
+    from temporalio.client import WorkflowExecutionStatus
+
+    task, env = _lose_the_api_before_the_run(monkeypatch, tmp_path)
+    if latest != "too recent":
+        monkeypatch.setattr(executor_module, "_LOST_RUN_AFTER_SECONDS", 0)
+    status = WorkflowExecutionStatus.RUNNING if latest == "running" else WorkflowExecutionStatus.COMPLETED
+    result = THE_PROPOSAL_RUN if latest != "the confirmed run" else {"status": "completed", "message": "applied"}
+    client = make_client(monkeypatch, _TemporalWithLatestRun(status, result), **env)
+
+    again = confirm(client, task, None)
+
+    assert again["status"]["state"] == "TASK_STATE_WORKING"
+
+
+@pytest.mark.asyncio
+async def test_the_reconciler_fails_a_confirmation_whose_run_was_never_started(monkeypatch, tmp_path):
+    import common.a2a_server.reconciler as reconciler_module
+    from common.a2a_server.task_store import build_task_store
+
+    task, env = _lose_the_api_before_the_run(monkeypatch, tmp_path)
+    temporal = _TemporalWithLatestRun(None, THE_PROPOSAL_RUN)
+
+    async def client():
+        return temporal
+
+    monkeypatch.setattr(reconciler_module, "get_temporal_client", client)
+    await reconciler_module.reconcile_unfinished_tasks(build_task_store(env["TASK_STORE_ROOT"]))
+
+    stored = _stored(make_client(monkeypatch, FakeTemporal(), **env), task)
+    assert stored["status"]["state"] == FAILED and status_text(stored) == approval_token_module.NOT_STARTED
+    assert "approval_consumed:pa1" in stored["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_the_reconciler_publishes_a_confirmed_run_that_did_start(monkeypatch, tmp_path):
+    import common.a2a_server.reconciler as reconciler_module
+    from common.a2a_server.task_store import build_task_store
+
+    task, env = _lose_the_api_before_the_run(monkeypatch, tmp_path)
+    temporal = _TemporalWithLatestRun(None, SECOND_PROPOSAL)  # the confirmed run ran and proposed pa2
+
+    async def client():
+        return temporal
+
+    monkeypatch.setattr(reconciler_module, "get_temporal_client", client)
+    await reconciler_module.reconcile_unfinished_tasks(build_task_store(env["TASK_STORE_ROOT"]))
+
+    stored = _stored(make_client(monkeypatch, FakeTemporal(), **env), task)
+    assert stored["status"]["state"] == PAUSED and pending_artifact(stored, "pa2")

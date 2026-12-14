@@ -9,7 +9,7 @@
   data.
 - Refused when an autoscaler (HPA or KEDA) scales the workload, or when another object controls a StatefulSet (an
   operator's custom resource): either would put its own count back within seconds, so the change would be
-  silently undone.
+  silently undone. The same holds for any other kind (`scaling_autoscaler`, `refusal.autoscaler` alike).
 - Verified from the workload's own counts: a Deployment's rollout (`wait_rollout`), a StatefulSet's
   `spec.replicas`, `status.replicas` and ready pods all at the target (`rollout.replicas_reached`).
 
@@ -92,6 +92,9 @@ class Scale(DeploymentAction, planned.PlannedAction):
         if owner:
             # A Deployment sets its ReplicaSets' counts (an operator its resources') back at once.
             raise planned.Refuse(f"{owner.get('kind')} {owner.get('name')} controls {what} and sets its replica count back: scale the {owner.get('kind')} instead.")
+        autoscaler = await scaling_autoscaler(ctx, where)
+        if autoscaler:
+            return {"result": _autoscaled(where["kind"], where, autoscaler)}
         replicas = _int(params.get("replicas"))
         if replicas is None or not policy.quote_in_prompt(params.get("replicas_quote"), prompt, replicas):
             raise planned.Refuse(f"The request does not state the replica count for {what}.")
@@ -119,6 +122,17 @@ class Scale(DeploymentAction, planned.PlannedAction):
             "check": {"kind": where["kind"], "apiVersion": where.get("apiVersion"), "namespace": where["namespace"], "name": where["name"], "replicas": replicas},
             "objects": [obj],
         }
+
+    async def approval_drift(self, ctx, sealed: dict, observed: list[dict]) -> list[str]:
+        wanted = sealed.get("check") or {}
+        if not wanted.get("kind") or not wanted.get("name"):
+            return []
+        where = {k: wanted.get(k) for k in ("kind", "apiVersion", "namespace", "name")}
+        autoscaler = await scaling_autoscaler(ctx, where)
+        if not autoscaler:
+            return []
+        return [f"{autoscaler.get('kind')} {autoscaler.get('name')} now scales {planned.ref(where['kind'], where['namespace'], where['name'])}, "
+                "and would overwrite a direct replica change within seconds"]
 
     async def check(self, ctx, sealed: dict, verification: dict, deadline: float) -> dict | None:
         wanted = sealed.get("check") or {}
@@ -287,6 +301,35 @@ def _autoscaled(kind: str, w: dict, autoscaler: dict) -> dict:
         "overwritten by the autoscaler within seconds, so it is not proposed. " + how,
         autoscaler={"kind": autoscaler.get("kind"), "name": autoscaler.get("name"), "min": autoscaler.get("min"), "max": autoscaler.get("max")},
     )
+
+
+def _group(api_version: str | None) -> str:
+    return api_version.rpartition("/")[0] if api_version and "/" in api_version else ""
+
+
+def _scales(ref: dict, where: dict, default_kind: str | None = None) -> bool:
+    """Whether a `scaleTargetRef` names the object `where` names (its API group too, when the ref gives a version)."""
+    if (ref.get("kind") or default_kind) != where["kind"] or ref.get("name") != where["name"]:
+        return False
+    return not ref.get("apiVersion") or not where.get("apiVersion") or _group(ref["apiVersion"]) == _group(where["apiVersion"])
+
+
+async def scaling_autoscaler(ctx, where: dict) -> dict | None:
+    """`{kind, name, min, max}` of the KEDA ScaledObject or HorizontalPodAutoscaler that scales the object `where`
+    names, KEDA first (the HPA KEDA generates names the same object); None when none does. Kinds the cluster does
+    not serve count as none."""
+    if not where.get("namespace"):
+        return None  # an autoscaler targets an object in its own namespace
+    for so in await planned.listing(ctx, "ScaledObject", where["namespace"], quiet=True):
+        spec = so.get("spec") or {}
+        # KEDA's defaults: a target of kind Deployment, minReplicaCount 0, maxReplicaCount 100.
+        if _scales(spec.get("scaleTargetRef") or {}, where, "Deployment"):
+            return {"kind": "ScaledObject", "name": planned.meta(so).get("name"), "min": spec.get("minReplicaCount", 0), "max": spec.get("maxReplicaCount", 100)}
+    for hpa in await planned.listing(ctx, "HorizontalPodAutoscaler", where["namespace"], quiet=True):
+        spec = hpa.get("spec") or {}
+        if _scales(spec.get("scaleTargetRef") or {}, where):
+            return {"kind": "HorizontalPodAutoscaler", "name": planned.meta(hpa).get("name"), "min": spec.get("minReplicas", 1), "max": spec.get("maxReplicas")}
+    return None
 
 
 def _requested(ctx, change, ref: str, current) -> tuple[int | None, dict | None]:

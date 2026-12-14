@@ -269,6 +269,7 @@ async def test_a_secret_never_leaves_unmasked(kube):
         (200, secret),
         (200, secret),
         (200, {"kind": "Status", "status": "Success"}),
+        (200, {"kind": "PartialObjectMetadataList", "metadata": {"resourceVersion": "41"}, "items": []}),
         (200, b'{"type":"ADDED","object":{"metadata":{"name":"db"},"data":{"password":"' + B64.encode() + b'"}}}\n{"type":"MODIFIED","object":{"metadata":{"name":"db"},"data":{}}}\n'),
     ]
     got = await kube_.get_clean(SECRET, "db", "shop")
@@ -283,7 +284,9 @@ async def test_a_secret_never_leaves_unmasked(kube):
     assert listed == [{"metadata": {"name": "db"}, "data": {"password": marker}}]  # items carry no kind of their own
     assert patched["data"] == created["data"] == {"password": marker} and deleted == {"kind": "Status", "status": "Success"}
     assert watched["events"] == [{"type": "ADDED", "object": {"metadata": {"name": "db"}, "data": {"password": marker}}}] and watched["truncated"] is True
-    assert t.calls[-1]["query"] == {"watch": ["true"], "timeoutSeconds": ["5"]}
+    # A collection is watched from its current resourceVersion (a one-item metadata list), not replayed whole.
+    assert t.calls[-2]["query"] == {"limit": ["1"]} and "PartialObjectMetadataList" in t.calls[-2]["headers"]["Accept"]
+    assert t.calls[-1]["query"] == {"watch": ["true"], "timeoutSeconds": ["5"], "resourceVersion": ["41"]}
     text = json.dumps([got, listed, patched, created, deleted, watched])
     assert "hunter2" not in text and B64 not in text
 

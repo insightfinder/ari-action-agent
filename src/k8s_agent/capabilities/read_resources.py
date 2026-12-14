@@ -26,6 +26,7 @@ an approval because nothing here can change the cluster or run anything in it; e
 reads and are proposed through `propose_change`.
 """
 
+import asyncio
 import json
 import time
 
@@ -42,7 +43,7 @@ MAX_READS = 5
 # result is an A2A artifact, a Temporal payload and part of the response step's prompt.
 _TOTAL_CHARS = 90_000
 _KEYS = ("verb", "kind", "apiVersion", "namespace", "name", "subresource", "labelSelector", "fieldSelector", "limit", "container",
-         "previous", "tailLines", "sinceSeconds", "timestamps", "timeoutSeconds", "maxEvents", "path", "query", "gate",
+         "previous", "tailLines", "sinceSeconds", "timestamps", "timeoutSeconds", "maxEvents", "resourceVersion", "path", "query", "gate",
          "for", "field", "operation", "sortBy", "containers", "revision", "resourceVerb", "group",
          # Kept so that a can-i about someone else is refused by kube_read, not answered for the agent itself.
          "as", "asGroups", "asUid", "user", "groups", "uid", "impersonate")
@@ -91,7 +92,8 @@ async def run(ctx: StepContext) -> dict:
         '- {"verb": "get", "kind": "<kind, plural or short name>", "apiVersion": "<only when needed>", "namespace": "<null for a cluster-scoped kind>", "name": "<name>"}\n'
         '- {"verb": "list", "kind": ..., "namespace": "<null for all namespaces>", "labelSelector": "<optional>", "fieldSelector": "<optional>", "limit": <max items, default 50, at most 200>}\n'
         '- {"verb": "logs", "namespace": ..., "name": "<pod>", "container": "<optional>", "previous": true|false, "tailLines": <n>, "sinceSeconds": <n>}\n'
-        '- {"verb": "watch", "kind": ..., "namespace": ..., "name": "<optional>", "timeoutSeconds": <at most 60>, "maxEvents": <n>}\n'
+        '- {"verb": "watch", "kind": ..., "namespace": ..., "name": "<optional>", "timeoutSeconds": <at most 60>, "maxEvents": <n>} '
+        '(what changes from now on; a named object starts with its current state)\n'
         '- {"verb": "raw", "path": "/version" | "/healthz" | "/readyz" | "/livez" | "/metrics[/...]" | "/openapi/v3[/...]" | "/api" | "/apis" | '
         '"/.well-known/openid-configuration" | "/openid/v1/jwks"} (objects are read with get or list; control-plane logs, /debug and '
         'other paths are not read here: they are proposed as a change)\n'
@@ -127,7 +129,9 @@ async def run(ctx: StepContext) -> dict:
     reads, gaps = [], []
     started = time.monotonic()
     budget = (ctx.step_deadline_seconds or _DEFAULT_STEP_SECONDS) - _STEP_MARGIN_SECONDS
-    for request in wanted:
+    limit = _TOTAL_CHARS // len(wanted)
+
+    async def one(request: dict) -> tuple:
         verb = str(request.get("verb") or "").strip().lower().replace("_", "-").replace(" ", "-")
         if verb in _SELF_REVIEWS:
             # Every field the model wrote reaches kube_read, which refuses what a self review does not take (an
@@ -140,8 +144,11 @@ async def run(ctx: StepContext) -> dict:
             left = max(1, int(budget - (time.monotonic() - started)))
             asked = request.get("timeoutSeconds")
             request["timeoutSeconds"] = min(asked, left) if isinstance(asked, int) and not isinstance(asked, bool) and asked > 0 else min(30, left)
-        limit = _TOTAL_CHARS // len(wanted)
         result = await _features(ctx, request, limit) if request.get("verb") == "features" else fit(await ctx.tool("kube_read")(request), limit)
+        return request, result
+
+    # The reads are independent: they run at once (a wait among them is bounded by what is left of the step).
+    for request, result in await asyncio.gather(*(one(r) for r in wanted)):
         shown = clean_value({k: v for k, v in request.items() if k != "operation"})
         if "operation" in request:
             # A diff's operation is echoed as a proposal displays it (a Secret's values as [SET ...]), never as written.

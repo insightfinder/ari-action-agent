@@ -1,7 +1,8 @@
 """The operator's switch for changes: off, and every confirmation is refused before anything runs.
 
-A confirmation (`confirm_pending_action`) is the only way a request makes this agent change
-something, so refusing those stops every write while reads and new proposals keep working. Two
+It refuses confirmations (`confirm_pending_action`) and nothing else: what a run does without a
+confirmation is not stopped by it. The k8s kind changes its cluster only on a confirmation, so for
+that kind it stops every write while reads and new proposals keep working. Two
 inputs, both of which must allow writes: `AGENT_WRITES_ENABLED` (needs a restart to change) and
 the file at `AGENT_WRITES_SWITCH_FILE`, a mounted ConfigMap key read on every confirmation, so
 flipping it takes effect as soon as the kubelet has synced the mount, with no restart.

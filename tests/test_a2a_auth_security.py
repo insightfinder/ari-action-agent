@@ -808,3 +808,30 @@ def test_the_k8s_kind_in_jwt_mode_needs_no_api_key(monkeypatch):
 def test_other_kinds_start_as_before(monkeypatch, kind):
     # Nothing configured at all: the development key, bare confirmations.
     assert make_client(monkeypatch, None, AGENT_KIND=kind, AGENT_API_KEYS="change-me-dev-key").get("/healthz").status_code == 200
+
+
+
+@pytest.mark.parametrize("env", [
+    {"AGENT_AUTH_FAILURE_WINDOW_SECONDS": "0"},
+    {"AGENT_AUTH_FAILURE_WINDOW_SECONDS": "-5"},
+    {"AGENT_AUTH_FAILURE_WINDOW_SECONDS": "nan"},
+    {"AGENT_AUTH_LOCKOUT_SECONDS": "0"},
+    {"AGENT_AUTH_LOCKOUT_SECONDS": "inf"},
+])
+def test_a_lockout_that_cannot_work_stops_the_app_from_starting(monkeypatch, env):
+    with pytest.raises(KeyConfigError, match="AGENT_AUTH_FAILURE_WINDOW_SECONDS"):
+        make_client(monkeypatch, None, AGENT_AUTH_MAX_FAILURES="3", **env)
+
+
+def test_without_a_limit_the_window_and_lockout_are_not_checked(monkeypatch):
+    client = make_client(monkeypatch, None, AGENT_AUTH_MAX_FAILURES="0", AGENT_AUTH_FAILURE_WINDOW_SECONDS="0")
+    assert client.get(TASK, headers=headers(**{"x-api-key": "wrong"})).status_code == 401
+
+
+def test_a_failure_count_never_empties_its_own_window():
+    limiter = FailureLimiter(max_failures=2, window_seconds=60, lockout_seconds=60)
+    from collections import deque
+
+    limiter._failures["198.51.100.1"] = deque()  # an emptied count must not break counting
+    assert limiter.record_failure("198.51.100.2", 1000.0) is False
+    assert limiter.record_failure("198.51.100.2", 1001.0) is True

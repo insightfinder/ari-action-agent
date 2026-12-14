@@ -392,7 +392,7 @@ class ExpandPvc(ActionSpec):
 
     def changed_object(self, action, state):
         pvc = state.get("pvc") or {}
-        return {"labels": pvc.get("labels") or {}, "annotations": {}}
+        return {"labels": pvc.get("labels") or {}, "annotations": pvc.get("applier_annotations") or {}}
 
     def lifetime_notice(self, ownership, chain):
         if (ownership or {}).get("class") not in (None, "unowned"):

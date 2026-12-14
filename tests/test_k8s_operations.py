@@ -627,10 +627,16 @@ async def test_a_selector_wide_delete_lists_what_it_matches(cluster):
     assert run["status"] == "ok" and run["count"] == 2 and [m["name"] for m in run["matched"]] == ["checkout-1", "checkout-2"]
     assert pa["risk_tier"] == "high" and pa["reversible"] is False and pa["action_name"].startswith("delete every Pod in namespace shop matching app=checkout")
     assert cluster.collection_deletes[-1]["dry_run"] is True and len(cluster.objects["Pod"]) == 2
+    cluster.deletes.clear()
     done = (await _apply(pa))["action_result"]
-    sent = cluster.collection_deletes[-1]
-    assert sent["dry_run"] is False and sent["label_selector"] == "app=checkout" and sent["options"] == {"gracePeriodSeconds": 0}
+    # What the selector matched when proposed is deleted object by object, each bound to its uid; no selector delete is sent.
+    assert all(c["dry_run"] for c in cluster.collection_deletes)
+    assert [(d["name"], d["dry_run"], d["options"]) for d in cluster.deletes] == [
+        ("checkout-1", False, {"gracePeriodSeconds": 0, "preconditions": {"uid": "uid-checkout-1"}}),
+        ("checkout-2", False, {"gracePeriodSeconds": 0, "preconditions": {"uid": "uid-checkout-2"}}),
+    ]
     assert done["status"] == "succeeded" and cluster.objects["Pod"] == [] and done["operations"][0]["verification"] == {"ok": True, "state": "gone"}
+    assert done["operations"][0]["result"]["deleted"] == 2
 
 
 @pytest.mark.asyncio
