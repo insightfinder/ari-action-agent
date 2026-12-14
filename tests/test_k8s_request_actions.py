@@ -1338,3 +1338,11 @@ async def test_a_merge_patch_of_a_bindings_subjects_is_rated_with_its_current_ro
 async def test_a_generators_rbac_reason_is_shown_once(cluster, prompt, action, params, text):
     pa, _ = await _pending(prompt, action, **params)
     assert sum(text in r["message"] for r in pa["risks"]) == 1, pa["risks"]
+
+
+@pytest.mark.asyncio
+async def test_the_configmap_generator_is_offered_for_a_replace_as_one_change(cluster):
+    _, llm = await _propose("kubectl create configmap app-config -n shop --from-literal=mode=b and replace the existing one", _change(action="none"), 'OPERATIONS_JSON: {"none": true}')
+    line = next(l for l in llm.prompts[0].splitlines() if l.startswith("- create_configmap:"))
+    assert "replace an existing ConfigMap" in line and "one change, not two" in line
+

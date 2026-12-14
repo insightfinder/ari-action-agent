@@ -28,13 +28,16 @@ reads and are proposed through `propose_change`.
 
 import asyncio
 import json
+import re
 import time
 
 from common.capabilities_base import StepContext
 from common.llm_json import extract
 
 from ..stepkit import finish, options, refusal, scrubbed_errors
+from ..tools import policy
 from ..tools.client import clean_value, safe_error
+from .find_workload import _stated_namespaces
 from ..tools.kube_read import fit
 
 _SENTINEL = "READS_JSON:"
@@ -74,6 +77,22 @@ async def _features(ctx: StepContext, request: dict, limit: int) -> dict:
     if len(json.dumps(result, default=str)) > limit:
         result.pop("api_server_gates", None)
     return fit(result, limit)
+
+
+def _top_read(prompt: str, default_ns: str | None) -> dict:
+    """The `top` read a top request asks for, from its words: nodes or pods, the namespace it names, the sort."""
+    text = prompt.lower()
+    nodes = bool(re.search(r"\btop\s+(?:\d+\s+)?nodes?\b|\bkubectl\s+top\s+nodes?\b", text))
+    stated = sorted(_stated_namespaces(prompt))
+    sort = "memory" if re.search(r"\b(?:memory|mem|ram)\b", text) else ("cpu" if re.search(r"\bcpu\b", text) else None)
+    read = {"verb": "top", "kind": "nodes" if nodes else "pods"}
+    if not nodes:
+        read["namespace"] = stated[0] if len(stated) == 1 else default_ns
+        if re.search(r"\bcontainers?\b", text):
+            read["containers"] = True
+    if sort:
+        read["sortBy"] = sort
+    return read
 
 
 @scrubbed_errors
@@ -121,6 +140,9 @@ async def run(ctx: StepContext) -> dict:
         parsed = {}
     wanted = parsed.get("reads") if isinstance(parsed, dict) else None
     wanted = [r for r in wanted if isinstance(r, dict)][:MAX_READS] if isinstance(wanted, list) else []
+    if policy.asks_top(ctx.prompt) and not any(str(r.get("verb") or "").strip().lower() == "top" for r in wanted):
+        # kubectl's top is the metrics read, whatever the model chose instead (a list of the pods, for one).
+        wanted = [_top_read(ctx.prompt, default_ns)]
     if not wanted:
         return refusal(
             "The request does not name something to read from the cluster. Nothing was read. Ask again naming the "

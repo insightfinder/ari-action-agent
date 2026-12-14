@@ -1588,6 +1588,8 @@ def scenario_expand_pvc(args):
     reports 2Gi. Recreated at 1Gi first when a run left it larger."""
     if args.allow_writes:
         _fresh_disk()
+    elif _pvc_size(DISK_PVC) != ("1Gi", "1Gi"):
+        return None, f"{DISK_PVC} is larger than 1Gi after an earlier write run; pass --allow-writes, which recreates it at 1Gi"
     before = _pvc_size(DISK_PVC)
     task, pending = _propose_cleared(_prompt("expand_pvc"), **_typed_expect("expand_pvc", "PersistentVolumeClaim", DISK_PVC))
     if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
@@ -1630,15 +1632,28 @@ def _probe_killed(deployment: str, probe: str) -> bool:
     )
 
 
-def scenario_health_probe_kills(_args):
-    """What restarted a container, from the kubelet's events, not the exit code: e2e-slowstart is killed by its
-    startup probe (exit 137, not an OOM kill), e2e-slowstart-liveness by its liveness probe while still starting
-    (exit 0), and e2e-oom stays OOMKilled, with a suggested memory limit of twice its 32Mi."""
-    deadline = time.monotonic() + 120
+def _probe_kills_seen(seconds: int) -> bool:
+    deadline = time.monotonic() + seconds
     while not (_probe_killed("e2e-slowstart", "startup") and _probe_killed("e2e-slowstart-liveness", "liveness")):
         if time.monotonic() > deadline:
-            return False, "no probe kill recorded for the slowstart fixtures within 120s (are they applied?)"
+            return False
         time.sleep(5)
+    return True
+
+
+def scenario_health_probe_kills(args):
+    """What restarted a container, from the kubelet's events, not the exit code: e2e-slowstart is killed by its
+    startup probe (exit 137, not an OOM kill), e2e-slowstart-liveness by its liveness probe while still starting
+    (exit 0), and e2e-oom stays OOMKilled, with a suggested memory limit of twice its 32Mi. A fixture that has crash
+    looped for long has no recent kill event (the kubelet stops repeating it): with --allow-writes its pods are
+    recreated first, else the scenario is skipped."""
+    if not _probe_kills_seen(120):
+        if not args.allow_writes:
+            return None, "no recent probe kill event of the slowstart fixtures; pass --allow-writes to recreate their pods"
+        for name in ("e2e-slowstart", "e2e-slowstart-liveness"):
+            _kubectl("-n", NAMESPACE, "delete", "pod", "-l", f"app={name}", "--wait=false")
+        if not _probe_kills_seen(240):
+            return False, "no probe kill recorded for the recreated slowstart pods within 240s (are the fixtures applied?)"
     notes, ok = [], True
     for name, want in (("e2e-slowstart", "startup_probe"), ("e2e-slowstart-liveness", "liveness_probe"), ("e2e-oom", "oom")):
         task, elapsed = _run(f"check the health of the deployment {name} in namespace {NAMESPACE}")

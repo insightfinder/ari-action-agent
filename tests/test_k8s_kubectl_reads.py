@@ -513,3 +513,20 @@ async def test_a_wait_is_capped_by_what_is_left_of_the_step(cluster, clock):
                                                                   "for": "condition=Ready", "timeoutSeconds": 300}, deadline=100))
     out = result["resources"]["reads"][0]
     assert out["request"]["timeoutSeconds"] <= 70 and out["result"]["timeout_seconds"] <= 70 and out["result"]["timed_out"] is True
+
+
+async def test_a_top_request_gets_the_top_read_whatever_the_model_chose(cluster, clock):
+    result = await read_resources.run(_read_ctx("show the top pods by memory in namespace shop", {"verb": "list", "kind": "pods", "namespace": "shop"}))
+    [read] = result["resources"]["reads"]
+    assert read["request"] == {"verb": "top", "kind": "pods", "namespace": "shop", "sortBy": "memory"}
+
+
+async def test_a_top_request_keeps_the_models_top_read(cluster, clock):
+    asked = {"verb": "top", "kind": "pods", "namespace": "shop", "sortBy": "cpu", "containers": True}
+    result = await read_resources.run(_read_ctx("top pods in shop by cpu, per container", asked))
+    assert [r["request"]["verb"] for r in result["resources"]["reads"]] == ["top"] and result["resources"]["reads"][0]["request"]["containers"] is True
+
+
+async def test_the_top_read_of_a_request_names_nodes_and_the_sort():
+    assert read_resources._top_read("kubectl top nodes --sort-by=cpu", "shop") == {"verb": "top", "kind": "nodes", "sortBy": "cpu"}
+    assert read_resources._top_read("top pods", "shop") == {"verb": "top", "kind": "pods", "namespace": "shop"}

@@ -249,7 +249,10 @@ class CreateConfigMap(Generator):
     kind = "ConfigMap"
     kind_words = r"configmaps?|config\s*maps?|cm"
     example = "configmap app-config --from-literal=mode=fast -n shop"
-    prompt_line = "create a ConfigMap (kubectl create configmap) from key/value pairs written in the request."
+    prompt_line = (
+        "create a ConfigMap (kubectl create configmap) from key/value pairs written in the request; also when the "
+        "request asks to replace an existing ConfigMap of that name with them (one change, not two)."
+    )
     fields = '"data": [{"key": "<key as written>", "value": "<value exactly as written>"}]'
 
     async def build(self, ctx, p, prompt, name, namespace):

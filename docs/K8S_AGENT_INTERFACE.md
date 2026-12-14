@@ -936,7 +936,9 @@ Ask: "show the yaml of deployment checkout in namespace shop", "show secret db-c
 container app, previous run", "describe pod web-1 in shop", "explain spec.replicas of a Deployment", "wait until the
 rollout of checkout finishes", "what would this patch change", "top pods in shop by memory", "rollout history of
 checkout", "are you allowed to delete pods in shop", "does this cluster support in-place pod resize". Read-only, no approval. A
-request names at most 5 reads.
+request names at most 5 reads. A request for kubectl's top ("top pods ...", "top 5 nodes ...", "kubectl top ...") is
+always answered here with a `top` read (pods or nodes, the namespace it names, `sortBy` from "cpu" or "memory"), not
+as a `query_resources` table, whatever the planner or the model would choose.
 
 **`resources`:** `{"reads": [{"request", "result"}], "gaps": [...]}`. `request` is the read as run (a `diff`'s operation
 as a proposal displays it); `result` is one of the shapes below, or `{"error": "..."}` (also listed in `gaps`). Each
