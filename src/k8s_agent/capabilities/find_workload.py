@@ -100,10 +100,20 @@ def quote_fits(quote, prompt: str, workloads: list[dict]) -> list[dict] | None:
     words = [w for w in re.findall(r"[a-z0-9][a-z0-9-]*", quote.lower()) if w not in _FILLER]
     if not words:
         return None
+    # A word that is a workload's whole name names that workload ("e2e-slowstart", not also "e2e-slowstart-liveness").
+    exact = [w for w in workloads if (w.get("name") or "").lower() in words]
+    if exact:
+        return exact
     return [
         w for w in workloads
         if all(x in (w.get("name") or "").lower() or x in (w.get("namespace") or "").lower() for x in words)
     ]
+
+
+def _only_as_namespace(prompt: str, name: str, namespaces: set) -> bool:
+    """Whether `name` is a namespace that the request says once, as a namespace ("in namespace shop")."""
+    said = re.findall(rf"(?<![\w-]){re.escape(name.lower())}(?![\w-])", prompt.lower())
+    return name in namespaces and len(said) == 1 and _names_namespace(prompt, name)
 
 
 def _label(w: dict) -> str:
@@ -421,6 +431,10 @@ async def run(ctx: StepContext) -> dict:
     # the namespace's name is mentioned only as that namespace.
     if pods and all(h["name"] in namespaces and _names_namespace(ctx.prompt, h["name"]) for h in named):
         named = []
+    # A workload named like a namespace the request names as a namespace, its name said only that once ("deployment
+    # e2e-plain in namespace ari-k8s-e2e" beside a Deployment ari-k8s-e2e), is not one of the workloads it names.
+    if len(named) > 1:
+        named = [h for h in named if not _only_as_namespace(ctx.prompt, h["name"], namespaces)] or named
     hits = _prefer_namespace(named or pods, ctx.prompt, default_ns)
     # One workload named verbatim settles it without the model, unless the prompt uses that name for a
     # namespace: "the pods in the cert-manager namespace" is not about the cert-manager Deployment alone.
@@ -499,10 +513,7 @@ async def run(ctx: StepContext) -> dict:
     fits = None
     # The model picked a workload named like a namespace the request names as such ("pod x in namespace shop" and a
     # Deployment shop): the request is about that namespace, not about that workload.
-    namespace_named = bool(
-        resolution and chosen and chosen["name"] in namespaces and _names_namespace(ctx.prompt, chosen["name"])
-        and len(re.findall(rf"(?<![\w-]){re.escape(chosen['name'].lower())}(?![\w-])", ctx.prompt.lower())) == 1
-    )
+    namespace_named = bool(resolution and chosen and _only_as_namespace(ctx.prompt, chosen["name"], namespaces))
     if resolution and resolution.get("name") and not namespace_named:
         fitting = quote_fits(parsed.get("quote"), ctx.prompt, workloads)
         if fitting is not None:
