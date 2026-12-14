@@ -1663,16 +1663,20 @@ def approves_certificate(op: dict) -> bool:
     body = op.get("body")
     if not isinstance(body, list):
         return approved(body)
-    # A JSON patch is judged fail-closed: any step that writes under /status and is not provably a Denied or
-    # Failed condition (a scalar written into a condition's field, a removal, a step of unknown shape) counts.
+    # A JSON patch is judged fail-closed: a step whose value holds an Approved condition counts wherever it
+    # points; a step that is not a well-formed pointer outside /status, and does not provably write Denied or
+    # Failed conditions (a scalar written into a condition's field, a removal, a whole-document write), counts.
     for step in body:
         if not isinstance(step, dict):
             return True
-        path = str(step.get("path") or "")
-        if path != "/status" and not path.startswith("/status/") or step.get("op") == "test":
-            continue
         value = step.get("value")
-        if approved(value) or not other_conditions(value):
+        if approved(value):
+            return True
+        if step.get("op") == "test":
+            continue
+        pointers = [step.get("path"), *([step["from"]] if "from" in step else [])]
+        outside = all(isinstance(p, str) and p.startswith("/") and p[1:].split("/", 1)[0] not in ("status", "") for p in pointers)
+        if not outside and not other_conditions(value):
             return True
     return False
 

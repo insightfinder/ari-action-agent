@@ -282,6 +282,13 @@ def test_a_json_patch_that_writes_approved_into_a_condition_field_counts_as_an_a
     assert operations.approves_certificate(op([{"op": "remove", "path": "/status/conditions/0"}]))
     assert operations.approves_certificate(op([{"op": "add", "path": "/status/conditions/-", "value": {"type": "Approved", "status": "True"}}]))
     assert operations.approves_certificate(op(["not a step"]))
+    # The whole document, a malformed pointer, or a "from" under /status count; an Approved value counts anywhere.
+    assert operations.approves_certificate(op([{"op": "replace", "path": "", "value": {"status": {"conditions": [{"type": "Approved"}]}}}]))
+    assert operations.approves_certificate(op([{"op": "replace", "path": "", "value": {"spec": {}}}]))
+    assert operations.approves_certificate(op([{"op": "replace", "path": "status/conditions/0/type", "value": "Approved"}]))
+    assert operations.approves_certificate(op([{"op": "add", "path": "/metadata/annotations/x", "value": {"type": "Approved"}}]))
+    assert operations.approves_certificate(op([{"op": "move", "from": "/status/conditions/0", "path": "/metadata/x"}]))
+    assert not operations.approves_certificate(op([{"op": "add", "path": "/metadata/labels/x", "value": "y"}]))
     # A denial, written whole, is not an approval.
     assert not operations.approves_certificate(op([{"op": "add", "path": "/status/conditions/-", "value": {"type": "Denied", "status": "True", "reason": "x"}}]))
     assert not operations.approves_certificate(op([{"op": "replace", "path": "/status", "value": {"conditions": [{"type": "Denied", "status": "True"}]}}]))
