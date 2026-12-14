@@ -1444,3 +1444,6 @@ def test_a_service_account_in_words_must_be_the_one_written():
     assert not generators._account_in_words(prompt, "shop:cd", "shop")
     assert generators._account_in_words("binds role reader to service account ci", "shop:ci", "shop")
     assert not generators._account_in_words("binds role reader to service account ci", "other:ci", "shop")
+    # The account's own namespace, written beside it, wins over the binding's namespace.
+    assert not generators._account_in_words("in namespace shop bind role reader to service account ci in namespace kube-system", "shop:ci", "shop")
+    assert generators._account_in_words("in namespace shop bind role reader to service account ci in namespace kube-system", "kube-system:ci", "shop")
