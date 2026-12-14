@@ -131,7 +131,10 @@ def quote_in_prompt(quote: str | None, prompt: str, value=None, resource: str | 
 
 
 # Between a field's label and its value: kubectl's "=" and ":", or a few words ("replicas 3", "port to 8080").
-_LABEL_SEP = r"(?:\s*[=:]\s*|\s+(?i:(?:is|to|of|as|at|be|set\s+to|equal\s+to)\s+)?)"
+_LABEL_SEP = (
+    r"(?:\s*[=:]\s*|\s+(?i:(?:is\s+set\s+to|is\s+set\s+as|set\s+to|set\s+as|should\s+be|equals?|equal\s+to|"
+    r"with\s+(?:the\s+)?value|is|to|of|as|at|be)\s+)?)"
+)
 
 
 def labelled(prompt: str | None, labels, value, number_first: bool = False) -> bool:

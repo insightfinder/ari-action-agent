@@ -45,6 +45,12 @@ def _gate(words: str, not_after: str | None = None, skip: str | None = None, nex
     return (re.compile(rf"(?i)(?P<verb>\b(?:create|generate)\b){_ARTICLES}\s+(?:{between}[\w.:/-]+\s+){{0,2}}?(?:{words})\b{tail}"),)
 
 
+def _replace_gate(words: str):
+    """The request's words that ask to replace an object of `words` as a whole ("replace the ConfigMap app-config with
+    ..."): the kind right after the verb, so "replace the image of deployment x" is not one."""
+    return (re.compile(rf"(?i)(?P<verb>\b(?:replace|recreate|overwrite)\b){_ARTICLES}\s+(?:{words})\b"),)
+
+
 def _unstated(values, prompt: str) -> list[str]:
     return [str(v) for v in values if not stated(prompt, v)]
 
@@ -89,7 +95,7 @@ class Generator(RequestAction):
     common_fields = '"name": "<the object name as written>", "namespace": "<as written, or null>", '
 
     def accepts(self, prompt):
-        return policy._asks(_gate(self.kind_words, skip=self.gate_skip, next_not=self.gate_next_not), prompt, reported=True)
+        return policy._asks(_gate(self.kind_words, skip=self.gate_skip, next_not=self.gate_next_not) + _replace_gate(self.kind_words), prompt, reported=True)
 
     @property
     def extract_fields(self):
