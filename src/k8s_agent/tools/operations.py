@@ -1653,8 +1653,28 @@ def approves_certificate(op: dict) -> bool:
             return any(approved(v) for v in value)
         return False
 
+    def other_conditions(value) -> bool:
+        # Conditions that provably are not an approval: Denied or Failed ones only.
+        if isinstance(value, dict) and "conditions" in value and set(value) <= {"conditions"}:
+            value = value["conditions"]
+        items = value if isinstance(value, list) else [value]
+        return all(isinstance(c, dict) and c.get("type") in ("Denied", "Failed") for c in items)
+
     body = op.get("body")
-    return approved([s.get("value") for s in body if isinstance(s, dict)] if isinstance(body, list) else body)
+    if not isinstance(body, list):
+        return approved(body)
+    # A JSON patch is judged fail-closed: any step that writes under /status and is not provably a Denied or
+    # Failed condition (a scalar written into a condition's field, a removal, a step of unknown shape) counts.
+    for step in body:
+        if not isinstance(step, dict):
+            return True
+        path = str(step.get("path") or "")
+        if path != "/status" and not path.startswith("/status/") or step.get("op") == "test":
+            continue
+        value = step.get("value")
+        if approved(value) or not other_conditions(value):
+            return True
+    return False
 
 
 def _mask_all(value):

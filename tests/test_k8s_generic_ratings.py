@@ -270,3 +270,19 @@ async def test_labels_and_data_are_compared_literally():
     live = {"metadata": {"labels": {"size": "1"}, "annotations": {"replicas": "1000"}}, "data": {"limit": "1k", "ratio": "500m"}}
     out = kube_operations._check(op, {"exists": False}, {"exists": True, "uid": "u", "object": live})
     assert out["ok"] is False and sorted(out["differs"]) == ["data.limit", "data.ratio", "metadata.annotations.replicas", "metadata.labels.size"]
+
+
+def test_a_json_patch_that_writes_approved_into_a_condition_field_counts_as_an_approval():
+    def op(body):
+        return {"verb": "patch", "kind": "CertificateSigningRequest", "subresource": "approval", "patch_type": "json", "body": body}
+
+    # A scalar written into an existing condition's type cannot be told apart from an approval: it counts.
+    assert operations.approves_certificate(op([{"op": "replace", "path": "/status/conditions/0/type", "value": "Approved"}]))
+    assert operations.approves_certificate(op([{"op": "replace", "path": "/status/conditions/0/status", "value": "True"}]))
+    assert operations.approves_certificate(op([{"op": "remove", "path": "/status/conditions/0"}]))
+    assert operations.approves_certificate(op([{"op": "add", "path": "/status/conditions/-", "value": {"type": "Approved", "status": "True"}}]))
+    assert operations.approves_certificate(op(["not a step"]))
+    # A denial, written whole, is not an approval.
+    assert not operations.approves_certificate(op([{"op": "add", "path": "/status/conditions/-", "value": {"type": "Denied", "status": "True", "reason": "x"}}]))
+    assert not operations.approves_certificate(op([{"op": "replace", "path": "/status", "value": {"conditions": [{"type": "Denied", "status": "True"}]}}]))
+    assert not operations.approves_certificate(op([{"op": "test", "path": "/metadata/uid", "value": "u"}]))
