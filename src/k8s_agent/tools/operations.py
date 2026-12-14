@@ -1672,11 +1672,15 @@ def approves_certificate(op: dict) -> bool:
         value = step.get("value")
         if approved(value):
             return True
-        if step.get("op") == "test":
+        name = step.get("op")
+        if name not in ("add", "replace", "remove", "move", "copy", "test"):
+            return True
+        if name == "test":
             continue
-        pointers = [step.get("path"), *([step["from"]] if "from" in step else [])]
+        pointers = [step.get("path"), *([step["from"]] if name in ("move", "copy") else [])]
         outside = all(isinstance(p, str) and p.startswith("/") and p[1:].split("/", 1)[0] not in ("status", "") for p in pointers)
-        if not outside and not other_conditions(value):
+        # Only add and replace write their value; a move, copy or removal under /status counts whatever value it carries.
+        if not outside and (name in ("move", "copy", "remove") or not other_conditions(value)):
             return True
     return False
 

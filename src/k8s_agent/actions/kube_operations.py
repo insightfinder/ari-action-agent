@@ -204,6 +204,24 @@ async def _ask(ctx: StepContext, target: dict, candidates: list) -> list | None:
     return None
 
 
+def _guessed(prompt: str, targets: list, candidates: list) -> bool:
+    """Whether an operation targets one of the candidate workloads (or a pod of one) that the request does not name
+    verbatim."""
+    text = prompt.lower()
+    for label in candidates:
+        where, _, _ = str(label).partition(" (")
+        namespace, _, name = where.rpartition("/")
+        for t in targets:
+            target = str((t or {}).get("name") or "")
+            if not target or (t.get("namespace") and namespace and t.get("namespace") != namespace):
+                continue
+            if target != name and not target.startswith(f"{name}-"):
+                continue
+            if not re.search(rf"(?<![\w-]){re.escape(target.lower())}(?![\w-])", text):
+                return True
+    return False
+
+
 def _nothing(candidates: list) -> dict:
     if candidates:
         return refusal("Which workload to change is not clear; candidates: " + ", ".join(str(c) for c in candidates), candidates=candidates)
@@ -339,6 +357,9 @@ async def propose(ctx: StepContext, target: dict, candidates: list) -> dict:
     plan, refused = await dry_run(ctx, asked)
     if refused:
         return refused
+    if candidates and _guessed(ctx.prompt, plan["targets"], candidates):
+        # Several workloads could be meant and the model picked one the request does not name.
+        return _nothing(candidates)
     await _rate_certificate_approvals(ctx, plan)
     seal, refused = sealed_fields(plan)
     if refused:

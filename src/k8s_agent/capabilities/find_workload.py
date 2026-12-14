@@ -84,6 +84,28 @@ def _pods_mentioned(prompt: str, workloads: list[dict]) -> list[dict]:
     return hits
 
 
+# Words a request uses around a workload's name that are not part of it ("the web deployment").
+_FILLER = frozenset(
+    "the a an this that my our your its their deployment deployments deploy statefulset statefulsets sts daemonset "
+    "daemonsets ds cronjob cronjobs job workload workloads app apps application service pod pods in of for on to "
+    "namespace ns".split()
+)
+
+
+def quote_fits(quote, prompt: str, workloads: list[dict]) -> list[dict] | None:
+    """The workloads the words the model quoted from the request fit: every word of the quote, filler aside, is part
+    of the workload's name or namespace. None when the quote is not in the request or has no word of its own."""
+    if not isinstance(quote, str) or not quote.strip() or quote.strip().lower() not in prompt.lower():
+        return None
+    words = [w for w in re.findall(r"[a-z0-9][a-z0-9-]*", quote.lower()) if w not in _FILLER]
+    if not words:
+        return None
+    return [
+        w for w in workloads
+        if all(x in (w.get("name") or "").lower() or x in (w.get("namespace") or "").lower() for x in words)
+    ]
+
+
 def _label(w: dict) -> str:
     """How a workload is shown to the model: `namespace/name` for a Deployment, plus the kind for
     the others."""
@@ -411,6 +433,7 @@ async def run(ctx: StepContext) -> dict:
                 "resolution": _resolution(hits[0]),
                 "candidates": [],
                 "reasoning": "the workload name, or one of its pods' names, appears verbatim in the request",
+                "named_by": "request",
             }
         )
 
@@ -429,7 +452,7 @@ async def run(ctx: StepContext) -> dict:
         f"End your response with a line reading exactly '{_SENTINEL}' followed by ONLY a JSON object:\n"
         '{"scope": "deployment" | "workload" | "namespace" | "cluster", '
         '"kind": "Deployment" | "StatefulSet" | "DaemonSet" | "CronJob" | null, "namespace": "<namespace or null>", '
-        '"name": "<workload name or null>", "confident": true|false, '
+        '"name": "<workload name or null>", "quote": "<the words of the request that name that workload, copied exactly, or null>", "confident": true|false, '
         '"candidates": ["<candidate exactly as listed>", ...], "reasoning": "<one line>"}\n'
         'Use scope "deployment" for a Deployment and "workload" (with its kind) for a StatefulSet, DaemonSet or '
         "CronJob."
@@ -471,11 +494,30 @@ async def run(ctx: StepContext) -> dict:
         if elsewhere:
             return elsewhere
 
+    # Whether the request itself singles the model's choice out: the words the model quoted must be in the request
+    # and fit that workload alone (a change is proposed only then; a read may go on with the model's match).
+    fits = None
+    # The model picked a workload named like a namespace the request names as such ("pod x in namespace shop" and a
+    # Deployment shop): the request is about that namespace, not about that workload.
+    namespace_named = bool(
+        resolution and chosen and chosen["name"] in namespaces and _names_namespace(ctx.prompt, chosen["name"])
+        and len(re.findall(rf"(?<![\w-]){re.escape(chosen['name'].lower())}(?![\w-])", ctx.prompt.lower())) == 1
+    )
+    if resolution and resolution.get("name") and not namespace_named:
+        fitting = quote_fits(parsed.get("quote"), ctx.prompt, workloads)
+        if fitting is not None:
+            stated = _stated_namespaces(ctx.prompt, namespaces)
+            fitting = [w for w in fitting if not stated or w["namespace"] in stated]
+            fits = [_label(w) for w in _prefer_namespace(fitting, ctx.prompt, default_ns)]
     # The model's own reasoning is not passed on: it is free text this agent did not write.
     return finish(
         {
             "resolution": resolution,
             "candidates": candidates[:20],
             "reasoning": "matched by the model among the cluster's workloads" if resolution else "no confident match",
+            "named_by": "model",
+            "quote_fits": (fits or [])[:20],
+            "unique_in_request": bool(resolution and chosen and fits == [_label(chosen)]),
+            "namespace_named": namespace_named,
         }
     )

@@ -1264,3 +1264,92 @@ async def test_a_deployment_scale_is_bound_to_the_approved_deployments_uid(clust
     [written] = _writes(cluster)
     assert written["kind"] == "Scale" and written["body"] == {"metadata": {"uid": "uid-deploy-shop-checkout"}, "spec": {"replicas": 5}}
     assert ar["status"] == "succeeded"
+
+
+# ---------------------------------------------------------------- the request must single out the workload of a change
+
+
+def _web_pair(cluster):
+    cluster.objects["Deployment"] += [fx.deployment("pay-api"), fx.deployment("pay-api-gateway")]
+
+
+def _picked(name, quote):
+    return ScriptedLLM(
+        'RESOLUTION_JSON: ' + json.dumps({"scope": "deployment", "namespace": "shop", "name": name, "quote": quote, "confident": True})
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_quote_that_fits_several_workloads_does_not_single_one_out(cluster):
+    _web_pair(cluster)
+    result = await find_workload.run(_ctx("find_workload", "scale the pay deployment to 2 replicas", llm=_picked("pay-api", "the pay deployment")))
+    assert result["resolution"]["name"] == "pay-api"
+    assert result["named_by"] == "model" and result["unique_in_request"] is False
+    assert set(result["quote_fits"]) == {"shop/pay-api", "shop/pay-api-gateway"}
+
+
+@pytest.mark.asyncio
+async def test_a_quote_that_fits_one_workload_singles_it_out(cluster):
+    _web_pair(cluster)
+    result = await find_workload.run(_ctx("find_workload", "scale the pay gateway to 2 replicas", llm=_picked("pay-api-gateway", "pay gateway")))
+    assert result["unique_in_request"] is True and result["quote_fits"] == ["shop/pay-api-gateway"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quote", [None, "frontend", "the", "pay deployment please"])
+async def test_a_missing_invented_or_empty_quote_singles_nothing_out(cluster, quote):
+    _web_pair(cluster)
+    result = await find_workload.run(_ctx("find_workload", "scale the pay deployment to 2 replicas", llm=_picked("pay-api", quote)))
+    assert result["unique_in_request"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_name_in_the_request_is_named_by_the_request(cluster):
+    _web_pair(cluster)
+    result = await find_workload.run(_ctx("find_workload", "scale pay-api to 2 replicas", llm=ScriptedLLM()))
+    assert result["named_by"] == "request" and result["resolution"]["name"] == "pay-api"
+
+
+@pytest.mark.asyncio
+async def test_a_change_to_a_workload_the_request_does_not_single_out_is_refused_with_candidates(cluster):
+    _web_pair(cluster)
+    llm = ScriptedLLM(_change(action="scale", replicas=2, replicas_quote="to 2 replicas"))
+    found = {"resolution": {"scope": "deployment", "namespace": "shop", "name": "pay-api"}, "candidates": [],
+             "named_by": "model", "quote_fits": ["shop/pay-api", "shop/pay-api-gateway"], "unique_in_request": False}
+    result = await propose_change.run(_ctx("propose_change", "scale the pay deployment to 2 replicas", results={"find_workload": found}, llm=llm))
+    assert "pending_action" not in result
+    assert result["refusal"]["candidates"] == ["shop/pay-api", "shop/pay-api-gateway"]
+    assert llm.prompts == [] and cluster.patches == []
+
+
+@pytest.mark.asyncio
+async def test_a_change_to_a_workload_the_request_singles_out_goes_on(cluster):
+    found = {"resolution": {"scope": "deployment", "namespace": "shop", "name": "checkout"}, "candidates": [],
+             "named_by": "model", "quote_fits": ["shop/checkout"], "unique_in_request": True}
+    llm = ScriptedLLM(_change(action="scale", replicas=5, replicas_quote="to 5 replicas"))
+    result = await propose_change.run(_ctx("propose_change", "scale the checkout service to 5 replicas", results={"find_workload": found}, llm=llm))
+    assert result["pending_action"]["action"] == "scale"
+
+
+def test_a_generic_operation_on_a_candidate_the_request_does_not_name_is_a_guess():
+    from k8s_agent.actions import kube_operations
+
+    candidates = ["shop/pay-api", "shop/pay-api-gateway"]
+    prompt = "scale the pay deployment to 2 replicas"
+    assert kube_operations._guessed(prompt, [{"kind": "Deployment", "namespace": "shop", "name": "pay-api"}], candidates)
+    assert kube_operations._guessed(prompt, [{"kind": "Pod", "namespace": "shop", "name": "pay-api-7d9f5c6b8-x2k4q"}], candidates)
+    assert not kube_operations._guessed("scale pay-api to 2", [{"kind": "Deployment", "namespace": "shop", "name": "pay-api"}], candidates)
+    assert not kube_operations._guessed(prompt, [{"kind": "ConfigMap", "namespace": "shop", "name": "settings"}], candidates)
+    assert not kube_operations._guessed(prompt, [{"kind": "Deployment", "namespace": "other", "name": "pay-api"}], candidates)
+
+
+@pytest.mark.asyncio
+async def test_a_workload_named_like_the_namespace_the_request_names_is_not_the_target(cluster):
+    cluster.objects["Deployment"] += [fx.deployment("shop", namespace="shop")]
+    prompt = "port-forward to port 8080 of pod standalone in namespace shop and send GET / HTTP/1.0"
+    found = await find_workload.run(_ctx("find_workload", prompt, llm=_picked("shop", "shop")))
+    assert found["named_by"] == "model" and found["namespace_named"] is True and found["unique_in_request"] is False
+    llm = ScriptedLLM('OPERATIONS_JSON: {"operations": []}')
+    result = await propose_change.run(_ctx("propose_change", prompt, results={"find_workload": found}, llm=llm))
+    # The generic path was taken (the request is about namespace shop), not a typed action on Deployment shop.
+    assert "Deployment shop" not in json.dumps(result) and "The request is about namespace shop" in "\n".join(llm.prompts)
