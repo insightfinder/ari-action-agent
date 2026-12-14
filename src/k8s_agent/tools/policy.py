@@ -574,7 +574,7 @@ _FLUX_WITH_SOURCE = (
     re.compile(r"(?i)(?P<verb>--with-source\b|\bwith\s+(?:its\s+|the\s+)?source\b|\b(?:and|plus)\s+(?:its\s+|the\s+)?source\b|\bsource\s+first\b)"),
 )
 _FLUX_FORCE = (
-    re.compile(r"(?i)(?P<verb>--force\b|\bforce[ds]?\s+(?:a\s+|an\s+)?(?:helm\s+)?(?:upgrade|install|release)\b|\bforced\s+(?:helm\s+)?(?:upgrade|install|release)\b)"),
+    re.compile(r"(?i)(?P<verb>--force\b|\bforce[ds]?\s+(?:a\s+|an\s+|the\s+)?(?:helm\s+)?(?:upgrade|install|release)\b|\bforced\s+(?:helm\s+)?(?:upgrade|install|release)\b)"),
 )
 _FLUX_RESET = (
     re.compile(r"(?i)(?P<verb>--reset\b|\breset\b(?=[^.\n]{0,30}\b(?:failures?|failure\s+counts?|retries|retry\s+counts?|remediation|counters?)\b))"),

@@ -749,7 +749,7 @@ PROMPTS = {
     "flux_reconcile": ("flux_reconcile", f"reconcile kustomization {FLUX_KS} in namespace {NAMESPACE}"),
     "flux_with_source": ("flux_reconcile", f"Reconcile the Flux Kustomization {FLUX_KS} in namespace {NAMESPACE}, fetching its source first."),
     "flux_force": ("flux_reconcile", f"Reconcile helmrelease {FLUX_HR} in namespace {NAMESPACE} and force the upgrade even if nothing changed."),
-    "flux_force_ks": ("flux_reconcile", f"Reconcile kustomization {FLUX_KS} in namespace {NAMESPACE} and force it even if nothing changed."),
+    "flux_force_ks": ("flux_reconcile", f"Reconcile kustomization {FLUX_KS} in namespace {NAMESPACE} and force an upgrade even if nothing changed."),
     "flux_suspend": ("flux_suspend", f"suspend kustomization {FLUX_KS} in namespace {NAMESPACE}"),
     "flux_resume": ("flux_resume", f"resume kustomization {FLUX_KS} in namespace {NAMESPACE}"),
     # Other objects (typed, request level)

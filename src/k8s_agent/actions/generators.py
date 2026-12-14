@@ -51,6 +51,15 @@ def _replace_gate(words: str):
     return (re.compile(rf"(?i)(?P<verb>\b(?:replace|recreate|overwrite)\b){_ARTICLES}\s+(?:{words})\b"),)
 
 
+def _ports_in_words(prompt: str, port: str, target: str) -> bool:
+    """A Service port written in words: "port 80 targeting port 8080", "port 80 to container port 8080", "on port 80"
+    (no target: the same port)."""
+    if not target or target == port:
+        return re.search(rf"(?i)\bports?\s+{port}(?!\d)", prompt) is not None
+    link = r"(?:target(?:ing|s)?|to|forward(?:ing|s|ed)?\s+to|mapped\s+to|routing\s+to|->)"
+    return re.search(rf"(?i)\bports?\s+{port}(?!\d)[^.;\n]{{0,40}}?\b{link}\s+(?:the\s+)?(?:target\s+|container\s+|pod\s+)?(?:ports?\s+)?{target}(?!\d)", prompt) is not None
+
+
 def _unstated(values, prompt: str) -> list[str]:
     return [str(v) for v in values if not stated(prompt, v)]
 
@@ -427,7 +436,8 @@ class CreateQuota(Generator):
             resource, value = str(entry.get("resource") or ""), str(entry.get("value") or "")
             if _unstated([resource, value], prompt):
                 raise Refuse(f"The limit {resource}={value} is not written in the request as it is. Nothing was proposed.")
-            if not policy.labelled(prompt, (resource,), value):
+            # "configmaps=500", "configmaps: 500", or in words "500 configmaps".
+            if not policy.labelled(prompt, (resource,), value, number_first=True):
                 raise Refuse(f"The value {value} is not written beside {resource} in the request ({resource}={value}). Nothing was proposed.")
             hard[resource] = value
         if not hard:
@@ -575,7 +585,7 @@ class CreateService(Generator):
         ports = []
         for mapping in strings(p.get("tcp")):
             port, _, target = mapping.partition(":")
-            if not stated(prompt, mapping) or not port.isdigit() or (target and not target.isdigit()):
+            if not port.isdigit() or (target and not target.isdigit()) or not (stated(prompt, mapping) or _ports_in_words(prompt, port, target)):
                 raise Refuse(f"The port {mapping!r} is not written in the request as port[:targetPort]. Nothing was proposed.")
             ports.append({"name": f"{port}-{target or port}", "port": int(port), "targetPort": int(target or port), "protocol": "TCP"})
         headless = p.get("headless") is True and kind == "clusterip" and re.search(r"(?i)\bheadless\b|clusterip[= ]+[\"']?none", prompt) is not None
@@ -614,7 +624,10 @@ class CreateIngress(Generator):
     kind_words = r"ingress(?:es)?|ing"
     example = "ingress web --class=nginx --rule=\"shop.example.com/*=web:80\" -n shop"
     prompt_line = "create an Ingress (kubectl create ingress) from rules host/path=service:port[,tls[=secret]] written in the request."
-    fields = '"ingress_class": "<as written or null>", "rules": ["<each rule exactly as written>"], "default_backend": "<service:port as written or null>"'
+    fields = ('"ingress_class": "<as written or null>", "rules": ["<each rule exactly as written in kubectl form host/path=service:port, '
+              'only when the request writes it so>"], "routes": [{"host": "<as written or null>", "path": "<as written, or null for every '
+              'path>", "service": "<service name as written>", "port": "<port number or name as written>"}] (a rule the request says in '
+              'words), "default_backend": "<service:port as written or null>"')
 
     @staticmethod
     def _backend(text: str) -> dict | None:
@@ -622,6 +635,24 @@ class CreateIngress(Generator):
         if not sep or not service or not port:
             return None
         return {"service": {"name": service, "port": {"number": int(port)} if port.isdigit() else {"name": port}}}
+
+    @staticmethod
+    def _route(route, prompt: str) -> dict:
+        """A rule the request says in words ("send every path of host shop.example.com to service web on port 80"): each
+        part written in the request; no path, or "every/all paths", is the Prefix /; a path is a Prefix unless the
+        request calls it exact."""
+        if not isinstance(route, dict):
+            raise Refuse("An ingress rule was not understood. Nothing was proposed.")
+        host, path = str(route.get("host") or ""), str(route.get("path") or "")
+        service, port = str(route.get("service") or ""), str(route.get("port") or "")
+        if not service or not port or not stated(prompt, service) or not stated(prompt, port) or (host and not stated(prompt, host)):
+            raise Refuse("The ingress rule's host, service or port is not written in the request as it is. Nothing was proposed.")
+        if path and (not path.startswith("/") or path not in prompt):
+            raise Refuse(f"The path {path!r} is not written in the request as it is. Nothing was proposed.")
+        exact = bool(path) and re.search(r"(?i)\bexact(?:ly)?\b", prompt) is not None
+        backend = {"service": {"name": service, "port": {"number": int(port)} if port.isdigit() else {"name": port}}}
+        http_path = {"path": path.rstrip("*") or "/", "pathType": "Exact" if exact else "Prefix", "backend": backend}
+        return {"http": {"paths": [http_path]}, **({"host": host} if host else {})}
 
     async def build(self, ctx, p, prompt, name, namespace):
         rules, tls = [], {}
@@ -641,6 +672,8 @@ class CreateIngress(Generator):
             rules.append(rule)
             if extra.startswith("tls"):
                 tls.setdefault(extra.partition("=")[2] or None, []).append(host)
+        for route in p.get("routes") or []:
+            rules.append(self._route(route, prompt))
         spec: dict = {}
         default = str(p.get("default_backend") or "")
         if default:
@@ -649,7 +682,7 @@ class CreateIngress(Generator):
                 raise Refuse("The default backend is not written in the request as service:port. Nothing was proposed.")
             spec["defaultBackend"] = backend
         if not rules and not default:
-            raise Refuse("An Ingress needs a rule (host/path=service:port) or a default backend written in the request. Nothing was proposed.")
+            raise Refuse("An Ingress needs a rule (host/path=service:port, or host, path, service and port in words) or a default backend written in the request. Nothing was proposed.")
         ingress_class = str(p.get("ingress_class") or "")
         if ingress_class:
             if not stated(prompt, ingress_class):

@@ -1537,7 +1537,8 @@ than this change can be checked against. Nothing was proposed."), never judged f
 `create_token`, and `certificate_approve` / `certificate_deny`. Planned from the request alone.
 
 **How a request reaches them.** When no workload-level typed action takes the request, code checks its words: a delete
-verb ("delete", "remove", "destroy", "purge"), "create" or "generate" followed by the kind, "create / issue / mint a
+verb ("delete", "remove", "destroy", "purge"), "create" or "generate" followed by the kind, "replace" / "recreate" /
+"overwrite" right before the kind ("replace the ConfigMap flags with ..."), "create / issue / mint a
 token", or "approve" / "deny" next to "csr" / "certificate signing request" / "certificate". A negated or reported verb
 does not count, and neither does taking a part out of a named object ("remove container sidecar from deployment
 checkout", "delete the volume data from statefulset db": "from <kind> <name>"; "from namespace shop", "from the cluster" and
@@ -1565,6 +1566,12 @@ Examples (names and values are checked against the request's words):
   --image=busybox:1.36 -n shop -- date".
 - "create a token for serviceaccount ci -n shop with duration 1h"; "approve csr csr-1"; "kubectl certificate deny csr-2
   because it is unexpected".
+- The same in plain words, as callers usually write them: "Create a ConfigMap named flags in namespace shop with key beta
+  set to on"; "Replace the ConfigMap flags in namespace shop with one whose key beta is set to off"; "Create a ResourceQuota
+  named team in namespace shop with a hard limit of 10 pods"; "Create a ClusterIP Service named web in namespace shop with
+  port 80 targeting port 8080"; "Create an Ingress named web in namespace shop that sends every path of host
+  shop.example.com to service web on port 80"; "Create a CronJob named nightly in namespace shop that runs image
+  busybox:1.36 with the command date on the schedule 0 2 * * *".
 
 **What each builds.**
 
@@ -1577,7 +1584,9 @@ Examples (names and values are checked against the request's words):
   (Foreground, Background, Orphan; default Background) and `gracePeriodSeconds` only when the request states them, sent in
   the DeleteOptions body.
 - Generators: the object kubectl would build from the same flags. Each value must be written beside its own key or flag
-  (`--from-literal=key=value`, `--hard=pods=10`, `--replicas=2`, "3 replicas", "port 8080", `--docker-username=bot`): a
+  (`--from-literal=key=value`, `--hard=pods=10`, `--replicas=2`, "3 replicas", "port 8080", `--docker-username=bot`, or in
+  words: "key beta set to on", "key beta is set to on", "key beta equals on", "a hard limit of 10 pods", "port 80 targeting
+  port 8080"): a
   value given to another key is refused without showing it ("the value of key username is not written beside its key in
   the request (key=value)"); a binding's role or subject, and a PodDisruptionBudget's bound, written as another field
   (`--user=jane` given as a group, `--role=x` as a cluster role, `--min-available=1` as max unavailable) is refused ("jane is
@@ -1585,7 +1594,9 @@ Examples (names and values are checked against the request's words):
   type Opaque, `kubernetes.io/tls` or `kubernetes.io/dockerconfigjson`. Role and ClusterRole: one rule per API group, each
   resource's group found through API discovery. Bindings: `roleRef` and `subjects`. Deployment: label `app=<name>`, one
   container per image, `replicas` (default 1). Service: selector `app=<name>`, ports named `<port>-<targetPort>`. Ingress: one
-  rule per `host/path=service:port` (a path ending in `*` is a Prefix path, any other an Exact one, the path as written). A
+  rule per `host/path=service:port` (a path ending in `*` is a Prefix path, any other an Exact one, the path as written),
+  or per rule said in words (host, path, service and port each written in the request; no path or "every path" is the
+  Prefix `/`; a path is a Prefix path unless the request calls it exact). A
   NodePort Service's `--node-port` is written beside its flag; a headless ClusterIP Service (`--clusterip=None`) takes no
   ports. CronJob / Job: one container named after the object, restartPolicy OnFailure / Never. Token: a TokenRequest
   (`expirationSeconds` from the duration, `audiences`); a duration under 600 seconds is refused ("The API server issues no
