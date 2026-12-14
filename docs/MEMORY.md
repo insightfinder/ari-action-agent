@@ -7854,3 +7854,20 @@ exists, else skips; expand_pvc skips in proposal-only mode when data-e2e-disk-0 
 2612141223-test (test 294a671): read_top, configmap_lifecycle and ambiguous passed 3 of 3 runs each with --allow-writes;
 health_probe_kills and expand_pvc passed with --allow-writes; expand_pvc skipped as designed without it. Unit suite
 3977 passed.
+
+**Plain-language requests (user, 2026-12-14: callers never send kubectl commands).** 28 of the live script's 93 prompts
+were kubectl commands; they are now written as mcp-service's coordinator writes requests ("Create a ConfigMap named X in
+namespace Y with key e2e set to one", "Expose deployment X ... as a Service named Y on port 80, forwarding to container
+port 8080", "Taint node N with key K, value V and effect E", ...). Run live, 7 of the 25 scenarios they feed failed;
+fixed in the agent: autoscale's gate reads "HorizontalPodAutoscaler" as one word; the generators' gate also takes
+"replace / recreate / overwrite" right before the kind; `policy.labelled` takes "is set to", "should be", "equals", "with
+the value"; a quota value may come before its resource ("500 configmaps"); Service ports in words ("port 80 targeting
+port 8080", a lone port not followed by a link to another); an Ingress rule in words (`routes`: host, path, service and
+port written together in one sentence, each beside its own word; a host the sentence names must be in the rule); a
+taint "key K, value V"; "force the upgrade" is a Flux --force; a RoleBinding's ServiceAccount "service account ci in
+namespace shop" (the namespace written beside the account must be the subject's). The automated security review of
+the pushed commits flagged the first ingress and ServiceAccount versions (parts not bound together, a namespace that
+could be swapped); both were tightened as above. Verified on 2612141433-test: all 25 scenarios passed with
+--allow-writes --allow-cluster-scope on 2612141402-test, and the 5 touched again (role_and_binding, gen_ingress,
+gen_service, expose_and_selector, node_taint) passed on 2612141433-test; unit suite 4001 passed. Not verified: phrasings
+other than the ones in the script.
