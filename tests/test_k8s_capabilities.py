@@ -986,6 +986,19 @@ def test_plan_policy_resolves_the_target_before_a_health_check():
     assert [s.capability for s in k8s_meta._keep_plans_safe(resolved, {})] == ["find_workload", "check_health", "propose_change"]
 
 
+@pytest.mark.parametrize("prompt", ["show the top pods by memory in namespace shop", "kubectl top pods -n shop", "top 5 nodes by cpu"])
+def test_plan_policy_reads_a_top_request_with_read_resources(prompt):
+    plan = Plan(steps=[Step(capability="query_resources", params={"namespace": "shop"})])
+    steps = k8s_meta._keep_plans_safe(plan, {}, prompt)
+    assert [s.capability for s in steps] == ["read_resources"] and steps[0].params == {"namespace": "shop"}
+
+
+@pytest.mark.parametrize("prompt", ["list all pods with cpu and memory limits and usage in namespace shop", "don't run kubectl top pods, list them"])
+def test_plan_policy_leaves_a_listing_with_query_resources(prompt):
+    plan = Plan(steps=[Step(capability="query_resources")])
+    assert [s.capability for s in k8s_meta._keep_plans_safe(plan, {}, prompt)] == ["query_resources"]
+
+
 def test_plan_policy_drops_steps_this_kind_does_not_have():
     plan = Plan(steps=[Step(capability="run_skill"), Step(capability="publish_pr"), Step(capability="check_health")])
     assert [s.capability for s in k8s_meta._keep_plans_safe(plan, {})] == ["find_workload", "check_health"]

@@ -7,6 +7,7 @@ from a2a.types import AgentSkill
 from common.agent_meta import AgentMeta
 from common.models.plan import Plan, Step
 from .stepkit import prompt_view
+from .tools import policy
 
 logger = structlog.get_logger()
 
@@ -17,7 +18,7 @@ _PLANNABLE = ("find_workload", "check_health", "propose_change", "query_resource
 _NEEDS_TARGET = ("check_health", "propose_change")
 
 
-def _keep_plans_safe(plan: Plan, options: dict) -> list[Step]:
+def _keep_plans_safe(plan: Plan, options: dict, prompt: str = "") -> list[Step]:
     """Deterministic guarantees the planner's prompt alone cannot give:
 
     - Only this kind's own read and propose steps are kept. `apply_approved_change`
@@ -32,8 +33,12 @@ def _keep_plans_safe(plan: Plan, options: dict) -> list[Step]:
       ClusterRole") loses nothing by it: `find_workload` then returns no
       resolution, without refusing, and `propose_change` writes the request
       out as generic operations.
+    - A request for kubectl's top ("top pods by memory") is read with `read_resources` (its `top` read), not
+      listed with `query_resources`: the planner sees "show ..." and may pick the table.
     """
     steps = [s for s in plan.steps if s.capability in _PLANNABLE]
+    if policy.asks_top(prompt) and not any(s.capability == "read_resources" for s in steps):
+        steps = [Step(capability="read_resources", params=s.params) if s.capability == "query_resources" else s for s in steps]
     dropped = [s.capability for s in plan.steps if s.capability not in _PLANNABLE]
     if dropped:
         logger.warning("k8s_plan_steps_dropped", dropped=dropped)

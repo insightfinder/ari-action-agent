@@ -68,7 +68,8 @@ class AgentMeta:
     # across separate runs, purely from wording in its own system prompt.
     # None for an agent kind with no such default-step policy (e.g.
     # jenkins).
-    default_step_policy: Optional[Callable[[Plan, dict], list[Step]]] = None
+    # (plan, options) -> steps; a policy with a third parameter also receives the request's prompt.
+    default_step_policy: Optional[Callable[[Plan, dict], list[Step]] | Callable[[Plan, dict, str], list[Step]]] = None
     direct_capabilities: tuple[str, ...] = ()
     # Whether planner.py lists the installed Agent Skills (`available_skills`)
     # in the planner's request. False for a kind with no `run_skill`

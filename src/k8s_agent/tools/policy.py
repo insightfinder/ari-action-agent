@@ -249,6 +249,17 @@ def _asks(patterns, prompt: str, reported: bool = False) -> bool:
     return False
 
 
+_TOP_WORDS = (
+    re.compile(r"(?i)(?P<verb>\bkubectl\s+top\b|\btop\s+(?:\d+\s+)?(?:pods?|nodes?|containers?)\b)"),
+)
+
+
+def asks_top(prompt: str) -> bool:
+    """Does the request ask for kubectl's top (the pods or nodes that use the most CPU or memory, from metrics)?"""
+    # Not `reported`: "show the top pods" is a request, though "the" stands before "top".
+    return _asks(_TOP_WORDS, prompt)
+
+
 def asks_restart(prompt: str) -> bool:
     """Does the request itself ask for a (rolling) restart?"""
     return _asks(_RESTART_WORDS, prompt, reported=True)
