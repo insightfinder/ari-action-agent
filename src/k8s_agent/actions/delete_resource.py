@@ -33,6 +33,8 @@ _PART_OF_AN_OBJECT = (
     r"(?!\s+(?:the\s+|a\s+|an\s+|all\s+|its\s+)?(?:labels?|annotations?|taints?|env(?:ironment)?(?:\s+var(?:iable)?s?)?|"
     r"finalizers?|keys?|fields?|entr(?:y|ies)|volumes?\s+mounts?|containers?\s+port)\b)"
     r"(?![^.\n]{0,60}\bfrom\s+(?:the\s+)?(?:cluster)?role\s*bindings?\b)"
+    # "remove the dedicated taint from node x": a named label, annotation or taint taken off an object.
+    r"(?![^.\n]{0,60}\b(?:labels?|annotations?|taints?)\s+(?:from|off|on)\b)"
     # "remove container sidecar from deployment checkout": a part taken out of a named object, which is changed, not
     # deleted. "from namespace shop", "from the cluster" and "from node x" still say where the object to delete is.
     r"(?![^.\n]{0,60}\bfrom\s+(?!(?:the\s+)?(?:namespace|ns|cluster|node)\b)(?:the\s+)?(?!the\b)[a-z][\w.-]*\s+(?!(?:namespace|ns|cluster)\b)[\w.-]+)"

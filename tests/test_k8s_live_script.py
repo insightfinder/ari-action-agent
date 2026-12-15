@@ -406,7 +406,8 @@ def test_the_script_names_no_protected_workload_setting_or_admission_policy():
 
 
 CLUSTER_SCENARIOS = ("node_cordon", "node_drain", "node_taint", "namespace_create_delete", "crd_delete", "csr_approve_deny",
-                     "cluster_admin_binding_never_approved", "gen_clusterrole", "gen_priorityclass", "flagz", "reviews", "writes_switch")
+                     "cluster_admin_binding_never_approved", "gen_clusterrole", "gen_priorityclass", "flagz", "reviews", "writes_switch",
+                     "node_label", "para_taint", "para_cordon", "para_namespace")
 
 
 @pytest.mark.parametrize("scenario", CLUSTER_SCENARIOS)
@@ -1057,6 +1058,50 @@ def test_the_script_names_only_actions_the_agent_registers():
 def test_every_request_is_claimed_by_a_scenario_and_every_claim_is_a_request():
     claimed = _covers("prompts")
     assert sorted(set(live.PROMPTS) - claimed) == [] and sorted(claimed - set(live.PROMPTS)) == []
+
+
+def test_every_paraphrase_is_claimed_by_a_scenario_and_names_only_registered_actions():
+    claimed = _covers("paraphrases")
+    assert sorted(set(live.PARAPHRASES) - claimed) == [] and sorted(claimed - set(live.PARAPHRASES)) == []
+    for key, expects, *_ in live.PARAPHRASE_PROPOSALS:
+        assert {e["action"] for e in expects} <= set(ACTIONS), key
+        assert live.GENERIC in {e["action"] for e in expects}, f"{key}: a generic proposal of the same change is accepted too"
+
+
+def test_requests_carry_no_default_namespace_and_end_with_the_coordinators_time_section(monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    assert "namespace" not in live._config()["options"] and live._config(namespace="x")["options"] == {"namespace": "x"}
+    sent = []
+
+    class Reply:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"task": {"id": "t"}}
+
+    monkeypatch.setattr(live, "_base_url", lambda: "http://agent")
+    monkeypatch.setattr(live, "_headers", lambda: {})
+    monkeypatch.setattr(live.httpx, "post", lambda url, headers, json, timeout: sent.append(json["message"]["parts"][0]["text"]) or Reply())
+    live._send(live._with_context("check e2e-plain", "Deployment: e2e-web"), {})
+    live._send("approved", {}, task_id="t")  # a follow-up on a task gets nothing added
+    first, follow_up = sent
+    assert first.startswith("check e2e-plain\n\n## Context from previous steps\nDeployment: e2e-web\n\n## Current time\n- Now: ")
+    assert first.count("## Current time") == 1 and " US/Eastern (epoch ms " in first and follow_up == "approved"
+    live._send(first, {})
+    assert sent[-1] == first  # never added twice
+
+
+def test_a_proposal_passes_when_it_is_one_of_the_accepted_shapes_and_is_cancelled_when_none(monkeypatch):
+    generic = {"id": "p", "action": live.GENERIC, "verbs": ["patch"], "targets": [{"kind": "ScaledObject", "namespace": live.NAMESPACE, "name": "e2e-keda"}]}
+    cancelled = []
+    monkeypatch.setattr(live, "_propose", lambda prompt: ({"id": "t", "status": {"state": "TASK_STATE_INPUT_REQUIRED"}}, generic))
+    monkeypatch.setattr(live, "_cancel", lambda task_id: cancelled.append(task_id) or "TASK_STATE_CANCELED")
+    keda_min = next(expects for key, expects, *_ in live.PARAPHRASE_PROPOSALS if key == "para_keda_min")  # typed on the Deployment, or generic on the ScaledObject
+    _, pending, note = live._propose_checked("x", expects=keda_min)
+    assert pending is generic and note == "" and not cancelled
+    _, pending, note = live._propose_checked("x", expects=live._either("scale", "Deployment", "e2e-plain"))
+    assert pending is None and cancelled == ["t"] and "not approved" in note and "action is 'kube_operations', not 'scale'" in note
 
 
 @pytest.mark.parametrize("name", [n for n, fn in live.SCENARIOS.items() if getattr(fn, "covers", {}).get("actions")])

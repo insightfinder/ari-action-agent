@@ -23,6 +23,7 @@ until it passes once, so the fix is a startup probe with enough time; after the 
 """
 
 import math
+import re
 
 from common.capabilities_base import StepRefused
 
@@ -77,6 +78,10 @@ class SetStartupProbe(DeploymentAction):
         "to start, so nothing was proposed. Ask for it directly, e.g. \"give deployment {name} in namespace "
         "{namespace} 10 minutes to start\"."
     )
+    # Only failureThreshold and periodSeconds are set here; a request that also states the probe's delay, timeout or
+    # success threshold ("initialDelaySeconds 0, timeoutSeconds 10, periodSeconds 10, failureThreshold 30") is written
+    # out as operations.
+    beyond = re.compile(r"(?i)\b(?:initialDelaySeconds|timeoutSeconds|successThreshold)\b|\binitial\s+delay\b|\b(?:probe|check)\s+timeout\b|\btimeout\s+(?:of\s+)?\d")
 
     def accepts(self, prompt):
         return policy.asks_startup_change(prompt)

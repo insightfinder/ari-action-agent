@@ -160,6 +160,25 @@ async def test_find_workload_uses_a_verbatim_name_without_the_llm(cluster):
     assert llm.prompts == []
 
 
+@pytest.mark.parametrize("prompt", [
+    "Raise the KEDA min of checkout in namespace shop to 2.",
+    # The coordinator's context section names the namespace again.
+    "Raise the KEDA min of checkout in namespace shop to 2.\n\n## Context from previous steps\nSystem: s; Namespace: shop; "
+    "Deployment: checkout",
+])
+@pytest.mark.asyncio
+async def test_find_workload_a_deployment_named_like_a_namespace_said_only_as_that_namespace_is_not_named(cluster, prompt):
+    cluster.objects["Deployment"] += [fx.deployment("shop", namespace="shop")]
+    llm = ScriptedLLM()
+    result = await find_workload.run(_ctx("find_workload", prompt, llm=llm))
+    assert result["resolution"] == {"scope": "deployment", "namespace": "shop", "name": "checkout"} and llm.prompts == []
+    # Said once as something else too, it is one of the names.
+    from k8s_agent.capabilities.find_workload import _only_as_namespace
+
+    assert not _only_as_namespace("restart shop in namespace shop", "shop", {"shop"})
+    assert _only_as_namespace("restart checkout in namespace shop. Namespace: shop", "shop", {"shop"})
+
+
 @pytest.mark.asyncio
 async def test_find_workload_discards_a_deployment_that_does_not_exist(cluster):
     llm = ScriptedLLM('RESOLUTION_JSON: {"scope": "deployment", "namespace": "shop", "name": "payments", "confident": true}')

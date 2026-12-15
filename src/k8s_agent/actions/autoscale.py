@@ -25,7 +25,7 @@ DEFAULT_CPU_PERCENT = 80
 _HPA_VERSION = "autoscaling/v2"
 _AUTOSCALE_WORDS = (
     re.compile(
-        r"(?i)(?P<verb>\bkubectl\s+autoscale\b|\bautoscale\b|\b(?:add|create|set\s+up|enable|turn\s+on|configure)\s+(?:an?\s+|the\s+)?"
+        r"(?i)(?P<verb>\bkubectl\s+autoscale\b|\bautoscale\b|\b(?:add|create|put|attach|set\s+up|enable|turn\s+on|configure)\s+(?:an?\s+|the\s+)?"
         r"(?:hpa|horizontal\s*pod\s*autoscaler|autoscal(?:er|ing))\b)"
     ),
     re.compile(r"(?P<verb>(?:开启|启用|配置|添加|创建)(?:水平)?自动扩缩容|(?:创建|添加)\s*hpa)"),

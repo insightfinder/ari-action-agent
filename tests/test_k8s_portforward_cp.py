@@ -253,6 +253,25 @@ async def test_a_subject_access_review_is_answered_only_once_approved(cluster):
     assert local["namespace"] == "shop" and "name" not in local
 
 
+async def test_review_attributes_written_straight_into_spec_go_where_the_api_server_reads_them(cluster):
+    # claude-haiku-4-5 on test wrote this for "ask with a LocalSubjectAccessReview ... whether user e2e-alice may list pods".
+    raw = {"verb": "create", "kind": "LocalSubjectAccessReview", "namespace": "shop", "body": {"spec": {"resource": "pods", "verb": "list", "user": "alice"}}}
+    local = await operations.normalize(cluster, raw, 0, [])
+    assert local["body"]["spec"] == {"user": "alice", "resourceAttributes": {"resource": "pods", "verb": "list", "namespace": "shop"}}
+    # Seen too: "group": [] beside them, which is not the API group (a string).
+    raw = {**raw, "body": {"spec": {"resource": "pods", "verb": "list", "user": "alice", "group": []}}}
+    local = await operations.normalize(cluster, raw, 0, [])
+    assert local["body"]["spec"] == {"user": "alice", "group": [], "resourceAttributes": {"resource": "pods", "verb": "list", "namespace": "shop"}}
+    path = await operations.normalize(cluster, {"verb": "create", "kind": "SubjectAccessReview", "body": {"spec": {"path": "/healthz", "verb": "get", "user": "alice"}}}, 0, [])
+    assert path["body"]["spec"] == {"user": "alice", "nonResourceAttributes": {"path": "/healthz", "verb": "get"}}
+    # A review is answered, not stored: a name the model gives it is dropped.
+    named = await operations.normalize(cluster, {**TOKEN_REVIEW, "name": "app-token-review"}, 0, [])
+    assert "name" not in named and "name" not in named["body"]["metadata"]
+    # A spec written as the API server reads it is left as it is.
+    kept = await operations.normalize(cluster, SAR, 0, [])
+    assert kept["body"]["spec"] == SAR["body"]["spec"]
+
+
 async def test_a_token_review_takes_the_token_by_reference_and_never_shows_it(cluster):
     pa, llm = await _pa("does the token in secret app-token work", TOKEN_REVIEW)
     assert pa["dry_run"][0]["status"] == "not_dry_runnable" and cluster.creates == [] and cluster.secret_reads == []

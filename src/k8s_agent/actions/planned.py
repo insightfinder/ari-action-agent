@@ -185,6 +185,13 @@ async def named_object(ctx: StepContext, target: dict, params: dict, default_kin
     prompt = ctx.prompt
     resolved = bool(target.get("kind") and target.get("name"))
     kind = params.get("kind") or (target.get("kind") if resolved else None) or default_kind
+    if (default_kind and kind != default_kind and not any(stated_word(prompt, w) for w in kind_words(kind))
+            and any(stated_word(prompt, w) for w in kind_words(default_kind))):
+        # "set the selector of service web-svc": the request writes the one kind this action takes and not the kind the
+        # model wrote or the workload it was resolved to (Deployment web). The resolved workload is then not the object, so
+        # its name is not taken without the request writing it.
+        kind = default_kind
+        resolved = resolved and target.get("kind") == kind
     name = params.get("name") or (target.get("name") if resolved else None)
     namespace = params.get("namespace") or target.get("namespace") or default_namespace(ctx)
     if not isinstance(kind, str) or not kind.strip():

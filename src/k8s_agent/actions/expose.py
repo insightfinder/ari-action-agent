@@ -22,7 +22,9 @@ _PORT_WORDS = ("port", "service port")
 _TARGET_PORT_WORDS = ("target-port", "targetport", "target port", "targetPort", "container port", "container-port")
 _EXPOSE_WORDS = (
     re.compile(
-        r"(?i)(?P<verb>\bkubectl\s+expose\b|\bexpose\b|\b(?:create|add|make)\s+(?:an?\s+|the\s+)?(?:new\s+)?service\s+(?:for|in\s+front\s+of|that\s+exposes)\b)"
+        r"(?i)(?P<verb>\bkubectl\s+expose\b|\bexpose\b|\b(?:create|add|make)\s+(?:an?\s+|the\s+)?(?:new\s+)?service\s+(?:for|in\s+front\s+of|that\s+exposes)\b"
+        # "make deployment web reachable inside the cluster as the service web-svc"
+        r"|\bmake\b(?=[^\n]{0,80}\breachable\b[^\n]{0,60}\b(?:as|through|via)\s+(?:an?\s+|the\s+)?service\b))"
     ),
     re.compile(r"(?P<verb>暴露|(?:创建|添加)(?:一个)?(?:服务|service))"),
 )
@@ -118,7 +120,9 @@ class Expose(PlannedAction):
         service_type = params.get("service_type") or "ClusterIP"
         if service_type not in TYPES:
             raise Refuse(f"{service_type!r} is not a Service type ({', '.join(TYPES)}).")
-        if params.get("service_type") and not stated_word(prompt, service_type):
+        # ClusterIP is what an unstated type is anyway ("reachable inside the cluster"); a type that reaches outside the
+        # cluster must be written.
+        if service_type != "ClusterIP" and not stated_word(prompt, service_type):
             raise Refuse(f"The request does not ask for a {service_type} Service as written.")
         if await planned.read(ctx, "Service", namespace, service) is not None:
             raise Refuse(f"A Service named {service} already exists in namespace {namespace}.")

@@ -8766,3 +8766,58 @@ could be swapped); both were tightened as above. Verified on 2612141433-test: al
 --allow-writes --allow-cluster-scope on 2612141402-test, and the 5 touched again (role_and_binding, gen_ingress,
 gen_service, expose_and_selector, node_taint) passed on 2612141433-test; unit suite 4001 passed. Not verified: phrasings
 other than the ones in the script.
+
+**E2E realism pass and the routing fixes it found (2026-12-14, night).** Review of the live script against the 89
+requests mcp-service's coordinator sent to stg (Temporal k8s-ari-agent, read only): every real request has `options: {}`
+(no namespace), 87 end with the coordinator's "## Current time" section, 31 carry "## Context from previous steps", 86
+are reads (multi-part, time windows, name patterns), the 3 writes were startup probe changes, and stg runs
+claude-haiku-4-5 while the e2e runs had used claude-haiku-5-5. Live script changes: no default namespace (only
+health_default_namespace sends one); every first message ends with the coordinator's time section (US/Eastern);
+`_with_context` adds a context section; prompts rewritten in plain words (no `$secretRef`, "server-side apply",
+"can-i:"); the run header prints the model. New scenarios: 12 `real_*` reads written as the coordinator writes them, 4
+`quiet_*` reads whose words name a change (nothing may be proposed), 26 `para_*` changes worded freely
+(`PARAPHRASES`, typed or generic accepted, always cancelled), daemonset (restart, image, memory, env, delete pod),
+keda_min with a context section, startup_probe_as_written (the two stg requests), flux_helmrelease_suspend_resume,
+secret_rotate_and_delete, delete_service_and_job, node_label, node_taint's removal in words, and the reads
+api-resources, rollout-status, can-i list, top nodes, previous logs. Unit tests: every paraphrase is sent by a
+scenario; requests carry no namespace and end with the time section; a proposal passes when it is one of the
+accepted shapes.
+
+Agent fixes, each found by these scenarios on claude-haiku-4-5:
+- "Remove the dedicated taint from node X" was offered to `delete` (a removal of a named label, annotation or taint
+  is not a delete) and the taint gate now takes up to two words between the verb and "taint".
+- Gates: "tag deployment X with the label k=v" (label), "set E2E_MODE to debug" / "set the environment variable X to
+  Y" (set_env; without the env noun only an upper-case name with an underscore), "put an HPA on" (autoscale), "make
+  ... reachable ... as the service" (expose), "mark node X unschedulable" with an EKS node name (the dots inside the
+  name ended the sentence for the cordon and uncordon gates).
+- expose: an unstated ClusterIP (the default) is no longer refused as "not written"; NodePort and LoadBalancer must
+  still be written.
+- set_startup_probe: a request that also states initialDelaySeconds, timeoutSeconds or successThreshold (the stg
+  wording) goes the generic way (`ActionSpec.beyond`), so no stated value is dropped; before, it was refused.
+- find_workload: a Deployment named like a namespace that the request says only as a namespace, also when a context
+  section repeats "Namespace: X", is not one of the named workloads (keda_min was refused as ambiguous).
+- "Which nodes are using the most memory" / "the busiest nodes" is a `top` read of nodes (it was answered from a
+  container table capped at 200 of 359 rows).
+- set_selector: when the request writes "service" and not the kind the model gave (it wrote Deployment for
+  e2e-rollout-svc), the Service is the target (`planned.named_object` default kind); the resolved workload's name is then not taken for
+  it unless the request writes that name (from the commit security review).
+- Review kinds: a name the model gives a TokenReview or SubjectAccessReview is dropped (they are not stored); a
+  SubjectAccessReview-kind spec with its attributes written straight into spec (claude-haiku-4-5 every time:
+  `{"resource": "pods", "verb": "list", "user": ...}`, a 422 only after approval) has its string attributes moved
+  into resourceAttributes (nonResourceAttributes with a path).
+- Live script: token_review is asked as "Create a TokenReview for the token stored in ... to see whether it is still
+  valid" ("Check with a TokenReview whether ..." was read as a question 3 of 5 times).
+
+Verified on test only, through kubectl proxy, LLM_MODEL=claude-haiku-4-5, --allow-writes --allow-cluster-scope,
+images 2612141539-test to 2612142002-test (the test branch tree plus this branch's uncommitted src files):
+all 212 scenarios run (the first full run stopped at its 2 h limit after 162; the rest, every failure, and the 33
+that need ARI_WORKER_DEPLOYMENT / ARI_API_DEPLOYMENT / ARI_API_SERVICE were run again on the later images). Last result
+of each: 206 passed, 3 skipped (approval_unsigned, approval_replay, writes_switch), 3 failed (below). Unit suite 4196 passed (Python 3.12). Still failing, not fixed: node_drain (the e2e
+node picked from an e2e-plain pod also runs the agent, so the drain touches the agent and is cancelled; a node the
+fixtures have alone, E2E_NODE, would pass); read_explain ("explain the field spec.replicas of a Deployment" is
+answered from the model's knowledge with no explain read, 4 of 4 since the time section was added; the answer was
+right); real_workloads_across (one listing reads one kind, so "Deployments and StatefulSets whose names contain X"
+gets one of them; 1 of 3 runs; supporting it changes the query_result artifact the coordinator reads, left for a
+decision). Flaky on the model: gen_ingress (the model sometimes writes the kubectl rule form, refused as not
+written; 3 of 6 runs passed), read_rollout_status (once answered by a wait read). Not verified: signed approvals and
+the writes switch (skipped: no keys or switch ConfigMap on test).

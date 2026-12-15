@@ -350,6 +350,9 @@ async def run(ctx: StepContext) -> dict:
             # The model's choice alone never proposes a change the request's own words do not ask for.
             return refusal(spec.not_asked.format(kind=kind, name=name, namespace=namespace or ""), asked_for=spec.name)
         spec = actions.REGISTRY[spec.fallback]
+    if spec is not None and spec.beyond is not None and spec.beyond.search(ctx.prompt):
+        # The request states fields this action does not set: written out as operations, every value as stated.
+        return await _generic_or_request_level(ctx, target, [], exclude=_offered(kind))
     if spec is None:
         # Nothing is proposed without a value the requester chose; hand back what is configured now
         # so a caller (an engineer, or the on-call coordinator) can ask again with one.

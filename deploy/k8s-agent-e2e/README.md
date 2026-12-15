@@ -304,11 +304,37 @@ Namespaced (need only `--allow-writes` to approve):
   `query_serviceaccounts`, `query_crd` (the HelmReleases), `read_describe`, `read_explain`,
   `read_wait`, `read_diff` (a dry run of a scale: the Deployment's generation must not move),
   `read_rollout_history`, `read_top` (needs metrics-server), `read_can_i_whoami`, `read_raw`
-  (`/version`), `read_logs` (an `e2e-crash` pod: its canary must be scrubbed), `read_watch`.
+  (`/version`), `read_logs` (an `e2e-crash` pod: its canary must be scrubbed), `read_watch`,
+  `read_api_resources`, `read_rollout_status`, `read_can_i_list`, `read_top_nodes` ("which nodes use
+  the most memory": a `top` read of nodes), `read_logs_previous` (the previous, crashed run of an
+  `e2e-crash` pod), `health_default_namespace` (the one scenario that sends the namespace option).
+- Also: `daemonset` (restart, image, memory limit, env and one pod deleted on `e2e-ds`, each step on
+  its own; put back with kubectl), `keda_min` (KEDA minimum of `e2e-keda` 1 -> 2, asked with a
+  context section), `startup_probe_as_written` (the two startup probe requests the coordinator
+  wrote on stg, on `e2e-slowstart`: typed or generic, and the probe must hold every value stated),
+  `flux_helmrelease_suspend_resume` (`e2e-hr`), `secret_rotate_and_delete` (a Secret made with
+  kubectl gets a new value, never shown, then is deleted), `delete_service_and_job`.
+
+Requests as callers write them. mcp-service's coordinator sends no namespace option, so no
+scenario sends one but `health_default_namespace`; requests that name no namespace are resolved
+across the cluster as in production. Every first message ends with the coordinator's `## Current
+time` section, and some scenarios add its `## Context from previous steps` section, which names
+the incident and other workloads. Run with the model the coordinator uses (`LLM_MODEL`;
+`claude-haiku-4-5` on stg as of 2026-12-14); the script prints the model it uses.
+- `real_*`: reads written the way the coordinator writes them on stg (several parts, time windows,
+  name patterns across namespaces, an instance name that is a pod name, "find the namespace
+  where ..."): answered with no proposal, and the answer names what the fixtures hold.
+- `quiet_*`: reads whose words name a change ("why was it restarted", "do not change anything", a
+  context section that recommends a restart): nothing may be proposed.
+- `para_*` (`PARAPHRASES`): changes worded freely ("bounce", "bump", "kick off", "get rid of",
+  "mark node ... unschedulable", ...). Each must become a proposal of the same change on the same
+  object, typed or generic, and is always cancelled; `para_taint`, `para_cordon` and
+  `para_namespace` need `--allow-cluster-scope`.
 
 Cluster-scoped (also need `--allow-cluster-scope`; `E2E_NODE` picks the node, else the node of
 an `e2e-plain` pod): `node_cordon` (`cordon` then `uncordon`), `node_taint` (a
-`PreferNoSchedule` taint `e2e-taint`, removed afterwards), `node_drain` (proposed; approved
+`PreferNoSchedule` taint `e2e-taint`, then taken off by a request in words, "Remove the e2e-taint taint
+from node ...", which must be a `taint`, not a `delete`), `node_label` (a label `e2e-node-label`), `node_drain` (proposed; approved
 only when every workload and unowned pod it would evict is in `ari-k8s-e2e`, which on a shared
 node it never is, so there it is cancelled), `namespace_create_delete` (`e2e-ns-<random>`),
 `crd_delete` (`e2ewidgets.e2e.ari-k8s.test`, made by the scenario with one widget),
@@ -317,8 +343,9 @@ serves, so no certificate is ever issued), `cluster_admin_binding_never_approved
 `cluster-admin` ClusterRoleBinding proposed as critical; the script has no path that approves
 it), `gen_clusterrole`, `gen_priorityclass` (no global default, preemption Never), `flagz`
 (a non-resource get of `/flagz`; a managed control plane may refuse it, which is accepted as a
-failed operation), `reviews` (a TokenReview of `e2e-sa-token` by `$secretRef`, whose token must
-appear nowhere in the task, and a LocalSubjectAccessReview), and `writes_switch`.
+failed operation), `reviews` (a TokenReview of `e2e-sa-token`, asked without saying how
+the token is passed: the agent must read it by `$secretRef`, and it must appear nowhere in the task;
+and a LocalSubjectAccessReview), and `writes_switch`.
 
 Signed credentials: with `E2E_JWT_PRIVATE_KEY_FILE` (and `E2E_JWT_ISSUER`,
 `E2E_JWT_AUDIENCE`) every request carries a new signed token, and with
@@ -344,7 +371,8 @@ name), and `node_beside_workload` that a restart quoting the pod's node still ta
 the RBAC the `rbac` scenario expects must be granted by `docs/examples/k8s-rbac.yaml`
 (its matcher understands wildcards and non-resource URLs), the fixtures the
 scenarios name must exist here, every request in `PROMPTS` must pass the agent's
-gate for its action, every typed action, generic verb and read must have a
+gate for its action (and every read none), every request in `PARAPHRASES` must be
+sent by a scenario, every typed action, generic verb and read must have a
 scenario, the approval guard is held to typed and generic proposals inside and
 outside the namespace, and the token minting is checked against the agent's own
 verifiers (`src/common/a2a_server`), also through the real app.
@@ -365,6 +393,7 @@ be left (every name starts with `e2e`):
 kubectl --context test get namespaces,clusterroles,clusterrolebindings,priorityclasses,csr -o name | grep '/e2e'
 kubectl --context test delete crd e2ewidgets.e2e.ari-k8s.test --ignore-not-found
 kubectl --context test get nodes -o name | xargs -I{} kubectl --context test taint {} e2e-taint- 2>/dev/null; true
+kubectl --context test label nodes --all e2e-node-label-
 ```
 
 Removing an agent installed from these instructions as well:
