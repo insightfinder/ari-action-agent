@@ -7923,6 +7923,18 @@ fixtures have alone, E2E_NODE, would pass); read_explain ("explain the field spe
 answered from the model's knowledge with no explain read, 4 of 4 since the time section was added; the answer was
 right); real_workloads_across (one listing reads one kind, so "Deployments and StatefulSets whose names contain X"
 gets one of them; 1 of 3 runs; supporting it changes the query_result artifact the coordinator reads, left for a
-decision). Flaky on the model: gen_ingress (the model sometimes writes the kubectl rule form, refused as not
+decision). Decided 2026-12-15 by the user: not supported. Sub-agents offer deterministic capabilities only; a
+request naming several kinds is split and managed by mcp-service. real_workloads_across now asks for Deployments only,
+and the interface doc (4.4) states one kind per request. Live on test (image 2612150333-test): real_workloads_across 3/3.
+
+read_explain fixed (2026-12-15): the worker log showed the plan was `respond` alone. The planner took "explain the field
+spec.replicas of a Deployment" for a plain question needing no cluster data (its guidance: empty step list), so the
+answer came from the model's memory. It was not the time section. Now `policy.asks_explain` ("kubectl explain",
+"explain" with "field(s)", "schema" or a dotted path within the sentence, "schema/fields of <Kind>") makes
+`_keep_plans_safe` plan `read_resources` (replacing a `query_resources` step, or alone when the plan is empty), and
+the planner guidance lists schema questions under read_resources. "explain why ..." and "explain the incident" are not
+matched; none of the 89 stg requests and no other live-script prompt matches. Verified: unit suite 4204 passed; on
+test, image 2612150333-test (test branch plus this change), read_explain 3/3 with an explain read, and read_top_nodes,
+read_describe, quiet_why_restarted, quiet_oom_check, real_namespace_overview passed. Flaky on the model: gen_ingress (the model sometimes writes the kubectl rule form, refused as not
 written; 3 of 6 runs passed), read_rollout_status (once answered by a wait read). Not verified: signed approvals and
 the writes switch (skipped: no keys or switch ConfigMap on test).

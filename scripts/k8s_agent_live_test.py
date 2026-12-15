@@ -869,7 +869,8 @@ PROMPTS = {
     "real_instance_health": (None, f"Check the health and status of the pod or deployment for {STS}-0. List any pods with this name, their status, "
                                    "container resource usage, restart counts and recent events."),
     "real_find_namespace": (None, "Find the namespace where the workload e2e-memuse runs and show its CPU and memory requests, limits and current usage."),
-    "real_workloads_across": (None, 'List all Deployments and StatefulSets across all namespaces whose names contain "e2e-web". For each, show '
+    # One kind per request: a request naming several kinds is split by mcp-service, not by this agent.
+    "real_workloads_across": (None, 'List all Deployments across all namespaces whose names contain "e2e-web". For each, show '
                                     "namespace, name, replicas, ready replicas, and container names."),
     "real_nodes_pressure": (None, "List all nodes with their CPU and memory allocatable, requested, and current usage. Are any nodes under memory "
                                   "or CPU pressure? Check for any node NotReady, MemoryPressure, or DiskPressure conditions."),

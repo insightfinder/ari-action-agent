@@ -263,6 +263,20 @@ _TOP_WORDS = (
 )
 
 
+# "explain the field spec.replicas of a Deployment", "kubectl explain pod.spec", "what is the schema of HelmRelease":
+# the schema this cluster's API server serves (its versions and custom resources), not the model's memory of it.
+_EXPLAIN_WORDS = (
+    re.compile(r"(?i)(?P<verb>\bkubectl\s+explain\b)"),
+    re.compile(r"(?i)(?P<verb>\bexplain\b)(?=[^.?!\n]{0,40}(?:\bfields?\b|\bschema\b|\b[a-z]+\.[a-z][\w.]*\b))"),
+    re.compile(r"(?i)(?P<verb>\b(?:schema|fields)\s+(?:of|for)\b)(?=[^.?!\n]{0,40}\b(?:kind|resource|crd|[A-Z][a-z]+[A-Z]?\w*)\b)"),
+)
+
+
+def asks_explain(prompt: str) -> bool:
+    """Does the request ask for a kind's or a field's schema (kubectl's explain)?"""
+    return _asks(_EXPLAIN_WORDS, prompt)
+
+
 def asks_top(prompt: str) -> bool:
     """Does the request ask for kubectl's top (the pods or nodes that use the most CPU or memory, from metrics)?"""
     # Not `reported`: "show the top pods" is a request, though "the" stands before "top".

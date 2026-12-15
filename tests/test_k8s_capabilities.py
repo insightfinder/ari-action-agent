@@ -1018,6 +1018,23 @@ def test_plan_policy_leaves_a_listing_with_query_resources(prompt):
     assert [s.capability for s in k8s_meta._keep_plans_safe(plan, {}, prompt)] == ["query_resources"]
 
 
+@pytest.mark.parametrize("prompt", ["explain the field spec.replicas of a Deployment", "kubectl explain pod.spec.containers",
+                                    "Explain the fields of a HelmRelease", "what is the schema of HelmRelease"])
+def test_plan_policy_reads_a_schema_question_with_read_resources(prompt):
+    # Seen live: planned as a plain question (no steps) and answered from the model's memory.
+    assert [s.capability for s in k8s_meta._keep_plans_safe(Plan(steps=[]), {}, prompt)] == ["read_resources"]
+    plan = Plan(steps=[Step(capability="query_resources", params={"namespace": "shop"})])
+    assert [(s.capability, s.params) for s in k8s_meta._keep_plans_safe(plan, {}, prompt)] == [("read_resources", {"namespace": "shop"})]
+
+
+@pytest.mark.parametrize("prompt", ["explain why deployment checkout in namespace shop restarted", "don't explain, just list the pods",
+                                    "what is wrong with deployment checkout?", "Explain the incident."])
+def test_plan_policy_leaves_other_explanations_alone(prompt):
+    assert k8s_meta._keep_plans_safe(Plan(steps=[]), {}, prompt) == []
+    plan = Plan(steps=[Step(capability="find_workload"), Step(capability="check_health")])
+    assert [s.capability for s in k8s_meta._keep_plans_safe(plan, {}, prompt)] == ["find_workload", "check_health"]
+
+
 def test_plan_policy_drops_steps_this_kind_does_not_have():
     plan = Plan(steps=[Step(capability="run_skill"), Step(capability="publish_pr"), Step(capability="check_health")])
     assert [s.capability for s in k8s_meta._keep_plans_safe(plan, {})] == ["find_workload", "check_health"]
