@@ -455,6 +455,21 @@ def test_ranking_nodes_by_usage_is_a_top_read(prompt, top):
     assert policy.asks_top(prompt) is top
 
 
+@pytest.mark.parametrize("prompt,asked", [
+    ("Show me the rollout status of deployment e2e-plain in namespace ari-k8s-e2e.", True),
+    ("kubectl rollout status deploy/checkout -n shop", True),
+    ("What is the status of the rollout of checkout?", True),
+    ("Has the rollout of checkout finished yet?", True),
+    ("Restart the deployment checkout and check its pods", False),
+    ("show the rollout history of checkout", False),
+    ("don't check the rollout status, just list the pods", False),
+])
+def test_a_rollout_status_question_is_a_rollout_status_read(prompt, asked):
+    from k8s_agent.tools import policy
+
+    assert policy.asks_rollout_status(prompt) is asked
+
+
 @pytest.mark.parametrize("prompt,cordon,uncordon", [
     ("Mark node node-a unschedulable.", True, False),
     # A node named as EKS names them: the dots inside the name do not end the sentence.

@@ -565,6 +565,7 @@ CronJob, a NotReady or cordoned node.
 | `as_of` | When the report was made (ISO 8601). |
 | `summary` | `deployments`, `deployments_degraded`, `pods`, `pods_unhealthy`, `findings`, `warning_events`, `settled_events` (counts). Info findings count in neither `pods_unhealthy` nor `deployments_degraded`. |
 | `findings` | Up to 40 (30 for the whole cluster), most severe first; `findings_omitted` is how many more there were. |
+| `pods` | One row per pod of the scope, healthy ones included, unhealthy first, then by namespace and name: `{namespace, name, phase, ready ("<ready containers>/<containers>"), restarts (summed over containers), node}`, plus `deleting: true` for a pod being deleted and `usage` (`{<container>: {cpu, memory}}`) when metrics-server reports it. Up to 50 (30 for the whole cluster); `pods_omitted` is how many more there were. |
 | `warning_events` | Up to 15 groups of Warning events of the last 60 minutes that are still current, most frequent first. |
 | `settled_events` | Up to 10 groups that the cluster shows are over. |
 | `container_resources` | `{"<namespace>/<deployment>": [{container, requests, limits}]}` for each flagged Deployment: the values a follow-up change is stated against. |

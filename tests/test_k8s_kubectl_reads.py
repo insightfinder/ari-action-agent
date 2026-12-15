@@ -527,6 +527,21 @@ async def test_a_top_request_keeps_the_models_top_read(cluster, clock):
     assert [r["request"]["verb"] for r in result["resources"]["reads"]] == ["top"] and result["resources"]["reads"][0]["request"]["containers"] is True
 
 
+async def test_a_rollout_status_request_gets_the_rollout_read_whatever_the_model_chose(cluster, clock):
+    asked = {"verb": "describe", "kind": "deployment", "namespace": "shop", "name": "checkout"}
+    result = await read_resources.run(_read_ctx("Show me the rollout status of deployment checkout in namespace shop.", asked))
+    reads = [r["request"] for r in result["resources"]["reads"]]
+    assert reads[0] == {"verb": "rollout-status", "kind": "deployment", "namespace": "shop", "name": "checkout", "timeoutSeconds": 30}
+    assert reads[1]["verb"] == "describe"
+    assert result["resources"]["reads"][0]["result"]["for"] == "rollout"
+
+
+async def test_a_rollout_status_request_keeps_the_models_wait_for_the_rollout(cluster, clock):
+    asked = {"verb": "wait", "kind": "deployment", "namespace": "shop", "name": "checkout", "for": "rollout", "timeoutSeconds": 10}
+    result = await read_resources.run(_read_ctx("what is the rollout status of checkout in shop", asked))
+    assert [r["request"]["verb"] for r in result["resources"]["reads"]] == ["wait"]
+
+
 async def test_the_top_read_of_a_request_names_nodes_and_the_sort():
     assert read_resources._top_read("kubectl top nodes --sort-by=cpu", "shop") == {"verb": "top", "kind": "nodes", "sortBy": "cpu"}
     assert read_resources._top_read("top pods", "shop") == {"verb": "top", "kind": "pods", "namespace": "shop"}

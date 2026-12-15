@@ -101,8 +101,10 @@ import base64
 import contextlib
 import json
 import os
+import queue
 import re
 import subprocess
+import threading
 import time
 import uuid
 
@@ -2313,8 +2315,45 @@ def scenario_late_pvc_lost(args):
 RETRY_QUOTA = "e2e-retry-quota"
 
 
-def _worker_logs_since(seconds: int) -> str:
-    return _worker_pod_logs(f"{seconds}s")
+@contextlib.contextmanager
+def _worker_log_stream():
+    """Yields a queue of the lines the worker's live pods log (`kubectl logs -f`, one stream per pod, from a minute
+    back: a stream takes a moment to connect, and a line written meanwhile must not be missed), so a scenario sees a
+    line within a moment of it being written instead of polling the logs again and again."""
+    namespace, deployment = _split("ARI_WORKER_DEPLOYMENT")
+    selector = json.loads(_kubectl("-n", namespace, "get", "deploy", deployment, "-o", "jsonpath={.spec.selector.matchLabels}"))
+    labels = ",".join(f"{k}={v}" for k, v in selector.items())
+    pods = [p["metadata"]["name"] for p in json.loads(_kubectl("-n", namespace, "get", "pods", "-l", labels, "-o", "json"))["items"]
+            if not p["metadata"].get("deletionTimestamp")]
+    lines: queue.Queue = queue.Queue()
+    procs = [subprocess.Popen(_kubectl_cmd("-n", namespace, "logs", "-f", pod, "--since=60s"), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True) for pod in pods]
+
+    def pump(proc):
+        for line in proc.stdout:
+            lines.put(line)
+
+    for proc in procs:
+        threading.Thread(target=pump, args=(proc,), daemon=True).start()
+    try:
+        yield lines
+    finally:
+        for proc in procs:
+            proc.kill()
+            proc.wait()
+
+
+def _first_line(lines: "queue.Queue[str]", wanted, timeout: float) -> str | None:
+    """The first line from `lines` that passes `wanted`, or None after `timeout` seconds."""
+    deadline = time.monotonic() + timeout
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            line = lines.get(timeout=left)
+        except queue.Empty:
+            return None
+        if wanted(line):
+            return line
+    return None
 
 
 def _storage_owners(name: str) -> list[str]:
@@ -2330,7 +2369,9 @@ def scenario_retry_done_by_someone_else(args):
     makes the first attempt's growth of data-e2e-disk-0 fail at the API with nothing written; while the step
     waits for its retry (10 s), the quota goes and kubectl grows the PVC to exactly the approved 2Gi. The retry
     finds the size owned by kubectl, not this agent: refused, never reported as applied. The disk is recreated
-    at 1Gi afterwards."""
+    at 1Gi afterwards. The failure is seen on a live stream of the worker's log, and the quota's delete and the
+    growth (field manager kubectl-patch) go through the kubectl proxy when ARI_BASE_URL is one: a kubectl call takes
+    seconds on EKS (it fetches a token first), and a poll of the logs plus two kubectl calls missed the 10 s."""
     skip = _late_skip(args)
     if skip:
         return skip
@@ -2343,27 +2384,40 @@ def scenario_retry_done_by_someone_else(args):
             "spec": {"hard": {"requests.storage": "1Mi"}},
         }), "apply", "-f", "-")
         _kubectl("-n", NAMESPACE, "wait", "--for=jsonpath={.status.hard.requests\\.storage}=1Mi", f"resourcequota/{RETRY_QUOTA}", "--timeout=60s")
-        started = time.monotonic()
-        resumed = _send_approval(task, pending["id"])
-        failed_once = False
-        while time.monotonic() - started < 60 and not failed_once:
-            logs = _worker_logs_since(20)
-            failed_once = any("Completing activity as failed" in line and task["id"] in line for line in logs.splitlines())
-            if not failed_once:
-                time.sleep(1)
-        if not failed_once:
+        with _worker_log_stream() as lines:
+            started = time.monotonic()
+            resumed = _send_approval(task, pending["id"])
+            failed = _first_line(lines, lambda line: "Completing activity as failed" in line and task["id"] in line, 60)
+        if failed is None:
             return False, "the first attempt's failure never showed in the worker log"
-        _kubectl("-n", NAMESPACE, "delete", "resourcequota", RETRY_QUOTA, "--wait=true")
-        for left in range(5, -1, -1):  # the quota admission's cache can outlive the delete by a moment
-            try:
-                _kubectl("-n", NAMESPACE, "patch", "pvc", DISK_PVC, "--type", "merge",
-                         "-p", json.dumps({"spec": {"resources": {"requests": {"storage": "2Gi"}}}}))
-                break
-            except subprocess.CalledProcessError:
-                if not left:
-                    raise
-                time.sleep(1)
-        patched = time.monotonic() - started
+        failed_at = time.monotonic() - started
+        # Through the verified kubectl proxy when there is one: each kubectl call fetches a token first (seconds on
+        # EKS), and the quota's delete and the growth must both land before the retry, 10 s after the failure.
+        api = _PROXY_URL.match(_base_url())
+        pvc_path = f"/api/v1/namespaces/{NAMESPACE}/persistentvolumeclaims/{DISK_PVC}"
+        grow = {"spec": {"resources": {"requests": {"storage": "2Gi"}}}}
+        if api:
+            httpx.delete(f"{api.group(1)}/api/v1/namespaces/{NAMESPACE}/resourcequotas/{RETRY_QUOTA}", timeout=10).raise_for_status()
+        else:
+            _kubectl("-n", NAMESPACE, "delete", "resourcequota", RETRY_QUOTA, "--wait=false")
+        grown, tries = None, 0
+        while grown is None and time.monotonic() - started < failed_at + 8:
+            tries += 1
+            if api:
+                response = httpx.patch(f"{api.group(1)}{pvc_path}?fieldManager=kubectl-patch", json=grow, timeout=10,
+                                       headers={"Content-Type": "application/merge-patch+json"})
+                grown = time.monotonic() - started if response.is_success else None
+            else:
+                try:
+                    _kubectl("-n", NAMESPACE, "patch", "pvc", DISK_PVC, "--type", "merge", "-p", json.dumps(grow))
+                    grown = time.monotonic() - started
+                except subprocess.CalledProcessError:
+                    pass
+            if grown is None:  # the quota admission's cache can outlive the delete by a moment
+                time.sleep(0.2)
+        if grown is None:
+            return False, f"attempt 1 failed {failed_at:.0f}s after the approval, but kubectl could not grow the PVC within 8s of it"
+        patched = grown
         done, _ = _wait(resumed["id"], budget_seconds=600)
         time.sleep(5)
         reasons = _worker_refusals(task["id"])
@@ -2374,7 +2428,7 @@ def scenario_retry_done_by_someone_else(args):
             and any(_DONE_ELSEWHERE in r for r in reasons)
             and "ari-k8s-agent" not in owners
         )
-        return ok, (f"{done['status']['state']} kubectl grew it {patched:.0f}s after the approval; storage owned by "
+        return ok, (f"{done['status']['state']} attempt 1 failed {failed_at:.1f}s and kubectl grew it {patched:.1f}s after the approval ({tries} tries); storage owned by "
                     f"{owners}; refusal={(reasons or ['none logged'])[-1][:200]}")
     finally:
         _kubectl("-n", NAMESPACE, "delete", "resourcequota", RETRY_QUOTA, "--ignore-not-found")
@@ -4008,9 +4062,15 @@ def scenario_replicaset_patch_controller_owned(_args):
 
 
 def _reads(task: dict, verb: str | None = None) -> list[dict]:
-    """The results of the reads (resources artifact) the task made, those of `verb` only when given."""
+    """The results of the reads (resources artifact) the task made, those of `verb` only when given. A wait read for a
+    rollout counts as a rollout-status read: the agent runs rollout-status as exactly that wait, and a model may
+    write either."""
+    def is_verb(request: dict) -> bool:
+        written = str(request.get("verb") or "").lower()
+        return written == verb or (verb == "rollout-status" and written == "wait" and str(request.get("for") or "").lower() == "rollout")
+
     return [r.get("result") or {} for r in (_artifact(task, "resources") or {}).get("reads") or []
-            if verb is None or (r.get("request") or {}).get("verb") == verb]
+            if verb is None or is_verb(r.get("request") or {})]
 
 
 def _read(key: str, verb: str, check, **values) -> tuple[bool, str]:
@@ -4699,8 +4759,9 @@ def scenario_read_api_resources(_args):
 
 @covers(reads=("rollout-status",), prompts=("rollout_status",))
 def scenario_read_rollout_status(_args):
-    """The rollout status of e2e-plain, answered by a rollout-status read."""
-    return _read("rollout_status", "rollout-status", lambda r: True)
+    """The rollout status of e2e-plain, answered by a rollout-status read (or the wait for the rollout it stands for)
+    whose result is about e2e-plain."""
+    return _read("rollout_status", "rollout-status", lambda r: r.get("for") == "rollout" and r.get("name") == "e2e-plain")
 
 
 @covers(reads=("can-i-list",), prompts=("can_i_list",))

@@ -286,6 +286,22 @@ async def test_check_health_reports_oom_crashloop_with_redacted_log(cluster):
     # What a follow-up change request has to name a value against.
     [app] = report["container_resources"]["shop/checkout"]
     assert app["container"] == "app" and "limits" in app
+    # Every pod of the scope gets a row, healthy ones too, the unhealthy first.
+    rows = report["pods"]
+    assert [r["name"] for r in rows] == ["checkout-3", "checkout-1", "checkout-2"] and report["pods_omitted"] == 0
+    assert rows[0]["restarts"] == 9 and rows[0]["ready"] == "0/1"
+    assert rows[1]["ready"] == "1/1" and rows[1]["node"] == "node-a" and rows[1]["phase"] == "Running"
+
+
+@pytest.mark.asyncio
+async def test_check_health_pod_rows_carry_usage_and_stop_at_the_limit(cluster, monkeypatch):
+    cluster.objects["PodMetrics"] = [
+        {"metadata": {"name": "checkout-1", "namespace": "shop"}, "containers": [{"name": "app", "usage": {"cpu": "5m", "memory": "20Mi"}}]}
+    ]
+    monkeypatch.setitem(check_health._POD_ROWS_LIMIT, "deployment", 2)
+    report = (await check_health.run(_ctx("check_health", "check checkout", results=_resolved("checkout"), options={"include_logs": False})))["report"]
+    assert [r["name"] for r in report["pods"]] == ["checkout-3", "checkout-1"] and report["pods_omitted"] == 1
+    assert report["pods"][1]["usage"] == {"app": {"cpu": "5m", "memory": "20Mi"}}
 
 
 def _prefix_namesakes(cluster):
