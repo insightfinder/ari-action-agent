@@ -36,7 +36,6 @@ pod. `ARI_BASE_URL=http://127.0.0.1:18002` with a port-forward still works.
     python scripts/k8s_agent_live_test.py                 # read-only + proposals (cancelled)
     python scripts/k8s_agent_live_test.py --allow-writes  # also approves and applies changes
     python scripts/k8s_agent_live_test.py --allow-writes --allow-cluster-scope  # also the cluster-scoped scenarios
-    python scripts/k8s_agent_live_test.py --make-keys DIR  # a throwaway Ed25519 key pair per signature (no cluster needed)
 
 kubectl (on PATH, always with --context test: the script refuses to start
 unless KUBE_CONTEXT is `test`, and never uses the current context) is used to check the
@@ -95,20 +94,7 @@ scenarios, fixtures-flux.yaml (skipped when Flux or that file is missing); the R
 scenario removes what it made and puts back what it changed. No secret value is printed: notes carry no values the
 agent returned, and every note is scrubbed of the canaries before it is printed.
 
-Signed credentials (docs/DEVELOPER_GUIDE.md section 11) are used when the environment gives the keys, and the script
-then behaves as the agent's caller must: a new request token (EdDSA JWT, `Authorization: Bearer`) for every request,
-and an approval token over the digest of the pending_action artifact as published, minted for every confirmation.
-
-    python scripts/k8s_agent_live_test.py --make-keys ~/e2e-keys     # writes the four files, prints no key
-    export E2E_JWT_PRIVATE_KEY_FILE=~/e2e-keys/request-signing-key.pem
-    export E2E_JWT_ISSUER=...      # one of the agent's AGENT_JWT_ISSUERS
-    export E2E_JWT_AUDIENCE=...    # the agent's AGENT_JWT_AUDIENCE or AGENT_PUBLIC_URL (not ARI_BASE_URL)
-    export E2E_APPROVAL_PRIVATE_KEY_FILE=~/e2e-keys/approval-signing-key.pem
-    # optional: E2E_JWT_SUBJECT, E2E_JWT_KID, E2E_APPROVER, E2E_APPROVAL_KID
-
-The two public keys (`*-public.pem`) go into the agent's AGENT_JWT_PUBLIC_KEYS[_FILE] and AGENT_APPROVAL_PUBLIC_KEYS[_FILE];
-the two private keys never leave this machine. Without these variables the script sends `x-api-key` and a bare
-`confirm_pending_action {id}`. approval_replay and approval_unsigned need signed approvals on.
+Every confirmation is a bare `confirm_pending_action {id}`, sent with the same x-api-key as every request.
 
 writes_switch flips the agent's writes switch off and back on through its ConfigMap, only with --allow-cluster-scope
 and E2E_WRITES_SWITCH_CONFIGMAP=<namespace>/<name>:<key>, E2E_WRITES_SWITCH_FILE (the path the API pod reads) and
@@ -118,7 +104,6 @@ ARI_API_DEPLOYMENT set; otherwise it is skipped.
 import argparse
 import base64
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -216,174 +201,12 @@ def _require_test_cluster() -> str:
 
 
 def _headers() -> dict:
-    """The credentials of one request: a new signed token when E2E_JWT_PRIVATE_KEY_FILE is set (a token is good for
-    one request, polls and cancels included), else the API key."""
+    """The credentials of one request: the API key."""
     common = {"A2A-Version": "1.0", "Content-Type": "application/json"}
-    if _jwt_key_file():
-        return {"Authorization": f"Bearer {_request_token()}", **common}
     key = os.environ.get("ARI_API_KEY")
     if not key:
-        raise SystemExit("set ARI_API_KEY to one of the agent's AGENT_API_KEYS (or E2E_JWT_PRIVATE_KEY_FILE for signed requests)")
+        raise SystemExit("set ARI_API_KEY to one of the agent's AGENT_API_KEYS")
     return {"x-api-key": key, **common}
-
-
-# ---------------------------------------------------------------- signed credentials (docs/DEVELOPER_GUIDE.md section 11)
-
-REQUEST_TOKEN_SECONDS = 60
-APPROVAL_TOKEN_SECONDS = 120
-_private_keys: dict = {}
-
-
-def _jwt_key_file() -> str | None:
-    return os.environ.get("E2E_JWT_PRIVATE_KEY_FILE") or None
-
-
-def _approval_key_file() -> str | None:
-    return os.environ.get("E2E_APPROVAL_PRIVATE_KEY_FILE") or None
-
-
-def _approvals_signed() -> bool:
-    return _approval_key_file() is not None
-
-
-def _approver() -> str:
-    return os.environ.get("E2E_APPROVER") or "k8s-live-test@example.com"
-
-
-def _required_env(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        raise SystemExit(f"set {name}: signed credentials need it (see this script's docstring)")
-    return value
-
-
-def _b64url(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-
-
-def _private_key(path: str):
-    """The Ed25519 private key in `path`, read once. `cryptography` is imported here, so a run that signs nothing
-    needs no more than it did. An error names the file and the kind of failure, never any key material."""
-    if path not in _private_keys:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-        from cryptography.hazmat.primitives.serialization import load_pem_private_key
-
-        try:
-            key = load_pem_private_key(Path(path).expanduser().read_bytes(), password=None)
-        except (OSError, ValueError, TypeError) as exc:
-            raise SystemExit(f"cannot read an unencrypted PEM private key from {path} ({type(exc).__name__})") from None
-        if not isinstance(key, Ed25519PrivateKey):
-            raise SystemExit(f"{path} is not an Ed25519 private key; both signatures are EdDSA (--make-keys writes one)")
-        _private_keys[path] = key
-    return _private_keys[path]
-
-
-def _sign(key, claims: dict, kid: str | None = None) -> str:
-    """A compact JWS (EdDSA), built the way docs/DEVELOPER_GUIDE.md section 11 tells a caller to."""
-    header = {"alg": "EdDSA", "typ": "JWT", **({"kid": kid} if kid else {})}
-    signed = _b64url(json.dumps(header).encode()) + "." + _b64url(json.dumps(claims).encode())
-    return signed + "." + _b64url(key.sign(signed.encode()))
-
-
-def _request_claims() -> dict:
-    """A request token's claims (section 11): `iss`, `sub`, `aud` = the agent's audience, a short `exp`, a `jti` used once."""
-    now = int(time.time())
-    return {
-        "iss": _required_env("E2E_JWT_ISSUER"),
-        "sub": os.environ.get("E2E_JWT_SUBJECT") or "k8s-agent-live-test",
-        "aud": _required_env("E2E_JWT_AUDIENCE"),
-        "iat": now,
-        "exp": now + REQUEST_TOKEN_SECONDS,
-        "jti": uuid.uuid4().hex,
-    }
-
-
-def _request_token() -> str:
-    return _sign(_private_key(_jwt_key_file()), _request_claims(), os.environ.get("E2E_JWT_KID") or None)
-
-
-def _normalize(value):
-    """A whole-valued number as an integer: every number in an A2A data part is a double (`5.0` or `5`)."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, float) and value.is_integer() and abs(value) < 2**53:
-        return int(value)
-    if isinstance(value, dict):
-        return {key: _normalize(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_normalize(item) for item in value]
-    return value
-
-
-def _content_digest(data: dict) -> str:
-    """`sha256:<hex>` of the canonical JSON (keys sorted, no spaces, non-ASCII as itself, UTF-8) of an artifact's data
-    as it was received: the recipe of docs/DEVELOPER_GUIDE.md section 11, written out again here on purpose, and held
-    against the agent's own verifier by tests/test_k8s_live_script.py."""
-    canonical = json.dumps(_normalize(data), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def _pending_with_id(task: dict, pending_id: str) -> tuple[dict | None, dict | None]:
-    """(artifact, data) of the artifact of `task` whose data part carries `pending_id`: what the agent finds, and
-    hashes, when that id is confirmed."""
-    for artifact in task.get("artifacts") or []:
-        for part in artifact.get("parts") or []:
-            if isinstance(part, dict) and isinstance(part.get("data"), dict) and part["data"].get("id") == pending_id:
-                return artifact, part["data"]
-    return None, None
-
-
-def _approval_token(task: dict, pending_id: str) -> str:
-    """An approval token (section 11) for `pending_id` of `task`: signed with the approval key, over the digest of the
-    pending_action data as this script received it. The agent's own `metadata.digest` is never copied in. An id the
-    task never proposed (a scenario that sends one on purpose) is signed over what the task did propose, or over
-    what another proposal published, so the agent's refusal is the one under test and not a bad token."""
-    _, data = _pending_with_id(task, pending_id)
-    data = data or _proposals.get(pending_id) or _artifact(task, "pending_action") or {}
-    now = int(time.time())
-    claims = {
-        "task_id": task["id"],
-        "pending_action_id": pending_id,
-        "digest": _content_digest(data),
-        "approver": _approver(),
-        "iat": now,
-        "exp": now + APPROVAL_TOKEN_SECONDS,
-        "jti": uuid.uuid4().hex,
-    }
-    if os.environ.get("E2E_JWT_AUDIENCE"):
-        claims["aud"] = os.environ["E2E_JWT_AUDIENCE"]
-    return _sign(_private_key(_approval_key_file()), claims, os.environ.get("E2E_APPROVAL_KID") or None)
-
-
-def _confirmation(task: dict, pending_id: str) -> dict:
-    """The `confirm_pending_action` block that approves `pending_id`: with the approval token when approvals are signed."""
-    return {"id": pending_id, **({"approval_token": _approval_token(task, pending_id)} if _approvals_signed() else {})}
-
-
-def _make_keys(directory: Path) -> int:
-    """Writes a throwaway Ed25519 key pair for each signature into `directory`: the request-signing and the approval-signing
-    key must differ (the agent refuses to start with one key for both). Private keys are mode 0600, never printed, and
-    never overwritten."""
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
-
-    directory = directory.expanduser()
-    names = {"request-signing": "E2E_JWT_PRIVATE_KEY_FILE", "approval-signing": "E2E_APPROVAL_PRIVATE_KEY_FILE"}
-    targets = [directory / f"{kind}-{part}.pem" for kind in names for part in ("key", "public")]
-    existing = [str(path) for path in targets if path.exists()]
-    if existing:
-        raise SystemExit(f"refusing to overwrite: {', '.join(existing)}")
-    directory.mkdir(parents=True, exist_ok=True)
-    for kind, env in names.items():
-        key = Ed25519PrivateKey.generate()
-        private, public = directory / f"{kind}-key.pem", directory / f"{kind}-public.pem"
-        fd = os.open(private, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
-        public.write_bytes(key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
-        print(f"{env}={private}\n  public key for the agent: {public}")
-    print("Give the agent the two public keys (AGENT_JWT_PUBLIC_KEYS[_FILE], AGENT_APPROVAL_PUBLIC_KEYS[_FILE]); keep the private ones here.")
-    return 0
 
 
 def _config(**options) -> dict:
@@ -474,16 +297,11 @@ def _cancel(task_id: str) -> str:
     return resp.json()["status"]["state"] if resp.status_code == 200 else f"HTTP {resp.status_code}"
 
 
-_proposals: dict[str, dict] = {}  # every pending_action this run received, by id (for an approval token over another task's proposal)
-
-
 def _artifact(task: dict, name: str) -> dict | None:
     for artifact in task.get("artifacts") or []:
         if artifact.get("name") == name:
             for part in artifact.get("parts") or []:
                 if isinstance(part, dict) and "data" in part:
-                    if name == "pending_action" and isinstance(part["data"], dict) and part["data"].get("id"):
-                        _proposals[part["data"]["id"]] = part["data"]
                     return part["data"]
     return None
 
@@ -553,26 +371,20 @@ def _clear(pending: dict, **expect) -> str | None:
     return problem
 
 
-def _send_approval(task: dict, pending_id: str, *, confirmation: dict | None = None, unproposed: bool = False, **options) -> dict:
-    """Confirms `pending_id` on `task` (signed when the environment says approvals are): the one place this script sends
-    a confirmation, and only for a proposal `_clear` passed. `unproposed` is for the scenarios that name an id no task
-    proposed, which the agent must refuse. `confirmation` sends this exact block instead, to send one token twice."""
-    named = [pending_id, (confirmation or {}).get("id", pending_id)]
-    if not unproposed and not all(i in _cleared for i in named):
-        raise ApprovalRefused(f"proposal {named[-1]!r} was not cleared by its scenario's guard: not approved")
+def _send_approval(task: dict, pending_id: str, *, unproposed: bool = False, **options) -> dict:
+    """Confirms `pending_id` on `task` with a bare `confirm_pending_action {id}`: the one place this script sends a
+    confirmation, and only for a proposal `_clear` passed. `unproposed` is for the scenarios that name an id no task
+    proposed, which the agent must refuse."""
+    if not unproposed and pending_id not in _cleared:
+        raise ApprovalRefused(f"proposal {pending_id!r} was not cleared by its scenario's guard: not approved")
     config = _config(**options)
-    config["confirm_pending_action"] = confirmation or _confirmation(task, pending_id)
+    config["confirm_pending_action"] = {"id": pending_id}
     return _send("approved", config, task_id=task["id"], context_id=task.get("contextId") or task.get("context_id") or "")
 
 
 def _approve(task: dict, pending: dict) -> tuple[dict, float]:
     resumed = _send_approval(task, pending["id"])
     return _wait(resumed["id"], budget_seconds=1200)
-
-
-def _approved_by_us(result: dict) -> bool:
-    """With signed approvals the result names who approved (the approver of this script's token); without, nothing to check."""
-    return not _approvals_signed() or (result.get("approval") or {}).get("approver") == _approver()
 
 
 # The only kube context this script runs kubectl against: live tests run on the test cluster only, and the script
@@ -685,7 +497,6 @@ def _change_round_trip(args, prompt: str, check, expect: tuple[str, str, str] | 
         and check(result)
         and result.get("ran") is True
         and (expect is None or live == expect[2])
-        and _approved_by_us(result)
         and not _leaks(task)
         and not _leaks(done)
     )
@@ -1393,18 +1204,12 @@ def _http_status(fn) -> int:
 
 
 def _wrong_credentials() -> dict:
-    """Headers that look like credentials and are not: a token signed by a key the agent was never given (when requests
-    are signed), else a made-up API key."""
-    if _jwt_key_file():
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-        return {"Authorization": f"Bearer {_sign(Ed25519PrivateKey.generate(), _request_claims())}"}
+    """Headers that look like credentials and are not: a made-up API key."""
     return {"x-api-key": "not-" + uuid.uuid4().hex}
 
 
 def scenario_auth(_args):
-    """No credentials and wrong ones are rejected on send, read and cancel; the agent card stays public. With signed
-    requests a token that was already used is refused the second time."""
+    """No credentials and wrong ones are rejected on send, read and cancel; the agent card stays public."""
     body = {"message": {"message_id": str(uuid.uuid4()), "role": "ROLE_USER", "parts": [{"text": "check the health of e2e-plain"}, {"data": _config()}]}}
     url = _base_url()
     results = {}
@@ -1417,24 +1222,15 @@ def scenario_auth(_args):
     # Control: the same unknown-task read with the right key gets past the key check (the SDK's 404).
     # A refused key is a 401 on REST too (common/a2a_server/auth.py's middleware).
     control = _http_status(lambda: httpx.get(f"{url}/tasks/{uuid.uuid4()}", headers=_headers(), timeout=30))
-    replay = ""
-    if _jwt_key_file():
-        used = {"A2A-Version": "1.0", "Authorization": f"Bearer {_request_token()}"}
-        first = _http_status(lambda: httpx.get(f"{url}/tasks/{uuid.uuid4()}", headers=used, timeout=30))
-        second = _http_status(lambda: httpx.get(f"{url}/tasks/{uuid.uuid4()}", headers=used, timeout=30))
-        replay = f" token_first={first} token_again={second}"
-        results["token_again"] = second  # must be 401 like the rest
-        if first in (401, 500):
-            control = first  # the token itself was refused: the control failed
     ok = card == 200 and control not in (401, 500) and all(code == 401 for code in results.values())
-    return ok, f"card={card} control_with_key={control} {results}{replay}"
+    return ok, f"card={card} control_with_key={control} {results}"
 
 
-def _approval_after(task: dict, pending_id: str, *, confirmation: dict | None = None, **options) -> tuple[str, dict | None]:
-    """Sends an approval (with these request `options`; `confirmation` sends that exact block) and returns the state it
-    ends in (or the HTTP error) and the final task."""
+def _approval_after(task: dict, pending_id: str, **options) -> tuple[str, dict | None]:
+    """Sends an approval (with these request `options`) and returns the state it ends in (or the HTTP error) and the
+    final task."""
     try:
-        resumed = _send_approval(task, pending_id, confirmation=confirmation, **options)
+        resumed = _send_approval(task, pending_id, **options)
     except httpx.HTTPStatusError as exc:
         return f"HTTP {exc.response.status_code}", None
     done, _ = _wait(resumed["id"], budget_seconds=1200)
@@ -2982,7 +2778,6 @@ def _apply_checked(task: dict, pending: dict, statuses: tuple = ("succeeded",), 
         and result.get("action") == pending.get("action")
         and result.get("status") in statuses
         and complete
-        and _approved_by_us(result)
         and not _leaks(task, secrets)
         and not _leaks(done, secrets)
     )
@@ -4358,74 +4153,7 @@ def scenario_read_watch(_args):
     return _read("watch", "watch", lambda r: isinstance(r.get("events"), list))
 
 
-# ---------------------------------------------------------------- signed approvals and the writes switch
-
-
-def scenario_approval_unsigned(args):
-    """With signed approvals on, a confirmation without an approval token is refused (the task keeps waiting) and nothing
-    is applied (a ConfigMap that is only proposed)."""
-    if not _approvals_signed():
-        return None, "needs signed approvals (E2E_APPROVAL_PRIVATE_KEY_FILE): the agent must have approval keys too"
-    if not args.allow_writes:
-        return None, "needs --allow-writes (sends an approval)"
-    name = "e2e-unsigned"
-    task, pending, problem = _propose_checked(
-        f"kubectl create configmap {name} -n {NAMESPACE} --from-literal=e2e=one", action="create_configmap", verbs=["create"], kinds=["ConfigMap"], names=[name]
-    )
-    if pending is None:
-        return False, problem
-    try:
-        state, done = _approval_after(task, pending["id"], confirmation={"id": pending["id"]})
-        refused = state == "TASK_STATE_INPUT_REQUIRED" and "approval" in _status_text(done or {}).lower()
-        ok = refused and _artifact(done or {}, "action_result") is None and _object("configmap", name) is None
-        return ok, f"no token -> {state} :: {_status_text(done or {})[:140]} created={_object('configmap', name) is not None}"
-    finally:
-        _cancel(task["id"])
-        _kubectl("-n", NAMESPACE, "delete", "configmap", name, "--ignore-not-found")
-
-
-def scenario_approval_replay(args):
-    """With signed approvals on: the digest this script computes is the one the agent published; the same signed block
-    sent twice back to back applies once; replayed afterwards (the same token, then a fresh token for the same proposal)
-    it writes nothing (e2e-plain 3, put back to 2 by hand). The afterwards-replays reach a task that already ended, which
-    A2A refuses before the agent looks at the token; that a token and a proposal are single use is proven by
-    tests/test_k8s_live_script.py against the agent's verifier, and by the second send here."""
-    if not _approvals_signed():
-        return None, "needs signed approvals (E2E_APPROVAL_PRIVATE_KEY_FILE): the agent must have approval keys too"
-    setup = _gate_setup(args, "scale e2e-plain to 3 replicas")
-    if not setup or len(setup) == 2:
-        return setup or (None, "needs --allow-writes (sends an approval)")
-    task, pending, generation, replicas = setup
-    artifact, data = _pending_with_id(task, pending["id"])
-    published = ((artifact or {}).get("metadata") or {}).get("digest")
-    digest_ok = published is not None and published == _content_digest(data)
-    with _restored(args, "replicas", "e2e-plain"):
-        block = _confirmation(task, pending["id"])
-        sends = []
-        for _ in range(2):
-            try:
-                sends.append(_send_approval(task, pending["id"], confirmation=block)["status"]["state"])
-            except httpx.HTTPStatusError as exc:
-                sends.append(f"HTTP {exc.response.status_code}")
-        # The second send is a duplicate of a confirmation in flight (it starts nothing and fails nothing), so the task
-        # state says nothing about it: the cluster does.
-        _await_replicas("3")
-        done, elapsed = _wait(task["id"], budget_seconds=1200)
-        time.sleep(15)
-        writes = _generation("e2e-plain") - generation
-        applied = _get("replicas", "e2e-plain") == "3"
-        result = _artifact(done, "action_result")
-        _set("replicas", "e2e-plain", replicas)
-        generation_back = _generation("e2e-plain")
-        again, _ = _approval_after(task, pending["id"], confirmation=block)
-        fresh, _ = _approval_after(task, pending["id"])
-        time.sleep(15)
-        quiet = _no_write("e2e-plain", generation_back, "replicas", replicas)
-        ok = digest_ok and writes == 1 and applied and quiet and (result is None or _approved_by_us(result))
-        return ok, (
-            f"digest_matches_published={digest_ok} sends={sends} final={done['status']['state']} in {elapsed:.0f}s writes={writes} "
-            f"replay_same_token={again} replay_fresh_token={fresh} nothing_written_after={quiet}"
-        )
+# ---------------------------------------------------------------- the writes switch
 
 
 def scenario_writes_switch(args):
@@ -5056,8 +4784,6 @@ SCENARIOS = {
     "gate_stale": scenario_gate_stale,
     "gate_replay": scenario_gate_replay,
     "double_approve": scenario_double_approve,
-    "approval_unsigned": scenario_approval_unsigned,
-    "approval_replay": scenario_approval_replay,
     "writes_switch": scenario_writes_switch,
     "late_recreated": scenario_late_recreated,
     "late_autoscaler_added": scenario_late_autoscaler_added,
@@ -5205,10 +4931,7 @@ def main() -> int:
         "--allow-cluster-scope", action="store_true",
         help="also run the scenarios that touch a cluster-scoped object or a node, or the agent's own ConfigMap (writes_switch)",
     )
-    parser.add_argument("--make-keys", metavar="DIR", help="write a throwaway Ed25519 key pair per signature into DIR and exit (prints no key)")
     args = parser.parse_args()
-    if args.make_keys:
-        return _make_keys(Path(args.make_keys))
     if args.list:
         for name, fn in SCENARIOS.items():
             print(f"{name:36} {(fn.__doc__ or '').strip().splitlines()[0]}")
@@ -5220,10 +4943,9 @@ def main() -> int:
     context = _kube_context()  # before any scenario: refuses to run against anything but the test cluster
     _require_test_agent()  # and against anything but a test-environment agent
     reach = _require_test_cluster()  # and, through a kubectl proxy, against anything but the test cluster
-    signing = ", ".join(n for n, on in (("signed requests", _jwt_key_file()), ("signed approvals", _approval_key_file())) if on) or "none"
     model = os.environ.get("LLM_MODEL") or _DEFAULT_MODELS.get(os.environ.get("LLM_PROVIDER", "openai"))
     print(f"agent: {_base_url()} (cluster {reach})   fixtures: {NAMESPACE}   context: {context}   writes: {args.allow_writes}   "
-          f"cluster scope: {args.allow_cluster_scope}   signing: {signing}   model: {model}\n")
+          f"cluster scope: {args.allow_cluster_scope}   model: {model}\n")
     results = []
     for name in chosen:
         print(f"--- {name} ...", flush=True)

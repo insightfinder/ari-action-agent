@@ -55,7 +55,7 @@ from datetime import datetime, timedelta, timezone
 from common.capabilities_base import StepContext, StepRefused
 from common.llm_json import extract
 
-from ..stepkit import approval_of, finish, options, refusal, untrusted_block
+from ..stepkit import finish, options, refusal, untrusted_block
 from ..tools import operations, quantities, rollout, sealing
 from ..tools.client import MASK_PREFIX, clean_value
 from ..tools.redact import REDACTED, bounded
@@ -684,9 +684,8 @@ async def _verify(ctx: StepContext, ops: list[dict], snapshot: dict, results: li
     return verification
 
 
-def _result(ctx: StepContext, proposal: dict, payload: dict, results: list[dict], verification: dict, spec=None, applied: dict | None = None) -> dict:
+def _result(proposal: dict, payload: dict, results: list[dict], verification: dict, spec=None, applied: dict | None = None) -> dict:
     targets = payload["targets"]
-    approval = approval_of(ctx, proposal["id"])
     first = targets[0]
     counts = {name: sum(1 for r in results if r.get("outcome") == name) for name in ("done", "failed", "unknown", "not_run")}
     target = {"kind": first["kind"], "namespace": first.get("namespace"), "name": first.get("name")}
@@ -708,7 +707,6 @@ def _result(ctx: StepContext, proposal: dict, payload: dict, results: list[dict]
         "status": verification.get("status"),
         "verification": verification,
         **{k: proposal[k] for k in ("drift_notice", "persistence") if spec is not None and proposal.get(k) is not None},
-        **({"approval": approval} if approval else {}),
         "executed_at": datetime.now(timezone.utc).isoformat(),
     }
     return finish({"action_result": result})
@@ -722,7 +720,7 @@ def _unknown(ctx: StepContext, proposal: dict, payload: dict, observed: list[dic
          **({"now": _now(observed[i])} if observed else {})}
         for i, op in enumerate(ops)
     ]
-    return _result(ctx, proposal, payload, results, {"status": "partially_applied", "detail": why}, spec)
+    return _result(proposal, payload, results, {"status": "partially_applied", "detail": why}, spec)
 
 
 # The longest a typed action's own check waits for its result, inside what is left of the step, unless the action
@@ -748,7 +746,7 @@ async def _verified(ctx: StepContext, proposal: dict, payload: dict, results: li
                 verification["status"] = extra["status"]
                 if extra.get("detail") and not verification.get("detail"):
                     verification["detail"] = extra["detail"]
-    return _result(ctx, proposal, payload, results, verification, spec, applied)
+    return _result(proposal, payload, results, verification, spec, applied)
 
 
 def _proposed_at(payload: dict) -> datetime:
@@ -870,4 +868,4 @@ async def apply(ctx: StepContext, proposal: dict, too_old, spec=None) -> dict:
     )
     for result, now in zip(results, after or []):
         result["now"] = _now(now)
-    return _result(ctx, proposal, payload, results, {"status": "partially_applied", "detail": detail}, spec)
+    return _result(proposal, payload, results, {"status": "partially_applied", "detail": detail}, spec)

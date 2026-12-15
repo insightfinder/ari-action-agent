@@ -16,11 +16,9 @@ with a 500 on REST, which is wrong but not open.
 
 What counts as a valid credential is `Authenticator`'s decision, and by default it is what it
 always was: one of `AGENT_API_KEYS` on `x-api-key`. Settings add to that, each off until set
-(docs/DEVELOPER_GUIDE.md §11): keys from a mounted file, key ids, signed request tokens
-(`AGENT_AUTH_MODE`, request_token.py), a lockout for a client address that keeps failing, and an
-audit event per request (audit.py). The middleware authenticates once and leaves the result on
-the ASGI scope; the context builder reads it from there, so a single-use token is not spent
-twice on one request.
+(docs/DEVELOPER_GUIDE.md §11): keys from a mounted file, key ids, a lockout for a client address that
+keeps failing, and an audit event per request (audit.py). The middleware authenticates once and leaves
+the result on the ASGI scope; the context builder reads it from there.
 """
 
 import hashlib
@@ -45,8 +43,7 @@ from a2a.server.context import ServerCallContext
 from a2a.server.routes.common import DefaultServerCallContextBuilder, ServerCallContextBuilder
 
 from common.a2a_server.audit import AuditLog
-from common.a2a_server.jws import KeyConfigError, TokenError, WatchedFile
-from common.a2a_server.request_token import RequestTokenVerifier
+from common.a2a_server.watched_file import KeyConfigError, WatchedFile
 from common.settings import DEFAULT_DEV_API_KEY, Settings, get_settings
 
 logger = structlog.get_logger()
@@ -65,7 +62,6 @@ _default_builder = DefaultServerCallContextBuilder()
 
 
 _UNAUTHORIZED = "Invalid or missing x-api-key"
-_UNAUTHORIZED_ANY = "Invalid or missing credentials"
 _LOCKED_OUT = "Too many failed authentication attempts; try again later"
 # Where the middleware leaves its verdict for the context builder, and where the context builder
 # leaves the caller for the executor (`ServerCallContext.state`).
@@ -77,8 +73,8 @@ _MAX_PEEK_BYTES = 1024 * 1024
 
 @dataclass(frozen=True)
 class Caller:
-    identity: str  # an API key's id, or a request token's `sub`; never the credential
-    method: str  # "api_key" | "jwt"
+    identity: str  # an API key's id; never the key
+    method: str  # "api_key"
     client_ip: str
 
     def as_state(self) -> dict:
@@ -297,53 +293,42 @@ class ClientAddress:
         return str(nearest)
 
 
-def _bearer(headers: Headers) -> str | None:
-    scheme, _, token = (headers.get("authorization") or "").partition(" ")
-    return token.strip() if scheme.lower() == "bearer" and token.strip() else None
-
-
 class Authenticator:
     """Decides whether a request may proceed and who is asking. Built once per app (`create_app`):
-    it owns the state that has to outlive a request, which is the used-token cache, the failure
-    counts and the re-read key files."""
+    it owns the state that has to outlive a request, which is the failure counts and the re-read
+    key file."""
 
     def __init__(self, settings: Settings | None = None, audit: AuditLog | None = None):
         settings = settings or get_settings()
-        if settings.auth_mode not in ("api_key", "jwt", "api_key_or_jwt"):
-            raise ValueError("AGENT_AUTH_MODE must be api_key, jwt or api_key_or_jwt")
-        self.mode = settings.auth_mode
         self.audit = audit or AuditLog(False)
-        self.api_keys = ApiKeys(settings) if settings.api_keys_accepted else None
+        self.api_keys = ApiKeys(settings)
         # The development key is printed in this repository. It is tolerated only on a process
         # nobody has configured; once any entry-security setting is on, a deployment that still
         # answers to it (AGENT_API_KEYS left unset or naming it) is refused rather than run with
-        # a public credential beside its signed tokens.
-        if self.api_keys is not None and self.api_keys.accepts_dev_key and settings.entry_security_configured:
+        # a public credential.
+        if self.api_keys.accepts_dev_key and settings.entry_security_configured:
             raise KeyConfigError(
                 "the built-in development API key is still accepted while entry-security settings are on: "
-                "set AGENT_API_KEYS (or AGENT_API_KEYS_FILE) to real keys, or use AGENT_AUTH_MODE=jwt"
+                "set AGENT_API_KEYS (or AGENT_API_KEYS_FILE) to real keys"
             )
         # The k8s kind can change anything in its cluster, so it has no unconfigured mode: it does not start
-        # answering to the key printed in this repository, or (where API keys are accepted) to none at all.
-        if settings.agent_kind == "k8s" and self.api_keys is not None:
+        # answering to the key printed in this repository, or to none at all.
+        if settings.agent_kind == "k8s":
             if self.api_keys.accepts_dev_key:
                 raise KeyConfigError(
                     "AGENT_KIND=k8s does not start with the built-in development API key: set AGENT_API_KEYS (or "
-                    "AGENT_API_KEYS_FILE) to real keys, or use AGENT_AUTH_MODE=jwt"
+                    "AGENT_API_KEYS_FILE) to real keys"
                 )
             if self.api_keys.empty:
                 raise KeyConfigError(
-                    "AGENT_KIND=k8s does not start without an API key: set AGENT_API_KEYS (or AGENT_API_KEYS_FILE), or "
-                    "use AGENT_AUTH_MODE=jwt"
+                    "AGENT_KIND=k8s does not start without an API key: set AGENT_API_KEYS (or AGENT_API_KEYS_FILE)"
                 )
-        self.tokens = RequestTokenVerifier(settings) if settings.jwt_accepted else None
         self.limiter = FailureLimiter(
             settings.agent_auth_max_failures,
             settings.agent_auth_failure_window_seconds,
             settings.agent_auth_lockout_seconds,
         )
         self.addresses = ClientAddress(settings.trusted_proxy_cidrs)
-        self._detail = _UNAUTHORIZED if self.mode == "api_key" else _UNAUTHORIZED_ANY
 
     def authenticate(self, scope: Scope, headers: Headers, now: float | None = None) -> Caller:
         """Raises AuthFailure."""
@@ -354,26 +339,16 @@ class Authenticator:
             raise AuthFailure("rate_limited", 429, _LOCKED_OUT, {"Retry-After": str(retry_after)})
 
         reason, method = "missing_credentials", "none"
-        token = _bearer(headers) if self.tokens is not None else None
-        if token is not None:
-            method = "jwt"
-            try:
-                verified = self.tokens.verify(token, now)
-                return Caller(verified.subject, "jwt", client_ip)
-            except TokenError as exc:
-                reason = f"jwt_{exc.reason}"
-        api_key = headers.get("x-api-key") if self.api_keys is not None else None
+        api_key = headers.get("x-api-key")
         if api_key:
             key_id = self.api_keys.match(api_key)
             if key_id is not None:
                 return Caller(key_id, "api_key", client_ip)
-            if token is None:
-                reason, method = "invalid_api_key", "api_key"
+            reason, method = "invalid_api_key", "api_key"
 
         if self.limiter.record_failure(client_ip, now):
             logger.warning("auth_lockout_started", client_ip=client_ip, seconds=self.limiter.lockout)
-        challenge = {"WWW-Authenticate": "Bearer"} if self.tokens is not None else None
-        raise AuthFailure(reason, 401, self._detail, challenge, method)
+        raise AuthFailure(reason, 401, _UNAUTHORIZED, None, method)
 
     def client_ip(self, scope: Scope, headers: Headers) -> str:
         return self.addresses.of(scope, headers)
@@ -399,8 +374,7 @@ class ApiKeyCallContextBuilder(ServerCallContextBuilder):
                 raise HTTPException(failure.status_code, failure.detail, failure.headers) from None
         context = _default_builder.build(request)
         # Identity for the audit trail only. Not `context.user`: the task store files tasks under
-        # the user's name, so setting it would hide every task stored before, and in
-        # api_key_or_jwt mode would separate the task a key proposed from the JWT confirming it.
+        # the user's name, so setting it would hide every task stored before.
         context.state[STATE_KEY] = caller.as_state()
         return context
 

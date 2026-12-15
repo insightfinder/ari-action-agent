@@ -21,10 +21,7 @@ from .helpers import (
     REPO,
     A2AClient,
     AgentApi,
-    ApprovalSigner,
     Canaries,
-    KeyPair,
-    RequestSigner,
     artifact,
 )
 
@@ -32,8 +29,6 @@ ENABLED = os.environ.get("FULLSTACK") == "1"
 NS = "fs-e2e"
 PLAIN = "fs-plain"
 SECRET = "fs-secret"
-JWT_ISSUER = "fullstack-mcp"
-JWT_AUDIENCE = "https://ari-k8s.fullstack.test"
 
 
 def pytest_collection_modifyitems(config, items):
@@ -203,35 +198,6 @@ def scenario(request, fake_llm):
     assert not missed, f"the agent asked the model for steps no script answers: {missed}"
 
 
-# ---------------------------------------------------------------- keys
-
-
-@pytest.fixture(scope="session")
-def request_key() -> KeyPair:
-    return KeyPair.generate()
-
-
-@pytest.fixture(scope="session")
-def approval_key() -> KeyPair:
-    return KeyPair.generate()
-
-
-@pytest.fixture(scope="session")
-def forger_key() -> KeyPair:
-    """A key the agent was never given."""
-    return KeyPair.generate()
-
-
-@pytest.fixture(scope="session")
-def request_signer(request_key) -> RequestSigner:
-    return RequestSigner(request_key, JWT_ISSUER, JWT_AUDIENCE)
-
-
-@pytest.fixture(scope="session")
-def approval_signer(approval_key) -> ApprovalSigner:
-    return ApprovalSigner(approval_key)
-
-
 # ---------------------------------------------------------------- API processes
 
 
@@ -260,57 +226,24 @@ def apis(stack, run_dir):
 
 
 @pytest.fixture(scope="session")
-def api_key_api(apis, canaries, kube):
-    """x-api-key only, key ids, audit log on; approvals off (a bare confirmation applies)."""
-    env = {
-        "AGENT_API_KEYS": f"fullstack-a:{canaries.values['api_key']},fullstack-b:{canaries.values['api_key_other']}",
-        "AGENT_API_KEY_IDS": "true",
-        "AGENT_AUDIT_LOG": "true",
-        "AGENT_PUBLIC_URL": "http://ari-k8s.fullstack.test",
-        "AGENT_ALLOW_UNSIGNED_APPROVALS": "true",
-    }
-    return apis.make("api-key", env).start()
-
-
-@pytest.fixture(scope="session")
-def jwt_dir(run_dir, request_key, approval_key) -> Path:
-    path = run_dir / "jwt-keys"
+def switch_dir(run_dir) -> Path:
+    path = run_dir / "switch"
     path.mkdir(exist_ok=True)
-    request_key.write_public(path / "request.pem")
-    approval_key.write_public(path / "approval.pem")
-    (path / "switch").mkdir(exist_ok=True)
-    (path / "switch" / "writes").write_text("true\n")
+    (path / "writes").write_text("true\n")
     return path
 
 
 @pytest.fixture(scope="session")
-def jwt_api(apis, jwt_dir, kube):
-    """Signed request tokens only, signed approvals, the writes switch file, the audit log: what the chart turns on."""
+def api_key_api(apis, canaries, switch_dir, kube):
+    """x-api-key only, key ids, the writes switch file and the audit log on: what the chart turns on."""
     env = {
-        "AGENT_AUTH_MODE": "jwt",
-        "AGENT_JWT_PUBLIC_KEYS_FILE": str(jwt_dir / "request.pem"),
-        "AGENT_JWT_ISSUERS": JWT_ISSUER,
-        "AGENT_JWT_AUDIENCE": JWT_AUDIENCE,
-        "AGENT_APPROVAL_PUBLIC_KEYS_FILE": str(jwt_dir / "approval.pem"),
-        "AGENT_WRITES_SWITCH_FILE": str(jwt_dir / "switch" / "writes"),
+        "AGENT_API_KEYS": f"fullstack-a:{canaries.values['api_key']},fullstack-b:{canaries.values['api_key_other']}",
+        "AGENT_API_KEY_IDS": "true",
+        "AGENT_WRITES_SWITCH_FILE": str(switch_dir / "writes"),
         "AGENT_AUDIT_LOG": "true",
+        "AGENT_PUBLIC_URL": "http://ari-k8s.fullstack.test",
     }
-    return apis.make("jwt", env).start()
-
-
-@pytest.fixture(scope="session")
-def mixed_api(apis, jwt_dir, canaries, kube):
-    """api_key_or_jwt with signed approvals: callers moving from keys to tokens, approvals already required."""
-    env = {
-        "AGENT_AUTH_MODE": "api_key_or_jwt",
-        "AGENT_API_KEYS": canaries.values["api_key"],
-        "AGENT_JWT_PUBLIC_KEYS_FILE": str(jwt_dir / "request.pem"),
-        "AGENT_JWT_ISSUERS": JWT_ISSUER,
-        "AGENT_JWT_AUDIENCE": JWT_AUDIENCE,
-        "AGENT_APPROVAL_PUBLIC_KEYS_FILE": str(jwt_dir / "approval.pem"),
-        "AGENT_AUDIT_LOG": "true",
-    }
-    return apis.make("mixed", env).start()
+    return apis.make("api-key", env).start()
 
 
 # ---------------------------------------------------------------- clients and flows
@@ -327,16 +260,6 @@ def key_client(api_key_api, canaries, task_log) -> A2AClient:
     return A2AClient(api_key_api, lambda: {"x-api-key": canaries.values["api_key"]}, task_log=task_log)
 
 
-@pytest.fixture
-def jwt_client(jwt_api, request_signer, task_log) -> A2AClient:
-    return A2AClient(jwt_api, lambda: {"Authorization": f"Bearer {request_signer.token()}"}, task_log=task_log)
-
-
-@pytest.fixture
-def mixed_key_client(mixed_api, canaries, task_log) -> A2AClient:
-    return A2AClient(mixed_api, lambda: {"x-api-key": canaries.values["api_key"]}, task_log=task_log)
-
-
 SCALE_ACTIONS = ("scale",)
 NO_WORKLOAD = {"scope": None, "kind": None, "namespace": None, "name": None, "confident": False, "candidates": [], "reasoning": "no workload"}
 
@@ -344,15 +267,12 @@ NO_WORKLOAD = {"scope": None, "kind": None, "namespace": None, "name": None, "co
 class Flows:
     """The request shapes the tests send, with the fake model's script for each."""
 
-    def __init__(self, client: A2AClient, fake_llm: FakeLLM, scenario, canaries: Canaries, approvals: ApprovalSigner | None = None):
-        self.client, self.llm, self.scenario, self.canaries, self.approvals = client, fake_llm, scenario, canaries, approvals
+    def __init__(self, client: A2AClient, fake_llm: FakeLLM, scenario, canaries: Canaries):
+        self.client, self.llm, self.scenario, self.canaries = client, fake_llm, scenario, canaries
 
     def approve(self, task: dict, pending: dict, config: dict, budget: float = 300) -> dict:
-        """Confirms a proposal the way this configuration requires: with a signed approval when approvals are on."""
-        confirmation = {"id": pending["id"]}
-        if self.approvals is not None:
-            confirmation["approval_token"] = self.approvals.token(task["id"], pending)
-        return self.client.confirm(task, confirmation, config, budget)
+        """Confirms a proposal with a bare `confirm_pending_action {id}`."""
+        return self.client.confirm(task, {"id": pending["id"]}, config, budget)
 
     def config(self, name: str, **options) -> dict:
         return {"llm": self.llm.config(name, self.canaries.values["llm_key"]), "options": {"namespace": NS, **options}}
@@ -409,13 +329,3 @@ class Flows:
 @pytest.fixture
 def key_flows(key_client, fake_llm, scenario, canaries) -> Flows:
     return Flows(key_client, fake_llm, scenario, canaries)
-
-
-@pytest.fixture
-def jwt_flows(jwt_client, fake_llm, scenario, canaries, approval_signer) -> Flows:
-    return Flows(jwt_client, fake_llm, scenario, canaries, approval_signer)
-
-
-@pytest.fixture
-def mixed_flows(mixed_key_client, fake_llm, scenario, canaries, approval_signer) -> Flows:
-    return Flows(mixed_key_client, fake_llm, scenario, canaries, approval_signer)

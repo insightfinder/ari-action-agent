@@ -11,9 +11,7 @@
 # generated values, never from a file in this repository. Without the sealing key
 # every generic proposal is refused (refusal.sealing_key_missing).
 # Requests are authenticated by API key (real keys: the API does not start with the development key
-# or with none) and a confirmation is a bare id, which AGENT_ALLOW_UNSIGNED_APPROVALS=true permits.
-# To run the script with signed credentials, set AGENT_AUTH_MODE, AGENT_APPROVAL_PUBLIC_KEYS, ... on the
-# API Deployment's env (docs/DEVELOPER_GUIDE.md section 11) and remove AGENT_ALLOW_UNSIGNED_APPROVALS.
+# or with none) and a confirmation is a bare id.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -42,8 +40,6 @@ spec:
             - {name: AGENT_KIND, value: k8s}
             - {name: AGENT_NAME, value: ARI Kubernetes Agent}
             - {name: AGENT_PUBLIC_URL, value: "http://ari-k8s-api.ari-k8s-agent"}
-            # Accepts a confirmation without a signed approval.
-            - {name: AGENT_ALLOW_UNSIGNED_APPROVALS, value: "true"}
             - {name: TEMPORAL_HOST, value: "__TEMPORAL_HOST__"}
             - {name: TEMPORAL_NAMESPACE, value: k8s-ari-agent}
             - {name: TEMPORAL_TASK_QUEUE, value: k8s-ari-queue}

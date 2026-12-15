@@ -27,12 +27,10 @@ artifact. The caller resumes it on the same task id with a
 see `_find_pending_action` and docs/DEVELOPER_GUIDE.md.
 
 A confirmation is the one request that makes an agent change something, so
-it is where the operator's controls sit, each off until its setting is set
-(docs/DEVELOPER_GUIDE.md §11): the writes switch (switch.py) refuses every
-confirmation, and signed approvals (approval_token.py) accept one only with
-a token from the approving service that names this task, this pending
-action and the digest of the proposal as stored here. A refused
-confirmation starts no workflow, and a task paused on a proposal stays paused.
+it is where the operator's controls sit (docs/DEVELOPER_GUIDE.md §11): the
+writes switch (switch.py) refuses every confirmation, and a confirmation is
+used once (confirmations.py). A refused confirmation starts no workflow, and
+a task paused on a proposal stays paused.
 
 Deliberately out of scope (documented, not an oversight): no fine-grained
 per-capability progress (e.g. "now running verify") as separate status
@@ -41,7 +39,9 @@ executor reports SUBMITTED → WORKING → one terminal state.
 """
 
 import asyncio
+import threading
 import time
+from collections import OrderedDict
 
 from google.protobuf import json_format
 from google.protobuf.struct_pb2 import Value
@@ -54,27 +54,22 @@ from a2a.types import Part, Role, Task, TaskState, TaskStatus
 from a2a.utils.errors import InvalidParamsError
 
 from common import tracing
-from common.a2a_server.approval_token import (
+from common.a2a_server.audit import AuditLog
+from common.a2a_server.confirmations import (
     CONSUMED_PREFIX,
     NOT_STARTED,
-    VERIFIED_APPROVAL_KEY,
-    ApprovalVerifier,
-    bare_marker,
     confirmation_never_started,
     consumed_at,
-    content_digest,
+    consumed_marker,
     last_confirmed_action_id,
-    refusal_text,
 )
-from common.a2a_server.audit import AuditLog
-from common.a2a_server.jws import TokenError
 from common.a2a_server.switch import WritesSwitch
 from common.agent_meta import get_agent_meta
 from common.orchestration.temporal_client import get_temporal_client
 from common.orchestration.workflow import AriAgentWorkflow
 from common.settings import get_settings
 
-# How long a verified approval may take to show up in the task store before the confirmation is
+# How long a confirmation's record may take to show up in the task store before the confirmation is
 # refused instead (see `_approval_recorded`): 250 x 20 ms.
 _MARKER_WAIT_STEPS = 250
 _MARKER_WAIT_SECONDS = 0.02
@@ -181,21 +176,10 @@ async def _publish_result(updater: TaskUpdater, result: dict) -> None:
     # name, so oncall keeps publishing "root_cause"/"pull_request" exactly
     # as documented (docs/DEVELOPER_GUIDE.md) and a different agent kind
     # publishes whatever it declared, with zero agent-specific code here.
-    #
-    # With signed approvals on, each artifact also carries the digest this
-    # agent will compare an approval against (`metadata.digest`), computed
-    # from the part as published: something for the approving service to
-    # check its own computation against, not to copy into a token unread.
-    with_digest = get_settings().approvals_required
     for name in get_agent_meta().artifacts:
         value = result.get(name)
         if value:
-            part = _dict_to_part(value)
-            if with_digest:
-                digest = content_digest(json_format.MessageToDict(part.data))
-                await updater.add_artifact([part], name=name, metadata={"digest": digest})
-            else:
-                await updater.add_artifact([part], name=name)
+            await updater.add_artifact([_dict_to_part(value)], name=name)
 
     final_message = updater.new_agent_message([Part(text=result["message"])])
     state = _TERMINAL_STATE_BY_STATUS.get(result["status"], TaskState.TASK_STATE_COMPLETED)
@@ -262,22 +246,33 @@ def _caller_of(context: RequestContext) -> dict:
 class AriAgentExecutor(AgentExecutor):
     def __init__(
         self,
-        approvals: ApprovalVerifier | None = None,
         writes: WritesSwitch | None = None,
         audit: AuditLog | None = None,
         task_store: TaskStore | None = None,
     ) -> None:
-        self._approvals = approvals
+        # Confirmations accepted by this process, for two racing inside it before either is in the task store.
+        self._confirmed: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._confirmed_lock = threading.Lock()
         self._writes = writes or WritesSwitch()
         self._audit = audit or AuditLog(False)
         self._task_store = task_store
 
+    def _claim(self, task_id: str, action_id: str) -> bool:
+        """Whether this is the first confirmation of `action_id` on `task_id` this process accepted."""
+        with self._confirmed_lock:
+            if (task_id, action_id) in self._confirmed:
+                return False
+            self._confirmed[(task_id, action_id)] = None
+            while len(self._confirmed) > 10_000:
+                self._confirmed.popitem(last=False)
+            return True
+
     async def _approval_recorded(self, context: RequestContext, marker: dict) -> bool:
-        """Waits until the task store holds the consumed-approval marker. Status updates are
+        """Waits until the task store holds the consumed-confirmation marker. Status updates are
         applied to the stored task by the SDK's own consumer, some time after they are enqueued
         (measured: not yet when the workflow would start), and a change must not begin before
-        its approval is on record as spent: a crash in between would leave a paused task whose
-        approval could be used again."""
+        its confirmation is on record as spent: a crash in between would leave a paused task whose
+        confirmation could be used again."""
         if self._task_store is None:
             return True
         (key,) = marker
@@ -324,12 +319,12 @@ class AriAgentExecutor(AgentExecutor):
     async def _refuse_confirmation(self, context: RequestContext, event_queue: EventQueue, updater: TaskUpdater, text: str) -> None:
         """Answers a request that is not a valid confirmation. A task paused on a proposal stays paused, with its
         proposal and nothing recorded as used: only the status message changes, to say why. Otherwise any caller
-        with a credential could end somebody's pending approval by sending a wrong id or a bad token. A request
+        with a credential could end somebody's pending approval by sending a wrong id. A request
         on no paused task has nothing to keep and ends as a failed task."""
         task = context.current_task
         if task is not None and task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED:
             # The Task event changes nothing on a task that exists; it is what keeps the SDK from adding this
-            # request's message (its data part holds the caller's LLM key and the refused token) to the task's history.
+            # request's message (its data part holds the caller's LLM key ) to the task's history.
             await event_queue.enqueue_event(Task(id=context.task_id, context_id=context.context_id, status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED)))
             await updater.requires_input(message=updater.new_agent_message([Part(text=text + STILL_WAITING)]))
             return
@@ -370,11 +365,7 @@ class AriAgentExecutor(AgentExecutor):
         # See docs/design.md §5b: resolved deterministically against this
         # same task's own previously published artifacts, never an LLM.
         confirm_request = config.pop("confirm_pending_action", None)
-        # Reserved for an approval this executor verified (below): a capability must be able to
-        # trust it, so whatever a caller put under that key never reaches one.
-        config.pop(VERIFIED_APPROVAL_KEY, None)
         confirmed_action = None
-        approval = None
         marker = None
         audit_fields: dict = {"confirmation": bool(confirm_request)}
         if confirm_request:
@@ -419,37 +410,21 @@ class AriAgentExecutor(AgentExecutor):
                     "conversation; nothing was changed.",
                 )
                 return
-            if used and not (self._approvals is not None and self._approvals.required):
-                # The task is waiting again (the confirmed run ended in another proposal): this one was used.
+            # The task is waiting again (the confirmed run ended in another proposal), or a confirmation of the same
+            # action was accepted by this process a moment ago: this one was used.
+            if used or not self._claim(context.task_id, action_id):
                 self._audit_task(context, "message/send", "already_confirmed", **audit_fields)
                 await self._refuse_confirmation(
                     context, event_queue, updater,
                     "This confirmation was refused and nothing was changed: this pending action has already been confirmed once.",
                 )
                 return
-            if self._approvals is not None and self._approvals.required:
-                try:
-                    approval = self._approvals.verify(
-                        confirm_request.get("approval_token"),
-                        context.task_id,
-                        action_id,
-                        confirmed_action,
-                        metadata,
-                    )
-                except TokenError as exc:
-                    self._audit_task(context, "message/send", "approval_invalid", reason=exc.reason, **audit_fields)
-                    await self._refuse_confirmation(context, event_queue, updater, refusal_text(exc.reason))
-                    return
-                audit_fields.update(approver=approval.approver, digest=approval.digest, approval_id=approval.token_id)
-                marker = approval.marker()
-                config[VERIFIED_APPROVAL_KEY] = approval.as_config()
-            else:
-                marker = bare_marker(action_id)
+            marker = consumed_marker(action_id)
 
         await self._begin(context, event_queue, updater)
         if marker is not None:
-            # Recorded on the task itself before the change starts, with signed approvals or without, so the
-            # same pending action (or token) is not run a second time after an API restart either.
+            # Recorded on the task itself before the change starts, so the same pending action is not run a second
+            # time after an API restart either.
             await updater.update_status(TaskState.TASK_STATE_WORKING, metadata=marker)
             if not await self._approval_recorded(context, marker):
                 self._audit_task(context, "message/send", "approval_not_recorded", **audit_fields)

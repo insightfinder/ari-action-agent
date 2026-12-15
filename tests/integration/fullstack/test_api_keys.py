@@ -1,4 +1,4 @@
-"""The api_key configuration (x-api-key only, key ids, audit log on, approvals off), through the real API process."""
+"""The API-key configuration (x-api-key only, key ids, writes switch file, audit log on), through the real API process."""
 
 import uuid
 
@@ -77,18 +77,22 @@ def test_every_a2a_route_needs_a_key(api_key_api):
     assert httpx.get(f"{api_key_api.url}/healthz").status_code == 200
 
 
-def test_with_approvals_off_a_bare_confirmation_applies(key_flows, kube):
+def test_a_bare_confirmation_applies_the_change_and_is_audited_without_an_approver(api_key_api, key_flows, kube):
     kube.set_replicas(1)
     try:
         task, pending, config = key_flows.propose_scale(2)
         assert pending, status_text(task)
         published = next(a for a in task["artifacts"] if a["name"] == "pending_action")
-        assert not (published.get("metadata") or {}).get("digest"), "a digest is published only when approvals are on"
+        assert not (published.get("metadata") or {}).get("digest"), "no digest is published"
+        mark = len(api_key_api.log())
         done = key_flows.approve(task, pending, config)
         assert done["status"]["state"] == "TASK_STATE_COMPLETED", status_text(done)
         result = artifact(done, "action_result")
         assert result["status"] == "succeeded" and "approval" not in result
         assert kube.replicas() == 2
+        confirmed = [e for e in audit_events(api_key_api.log()[mark:]) if e.get("phase") == "task" and e.get("confirmation") == "True"]
+        assert [(e["outcome"], e["caller"], e["pending_action_id"]) for e in confirmed] == [("accepted", "fullstack-a", pending["id"])]
+        assert not {"approver", "digest", "approval_id"} & set(confirmed[0])
     finally:
         kube.set_replicas(1)
 

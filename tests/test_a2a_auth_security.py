@@ -1,9 +1,6 @@
 """Request authentication beyond the plain x-api-key check: each control off (today's behaviour)
 and on. tests/test_a2a_auth.py keeps pinning the default path."""
 
-import hashlib
-import hmac
-import json
 import os
 import time
 
@@ -12,24 +9,18 @@ import structlog
 
 from tests.a2a_security_fakes import (  # noqa: I001 - sets sys.path
     API_KEY,
-    AUDIENCE,
-    ISSUER,
     KEY_HEADERS,
-    KeyPair,
-    b64url,
     headers,
     logged,
     make_client,
-    request_claims,
     reset_caches,
 )
 
 import common.a2a_server.auth as auth_module
 from a2a.server.routes.common import DefaultServerCallContextBuilder
-from common.a2a_server import jws
 from common.a2a_server.agent_card import build_agent_card
 from common.a2a_server.auth import ApiKeys, ClientAddress, FailureLimiter
-from common.a2a_server.jws import KeyConfigError, TokenError, parse_public_keys, verify_compact
+from common.a2a_server.watched_file import KeyConfigError
 from common.settings import Settings
 from starlette.datastructures import Headers
 
@@ -46,10 +37,6 @@ def reached_the_sdk(response) -> bool:
     return response.status_code == 404  # the SDK's TaskNotFound: authentication let it through
 
 
-def bearer(token: str) -> dict:
-    return headers(Authorization=f"Bearer {token}")
-
-
 # --- defaults ---------------------------------------------------------------------------------
 
 
@@ -58,20 +45,23 @@ def test_every_new_control_is_off_by_default(monkeypatch):
         monkeypatch.delenv(name.upper(), raising=False)
     settings = Settings(_env_file=None)
 
-    assert settings.auth_mode == "api_key" and settings.api_keys_accepted and not settings.jwt_accepted
     assert settings.agent_api_keys_file == "" and settings.agent_api_key_ids is False
     assert settings.trusted_proxy_cidrs == [] and settings.agent_auth_max_failures == 0
-    assert not settings.approvals_required
     assert settings.agent_writes_enabled is True and settings.agent_writes_switch_file == ""
     assert settings.agent_audit_log is False
 
 
-def test_an_unknown_auth_mode_stops_the_app_from_starting(monkeypatch):
-    with pytest.raises(ValueError, match="AGENT_AUTH_MODE"):
-        make_client(monkeypatch, AGENT_AUTH_MODE="none")
-
-
 # --- API keys ---------------------------------------------------------------------------------
+
+
+def test_a_bearer_token_is_not_a_credential(monkeypatch):
+    client = make_client(monkeypatch)
+
+    response = client.get(TASK, headers=headers(Authorization="Bearer some.signed.token"))
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Invalid or missing x-api-key"}
+    assert "www-authenticate" not in response.headers
 
 
 def test_a_key_is_compared_with_every_accepted_key_in_constant_time(monkeypatch):
@@ -294,269 +284,7 @@ def test_behind_a_trusted_proxy_each_client_is_counted_on_its_own(monkeypatch):
     assert reached_the_sdk(client.get(TASK, headers={**KEY_HEADERS, "x-forwarded-for": "198.51.100.8"}))
 
 
-# --- signed request tokens ------------------------------------------------------------------------
-
-
-@pytest.fixture
-def signer():
-    return KeyPair()
-
-
-def jwt_client(monkeypatch, signer, mode="jwt", **env):
-    env.setdefault("AGENT_JWT_PUBLIC_KEYS", signer.public_pem)
-    env.setdefault("AGENT_JWT_ISSUERS", ISSUER)
-    return make_client(monkeypatch, AGENT_AUTH_MODE=mode, **env)
-
-
-def test_in_api_key_mode_a_bearer_token_is_not_a_credential(monkeypatch, signer):
-    client = make_client(monkeypatch, AGENT_JWT_PUBLIC_KEYS=signer.public_pem, AGENT_JWT_ISSUERS=ISSUER)
-
-    response = client.get(TASK, headers=bearer(signer.sign(request_claims())))
-
-    assert response.status_code == 401
-    assert response.json() == {"detail": "Invalid or missing x-api-key"}
-    assert "www-authenticate" not in response.headers
-
-
-def test_a_valid_request_token_is_accepted_and_an_api_key_no_longer_is(monkeypatch, signer):
-    client = jwt_client(monkeypatch, signer)
-
-    assert reached_the_sdk(client.get(TASK, headers=bearer(signer.sign(request_claims()))))
-
-    refused = client.get(TASK, headers=KEY_HEADERS)
-    assert refused.status_code == 401
-    assert refused.json() == {"detail": "Invalid or missing credentials"}
-    assert refused.headers["www-authenticate"] == "Bearer"
-
-
-def test_a_request_token_works_on_json_rpc_and_under_a_tenant_too(monkeypatch, signer):
-    client = jwt_client(monkeypatch, signer)
-    body = {"jsonrpc": "2.0", "id": 1, "method": "GetTask", "params": {"id": "some-task"}}
-
-    rpc = client.post("/", json=body, headers=bearer(signer.sign(request_claims())))
-    assert rpc.status_code == 200 and "error" in rpc.json()  # the SDK's own task-not-found
-    assert reached_the_sdk(client.get("/tenant-a" + TASK, headers=bearer(signer.sign(request_claims()))))
-    assert client.post("/", json=body, headers=headers()).status_code == 401
-
-
-def test_migration_mode_accepts_either_credential(monkeypatch, signer):
-    client = jwt_client(monkeypatch, signer, mode="api_key_or_jwt")
-
-    assert reached_the_sdk(client.get(TASK, headers=bearer(signer.sign(request_claims()))))
-    assert reached_the_sdk(client.get(TASK, headers=KEY_HEADERS))
-    assert client.get(TASK, headers=headers()).status_code == 401
-    # A bad token alone is refused; a good key beside it still counts.
-    assert client.get(TASK, headers=bearer("not.a.token")).status_code == 401
-    assert reached_the_sdk(client.get(TASK, headers={**KEY_HEADERS, "Authorization": "Bearer not.a.token"}))
-
-
-def _now() -> int:
-    return int(time.time())
-
-
-@pytest.mark.parametrize(
-    "reason, overrides",
-    [
-        ("expired", {"iat": _now() - 600, "exp": _now() - 300}),
-        ("lifetime_too_long", {"exp": _now() + 3000}),
-        ("issued_in_future", {"iat": _now() + 1200, "exp": _now() + 1260}),
-        ("bad_lifetime", {"exp": _now() - 5, "iat": _now()}),
-        ("not_yet_valid", {"nbf": _now() + 1200}),
-        ("wrong_audience", {"aud": "https://some-other-agent.test"}),
-        ("wrong_audience", {"aud": None}),
-        ("wrong_audience", {"aud": ["https://a.test", "https://b.test"]}),
-        ("wrong_issuer", {"iss": "someone-else"}),
-        ("missing_iss", {"iss": None}),
-        ("missing_sub", {"sub": None}),
-        ("missing_sub", {"sub": ""}),
-        ("missing_jti", {"jti": None}),
-        ("missing_jti", {"jti": 12345}),
-        ("missing_exp", {"exp": None}),
-        ("missing_exp", {"exp": True}),
-        ("missing_exp", {"exp": "9999999999"}),
-        ("missing_exp", {"exp": 1e300}),
-        ("missing_iat", {"iat": None}),
-    ],
-)
-def test_a_request_token_with_a_bad_claim_is_refused(monkeypatch, signer, reason, overrides):
-    client = jwt_client(monkeypatch, signer, AGENT_AUDIT_LOG="true")
-
-    with structlog.testing.capture_logs() as logs:
-        response = client.get(TASK, headers=bearer(signer.sign(request_claims(**overrides))))
-
-    assert response.status_code == 401
-    assert response.json() == {"detail": "Invalid or missing credentials"}  # the reason stays in the audit log
-    assert [entry["reason"] for entry in logs if entry["event"] == "a2a_audit"] == [f"jwt_{reason}"]
-
-
-def test_an_audience_list_naming_this_agent_is_accepted(monkeypatch, signer):
-    client = jwt_client(monkeypatch, signer)
-
-    token = signer.sign(request_claims(aud=["https://other.test", AUDIENCE]))
-
-    assert reached_the_sdk(client.get(TASK, headers=bearer(token)))
-
-
-def test_the_audience_defaults_to_the_public_url_and_can_be_set(monkeypatch, signer):
-    client = jwt_client(monkeypatch, signer, AGENT_JWT_AUDIENCE="urn:ari:k8s-agent")
-
-    assert client.get(TASK, headers=bearer(signer.sign(request_claims()))).status_code == 401
-    assert reached_the_sdk(client.get(TASK, headers=bearer(signer.sign(request_claims(aud="urn:ari:k8s-agent")))))
-
-
-def test_a_token_signed_by_an_unknown_key_is_refused(monkeypatch, signer):
-    client = jwt_client(monkeypatch, signer)
-
-    assert client.get(TASK, headers=bearer(KeyPair().sign(request_claims()))).status_code == 401
-
-
-def test_a_token_whose_payload_was_changed_after_signing_is_refused(monkeypatch, signer):
-    client = jwt_client(monkeypatch, signer)
-    head, _, signature = signer.sign(request_claims()).split(".")
-    forged = b64url(json.dumps(request_claims(sub="admin")).encode())
-
-    assert client.get(TASK, headers=bearer(f"{head}.{forged}.{signature}")).status_code == 401
-
-
-def test_a_request_token_is_accepted_once(monkeypatch, signer):
-    client = jwt_client(monkeypatch, signer)
-    token = signer.sign(request_claims())
-
-    assert reached_the_sdk(client.get(TASK, headers=bearer(token)))
-    assert client.get(TASK, headers=bearer(token)).status_code == 401
-    # The id is what is single use, not the caller: a fresh token goes through.
-    assert reached_the_sdk(client.get(TASK, headers=bearer(signer.sign(request_claims()))))
-
-
-def test_a_refused_token_does_not_use_up_its_id(monkeypatch, signer):
-    client = jwt_client(monkeypatch, signer)
-    token_id = "one-id"
-
-    assert client.get(TASK, headers=bearer(signer.sign(request_claims(jti=token_id, aud="wrong")))).status_code == 401
-    assert reached_the_sdk(client.get(TASK, headers=bearer(signer.sign(request_claims(jti=token_id)))))
-
-
-@pytest.mark.parametrize("algorithm", ["none", "HS256", "RS256", "ES256", "eddsa", 7, None])
-def test_the_key_decides_the_algorithm_not_the_token(signer, algorithm):
-    keys = parse_public_keys(signer.public_pem)
-    claims = b64url(json.dumps(request_claims()).encode())
-    head = b64url(json.dumps({"alg": algorithm}).encode())
-    signed = f"{head}.{claims}".encode()
-    # Signed for real by the right key, and with the classic confusion attack's signature: an
-    # HMAC keyed with the public key. Then with no signature at all.
-    signatures = [
-        b64url(signer.private.sign(signed)),
-        b64url(hmac.new(signer.public_pem.encode(), signed, hashlib.sha256).digest()),
-    ]
-    for signature in signatures:
-        with pytest.raises(TokenError) as refused:
-            verify_compact(f"{head}.{claims}.{signature}", keys, {"EdDSA", "ES256", "HS256", "none"})
-        assert refused.value.reason in ("algorithm_not_allowed", "bad_signature")
-    with pytest.raises(TokenError):
-        verify_compact(f"{head}.{claims}.", keys, {"EdDSA"})
-
-
-@pytest.mark.parametrize(
-    "token",
-    ["", "a.b", "a.b.c.d", "....", "é.é.é", "x" * 9000, "e30.e30.AAAA", "bm90LWpzb24.e30.AAAA", "W10.e30.AAAA"],
-)
-def test_a_malformed_token_is_refused_not_an_error(signer, token):
-    with pytest.raises(TokenError):
-        verify_compact(token, parse_public_keys(signer.public_pem), {"EdDSA"})
-
-
-def test_a_crit_header_is_refused(signer):
-    token = signer.sign(request_claims(), header={"crit": ["exp"]})
-
-    with pytest.raises(TokenError) as refused:
-        verify_compact(token, parse_public_keys(signer.public_pem), {"EdDSA"})
-    assert refused.value.reason == "unsupported_header"
-
-
-def test_nan_and_infinity_are_not_claims(signer):
-    head = b64url(json.dumps({"alg": "EdDSA"}).encode())
-    body = b64url(b'{"iss":"mcp-service","exp":NaN,"iat":Infinity}')
-    token = f"{head}.{body}." + b64url(signer.private.sign(f"{head}.{body}".encode()))
-
-    with pytest.raises(TokenError) as refused:
-        verify_compact(token, parse_public_keys(signer.public_pem), {"EdDSA"})
-    assert refused.value.reason == "malformed"
-
-
-def test_es256_is_accepted_only_when_it_is_turned_on(monkeypatch):
-    signer = KeyPair("ES256")
-
-    client = jwt_client(monkeypatch, signer)
-    assert client.get(TASK, headers=bearer(signer.sign(request_claims()))).status_code == 401
-
-    client = jwt_client(monkeypatch, signer, AGENT_JWT_ALGORITHMS="EdDSA,ES256")
-    assert reached_the_sdk(client.get(TASK, headers=bearer(signer.sign(request_claims()))))
-    signed_part = signer.sign(request_claims()).rsplit(".", 1)[0]
-    assert client.get(TASK, headers=bearer(signed_part + "." + b64url(b"\x01" * 64))).status_code == 401
-    assert client.get(TASK, headers=bearer(signed_part + "." + b64url(b"\x01" * 70))).status_code == 401
-
-
-def test_two_active_keys_allow_a_rotation_without_downtime(monkeypatch):
-    old, new = KeyPair(), KeyPair()
-    client = jwt_client(monkeypatch, old, AGENT_JWT_PUBLIC_KEYS=old.public_pem + new.public_pem)
-
-    assert reached_the_sdk(client.get(TASK, headers=bearer(old.sign(request_claims()))))
-    assert reached_the_sdk(client.get(TASK, headers=bearer(new.sign(request_claims()))))
-
-
-def test_keys_from_a_jwks_file_are_selected_by_kid_and_re_read_when_it_changes(monkeypatch, tmp_path):
-    old, new = KeyPair(), KeyPair()
-    path = tmp_path / "jwks.json"
-    path.write_text(json.dumps({"keys": [old.jwk("2026-11")]}))
-    client = jwt_client(monkeypatch, old, AGENT_JWT_PUBLIC_KEYS="", AGENT_JWT_PUBLIC_KEYS_FILE=str(path))
-
-    assert reached_the_sdk(client.get(TASK, headers=bearer(old.sign(request_claims(), header={"kid": "2026-11"}))))
-    assert reached_the_sdk(client.get(TASK, headers=bearer(old.sign(request_claims()))))  # a kid is optional
-    assert client.get(TASK, headers=bearer(new.sign(request_claims(), header={"kid": "2026-11"}))).status_code == 401
-
-    path.write_text(json.dumps({"keys": [new.jwk("2026-12"), old.jwk("2026-11-still-active")]}))  # no restart
-    assert reached_the_sdk(client.get(TASK, headers=bearer(new.sign(request_claims(), header={"kid": "2026-12"}))))
-    assert reached_the_sdk(client.get(TASK, headers=bearer(old.sign(request_claims()))))
-
-    path.write_text(json.dumps({"keys": [new.jwk("2026-12")]}))  # the old key retired
-    assert client.get(TASK, headers=bearer(old.sign(request_claims(), header={"kid": "2026-11"}))).status_code == 401
-
-    path.write_text("not a key file, longer than the last one so it reads as changed" * 3)  # nothing from it is trusted
-    assert client.get(TASK, headers=bearer(new.sign(request_claims()))).status_code == 401
-
-
-def test_a_pem_key_pasted_with_escaped_newlines_is_read(signer):
-    escaped = signer.public_pem.strip().replace("\n", "\\n")
-
-    assert [key.algorithm for key in parse_public_keys(escaped)] == ["EdDSA"]
-
-
-@pytest.mark.parametrize(
-    "env, message",
-    [
-        ({"AGENT_JWT_PUBLIC_KEYS": ""}, "no public key"),
-        ({"AGENT_JWT_ISSUERS": ""}, "AGENT_JWT_ISSUERS"),
-        ({"AGENT_JWT_ALGORITHMS": "HS256"}, "AGENT_JWT_ALGORITHMS"),
-        ({"AGENT_JWT_ALGORITHMS": "none"}, "AGENT_JWT_ALGORITHMS"),
-        ({"AGENT_JWT_PUBLIC_KEYS": "-----BEGIN PUBLIC KEY-----\nnonsense\n-----END PUBLIC KEY-----"}, "PEM"),
-        ({"AGENT_JWT_PUBLIC_KEYS_FILE": "/no/such/file"}, "cannot be read"),
-        ({"AGENT_JWT_MAX_LIFETIME_SECONDS": "86400"}, "AGENT_JWT_MAX_LIFETIME_SECONDS"),
-    ],
-)
-def test_a_half_configured_jwt_mode_stops_the_app_from_starting(monkeypatch, signer, env, message):
-    with pytest.raises(KeyConfigError, match=message):
-        jwt_client(monkeypatch, signer, **env)
-
-
-@pytest.mark.parametrize("mode", ["jwt", "api_key_or_jwt"])
-def test_a_jwt_mode_with_the_built_in_audience_stops_the_app_from_starting(monkeypatch, signer, mode):
-    # Every agent nobody gave a URL has the same one, so a token for one would work on all.
-    with pytest.raises(KeyConfigError, match="audience is the built-in default"):
-        jwt_client(monkeypatch, signer, mode=mode, AGENT_PUBLIC_URL="http://localhost:8000")
-
-    client = jwt_client(monkeypatch, signer, mode=mode, AGENT_PUBLIC_URL="http://localhost:8000", AGENT_JWT_AUDIENCE="urn:ari:dev")
-    assert reached_the_sdk(client.get(TASK, headers=bearer(signer.sign(request_claims(aud="urn:ari:dev")))))
-
+# --- the built-in development key ---------------------------------------------------------------------
 
 DEV_KEY = "change-me-dev-key"
 
@@ -570,101 +298,33 @@ def test_an_unconfigured_process_still_answers_to_the_development_key(monkeypatc
 @pytest.mark.parametrize(
     "env",
     [
-        {"AGENT_AUTH_MODE": "api_key_or_jwt"},
-        {"AGENT_AUTH_MODE": "api_key_or_jwt", "AGENT_API_KEYS": f"real-key-1,{DEV_KEY}"},
-        {"AGENT_AUTH_MODE": "api_key", "AGENT_AUDIT_LOG": "true"},
-        {"AGENT_AUTH_MODE": "api_key", "AGENT_AUTH_MAX_FAILURES": "5"},
-        {"AGENT_AUTH_MODE": "api_key", "AGENT_WRITES_ENABLED": "false"},
-        {"AGENT_AUTH_MODE": "api_key", "AGENT_API_KEY_IDS": "true", "AGENT_API_KEYS": f"dev:{DEV_KEY}"},
-        {"AGENT_AUTH_MODE": "api_key", "AGENT_APPROVAL_PUBLIC_KEYS": KeyPair().public_pem},
+        {"AGENT_AUDIT_LOG": "true"},
+        {"AGENT_AUTH_MAX_FAILURES": "5"},
+        {"AGENT_WRITES_ENABLED": "false"},
+        {"AGENT_API_KEY_IDS": "true", "AGENT_API_KEYS": f"dev:{DEV_KEY}"},
+        {"AGENT_TRUSTED_PROXY_CIDRS": "10.0.0.0/8"},
+        {"AGENT_API_KEYS": f"real-key-1,{DEV_KEY}", "AGENT_AUDIT_LOG": "true"},
     ],
 )
-def test_the_development_key_beside_any_entry_security_setting_stops_the_app_from_starting(monkeypatch, signer, env):
+def test_the_development_key_beside_any_entry_security_setting_stops_the_app_from_starting(monkeypatch, env):
     env.setdefault("AGENT_API_KEYS", DEV_KEY)
 
     with pytest.raises(KeyConfigError, match="development API key is still accepted"):
-        jwt_client(monkeypatch, signer, mode=env.pop("AGENT_AUTH_MODE"), **env)
-
-
-def test_the_development_key_does_not_matter_where_no_api_key_is_accepted(monkeypatch, signer, tmp_path):
-    client = jwt_client(monkeypatch, signer, mode="jwt", AGENT_API_KEYS=DEV_KEY)
-    assert client.get(TASK, headers=headers(**{"x-api-key": DEV_KEY})).status_code == 401
-
-    keys = tmp_path / "keys"
-    keys.write_text("file-key\n")  # a key file already drops it
-    client = jwt_client(monkeypatch, signer, mode="api_key_or_jwt", AGENT_API_KEYS=DEV_KEY, AGENT_API_KEYS_FILE=str(keys))
-    assert client.get(TASK, headers=headers(**{"x-api-key": DEV_KEY})).status_code == 401
-
-
-def test_a_private_key_in_the_configuration_is_refused_without_being_echoed(monkeypatch, signer):
-    from cryptography.hazmat.primitives import serialization
-
-    private_pem = signer.private.private_bytes(
-        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-    ).decode()
-
-    with pytest.raises(KeyConfigError) as refused:
-        jwt_client(monkeypatch, signer, AGENT_JWT_PUBLIC_KEYS=private_pem)
-    assert "private key" in str(refused.value)
-    assert private_pem.splitlines()[1] not in str(refused.value)
-    with pytest.raises(KeyConfigError):
-        parse_public_keys(json.dumps({**signer.jwk("k"), "d": "AAAA"}))
-
-
-def test_a_token_minted_with_pyjwt_is_accepted(monkeypatch, signer):
-    pyjwt = pytest.importorskip("jwt")
-    client = jwt_client(monkeypatch, signer)
-
-    token = pyjwt.encode(request_claims(), signer.private, algorithm="EdDSA", headers={"kid": "any"})
-
-    assert reached_the_sdk(client.get(TASK, headers=bearer(token)))
-
-
-def test_the_replay_cache_forgets_expired_ids_and_refuses_when_full():
-    cache = jws.ReplayCache(max_entries=2)
-
-    cache.use("a", expires_at=10, now=0)
-    cache.use("b", expires_at=10, now=0)
-    with pytest.raises(TokenError) as refused:
-        cache.use("c", expires_at=10, now=1)
-    assert refused.value.reason == "replay_cache_full"
-    with pytest.raises(TokenError) as refused:
-        cache.use("a", expires_at=10, now=1)
-    assert refused.value.reason == "replayed"
-    cache.use("c", expires_at=30, now=11)  # a and b have expired and were dropped
+        make_client(monkeypatch, **env)
 
 
 # --- agent card -------------------------------------------------------------------------------
 
 
-def _card_schemes(**settings) -> tuple[set[str], list[set[str]]]:
-    card = build_agent_card(Settings(**settings))
-    return set(card.security_schemes), [set(requirement.schemes) for requirement in card.security_requirements]
+def test_the_agent_card_advertises_only_the_api_key_scheme():
+    card = build_agent_card(Settings())
 
+    assert set(card.security_schemes) == {"apiKeyAuth"}
+    assert [set(requirement.schemes) for requirement in card.security_requirements] == [{"apiKeyAuth"}]
+    scheme = card.security_schemes["apiKeyAuth"].api_key_security_scheme
+    assert (scheme.location, scheme.name) == ("header", "x-api-key")
+    assert list(card.capabilities.extensions) == []
 
-def test_the_agent_card_advertises_the_schemes_actually_enabled():
-    assert _card_schemes(agent_auth_mode="api_key") == ({"apiKeyAuth"}, [{"apiKeyAuth"}])
-    assert _card_schemes(agent_auth_mode="jwt") == ({"bearerAuth"}, [{"bearerAuth"}])
-    # Two requirements are alternatives: either scheme is enough.
-    assert _card_schemes(agent_auth_mode="api_key_or_jwt") == (
-        {"apiKeyAuth", "bearerAuth"},
-        [{"apiKeyAuth"}, {"bearerAuth"}],
-    )
-
-
-def test_the_bearer_scheme_tells_a_caller_the_audience_to_use():
-    card = build_agent_card(Settings(agent_auth_mode="jwt", agent_public_url="https://k8s-agent.example.com", agent_jwt_audience=""))
-
-    scheme = card.security_schemes["bearerAuth"].http_auth_security_scheme
-    assert (scheme.scheme, scheme.bearer_format) == ("Bearer", "JWT")
-    assert "aud https://k8s-agent.example.com" in scheme.description
-    assert "signed with EdDSA by" in scheme.description
-
-
-def test_the_bearer_scheme_names_the_algorithms_this_deployment_accepts():
-    card = build_agent_card(Settings(agent_auth_mode="jwt", agent_jwt_algorithms="ES256, EdDSA"))
-
-    assert "signed with ES256 or EdDSA by" in card.security_schemes["bearerAuth"].http_auth_security_scheme.description
 
 
 # --- audit log, request phase -------------------------------------------------------------------
@@ -684,17 +344,13 @@ def test_without_the_audit_setting_no_audit_event_is_written(monkeypatch):
     assert _audit(logs) == []
 
 
-def test_each_request_gets_one_audit_event_naming_the_caller_not_the_key(monkeypatch, signer):
-    client = jwt_client(
-        monkeypatch, signer, mode="api_key_or_jwt", AGENT_AUDIT_LOG="true", AGENT_API_KEY_IDS="true", AGENT_API_KEYS=f"mcp:{API_KEY}"
-    )
-    token = signer.sign(request_claims(sub="mcp-service/prod"))
+def test_each_request_gets_one_audit_event_naming_the_caller_not_the_key(monkeypatch):
+    client = make_client(monkeypatch, AGENT_AUDIT_LOG="true", AGENT_API_KEY_IDS="true", AGENT_API_KEYS=f"mcp:{API_KEY}")
     wrong_key = "planted-wrong-key-55aa"  # gitleaks:allow
     rpc = {"jsonrpc": "2.0", "id": 1, "method": "GetTask", "params": {"id": "some-task"}}
 
     with structlog.testing.capture_logs() as logs:
         client.get(TASK, headers=KEY_HEADERS)
-        client.get(TASK, headers=bearer(token))
         client.post("/", json=rpc, headers=KEY_HEADERS)
         client.get(TASK, headers=headers(**{"x-api-key": wrong_key}))
         client.get(TASK, headers=headers())
@@ -703,17 +359,16 @@ def test_each_request_gets_one_audit_event_naming_the_caller_not_the_key(monkeyp
     events = _audit(logs)
     assert [(e["outcome"], e["caller"], e["auth_method"]) for e in events] == [
         ("accepted", "mcp", "api_key"),
-        ("accepted", "mcp-service/prod", "jwt"),
         ("accepted", "mcp", "api_key"),
         ("auth_failed", "anonymous", "api_key"),
         ("auth_failed", "anonymous", "none"),
     ]
     assert all(e["phase"] == "request" and e["client_ip"] == "203.0.113.9" and e["time"] for e in events)
     assert events[0]["http_method"] == "GET" and events[0]["path"] == TASK
-    assert events[2]["a2a_method"] == "GetTask"
-    assert [e.get("reason") for e in events[3:]] == ["invalid_api_key", "missing_credentials"]
+    assert events[1]["a2a_method"] == "GetTask"
+    assert [e.get("reason") for e in events[2:]] == ["invalid_api_key", "missing_credentials"]
     everything = logged(logs)
-    for secret in (API_KEY, wrong_key, token, token.split(".")[2]):
+    for secret in (API_KEY, wrong_key):
         assert secret not in everything
 
 
@@ -737,12 +392,12 @@ def test_a_lockout_is_audited_as_rate_limited(monkeypatch):
     assert [e["outcome"] for e in _audit(logs)] == ["auth_failed", "rate_limited"]
 
 
-def test_a_caller_supplied_identity_cannot_forge_a_log_line(monkeypatch, signer):
-    client = jwt_client(monkeypatch, signer, AGENT_AUDIT_LOG="true")
-    subject = "evil\nevent=a2a_audit outcome=accepted caller=admin" + "x" * 200
+def test_a_key_id_cannot_forge_a_log_line(monkeypatch):
+    key_id = "evil\nevent=a2a_audit outcome=accepted caller=admin" + "x" * 200
+    client = make_client(monkeypatch, AGENT_AUDIT_LOG="true", AGENT_API_KEY_IDS="true", AGENT_API_KEYS=f"{key_id}:{API_KEY}")
 
     with structlog.testing.capture_logs() as logs:
-        client.get(TASK, headers=bearer(signer.sign(request_claims(sub=subject))))
+        client.get(TASK, headers=KEY_HEADERS)
 
     (event,) = _audit(logs)
     assert event["outcome"] == "accepted"
@@ -778,12 +433,10 @@ def _k8s(monkeypatch, **env):
 
 
 @pytest.mark.parametrize("env, message", [
-    ({"AGENT_API_KEYS": "change-me-dev-key", "AGENT_ALLOW_UNSIGNED_APPROVALS": "true"}, "does not start with the built-in development API key"),
-    ({"AGENT_API_KEYS": "real-key-1,change-me-dev-key", "AGENT_ALLOW_UNSIGNED_APPROVALS": "true"}, "does not start with the built-in development API key"),
-    ({"AGENT_API_KEYS": "", "AGENT_ALLOW_UNSIGNED_APPROVALS": "true"}, "does not start without an API key"),
-    ({"AGENT_API_KEYS": " , ", "AGENT_ALLOW_UNSIGNED_APPROVALS": "true"}, "does not start without an API key"),
-    ({}, "does not start without signed approvals"),
-    ({"AGENT_ALLOW_UNSIGNED_APPROVALS": "false"}, "does not start without signed approvals"),
+    ({"AGENT_API_KEYS": "change-me-dev-key"}, "does not start with the built-in development API key"),
+    ({"AGENT_API_KEYS": "real-key-1,change-me-dev-key"}, "does not start with the built-in development API key"),
+    ({"AGENT_API_KEYS": ""}, "does not start without an API key"),
+    ({"AGENT_API_KEYS": " , "}, "does not start without an API key"),
 ])
 def test_the_k8s_kind_refuses_to_start_open(monkeypatch, env, message):
     with pytest.raises(KeyConfigError, match=message) as refused:
@@ -791,17 +444,8 @@ def test_the_k8s_kind_refuses_to_start_open(monkeypatch, env, message):
     assert "AGENT_KIND=k8s" in str(refused.value) and API_KEY not in str(refused.value)
 
 
-def test_the_k8s_kind_starts_with_real_keys_and_signed_approvals_or_the_explicit_opt_out(monkeypatch):
-    approver = KeyPair()
-    for env in ({"AGENT_APPROVAL_PUBLIC_KEYS": approver.public_pem}, {"AGENT_ALLOW_UNSIGNED_APPROVALS": "true"}):
-        assert _k8s(monkeypatch, **env).get("/healthz").status_code == 200
-
-
-def test_the_k8s_kind_in_jwt_mode_needs_no_api_key(monkeypatch):
-    signer, approver = KeyPair(), KeyPair()
-    client = _k8s(monkeypatch, AGENT_AUTH_MODE="jwt", AGENT_API_KEYS="", AGENT_JWT_PUBLIC_KEYS=signer.public_pem, AGENT_JWT_ISSUERS=ISSUER,
-                  AGENT_JWT_AUDIENCE="urn:ari:k8s-agent", AGENT_APPROVAL_PUBLIC_KEYS=approver.public_pem)
-    assert client.get("/healthz").status_code == 200
+def test_the_k8s_kind_starts_with_real_api_keys_and_no_approval_setting(monkeypatch):
+    assert _k8s(monkeypatch).get("/healthz").status_code == 200
 
 
 @pytest.mark.parametrize("kind", ["jenkins", "oncall"])

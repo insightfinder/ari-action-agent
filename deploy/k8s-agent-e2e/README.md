@@ -63,11 +63,8 @@ The chart reads the worker's `K8S_AGENT_SEALING_KEY` from the Secret named by `a
 `refusal.sealing_key_missing`. The chart's default RBAC rules contain `*` and render only with
 `ariK8sAgent.rbac.allowClusterAdmin=true`.
 
-The API of the `k8s` kind does not start without approval public keys (`AGENT_APPROVAL_PUBLIC_KEYS` or
-`AGENT_APPROVAL_PUBLIC_KEYS_FILE`) unless `AGENT_ALLOW_UNSIGNED_APPROVALS=true` is set, which this script's default run
-(a bare confirmation) needs. In the chart, `ariK8sAgent.api.security.approvals.allowUnsigned=true` renders
-`AGENT_ALLOW_UNSIGNED_APPROVALS=true` (the default run below); for signed approvals set
-`ariK8sAgent.api.security.approvals.publicKeys` instead and run the script with `E2E_APPROVAL_PRIVATE_KEY_FILE`.
+The script authenticates with the API key in `ARI_API_KEY` and confirms with a bare pending-action id; the agent
+needs no other credential.
 
 ```bash
 # From the charts repo (charts/oncallari); the keys go through files in a private directory, never a command line.
@@ -86,8 +83,7 @@ helm --kube-context $CTX install ari-k8s charts/oncallari -n ari-k8s-agent \
   --set-file ariK8sAgent.agentApiKeys=$KEYS/api-keys \
   --set-file ariK8sAgent.temporalPayloadEncryptionKey=$KEYS/payload-key \
   --set ariK8sAgent.sealingKeySecret.name=ari-k8s-sealing \
-  --set ariK8sAgent.rbac.allowClusterAdmin=true \
-  --set ariK8sAgent.api.security.approvals.allowUnsigned=true
+  --set ariK8sAgent.rbac.allowClusterAdmin=true
 rm -r $KEYS
 kubectl --context $CTX proxy --port=18001 &
 ARI_BASE_URL=http://127.0.0.1:18001/api/v1/namespaces/ari-k8s-agent/services/ari-k8s-api:80/proxy \
@@ -348,18 +344,7 @@ failed operation), `reviews` (a TokenReview of `e2e-sa-token`, asked without say
 the token is passed: the agent must read it by `$secretRef`, and it must appear nowhere in the task;
 and a LocalSubjectAccessReview), and `writes_switch`.
 
-Signed credentials: with `E2E_JWT_PRIVATE_KEY_FILE` (and `E2E_JWT_ISSUER`,
-`E2E_JWT_AUDIENCE`) every request carries a new signed token, and with
-`E2E_APPROVAL_PRIVATE_KEY_FILE` every confirmation an approval token over the
-digest of the `pending_action` as published, exactly as docs/K8S_AGENT_INTERFACE.md
-section 3 describes. `python scripts/k8s_agent_live_test.py --make-keys DIR`
-writes throwaway key pairs (private keys 0600, never printed); give the agent the two
-public keys and keep the private ones. Without these variables the script sends
-`x-api-key` and a bare confirmation. `auth` also checks that a used
-token is refused; `approval_unsigned` (a confirmation without a token is refused
-and the task keeps waiting) and `approval_replay` (the digest this script computes equals the one the
-agent published; one signed block sent twice applies once; replays write nothing)
-need signed approvals on. `writes_switch` turns the operator's switch off through
+`writes_switch` turns the operator's switch off through
 the ConfigMap the API pod reads (`E2E_WRITES_SWITCH_CONFIGMAP=<namespace>/<name>:<key>`,
 `E2E_WRITES_SWITCH_FILE` the path in the API pod, `ARI_API_DEPLOYMENT`), expects the
 operator's refusal for a confirmation, and turns it back on and waits until the pod

@@ -16,7 +16,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # The key a process accepts when nothing configures one: local development only.
 DEFAULT_DEV_API_KEY = "change-me-dev-key"
-# Where a process nobody configured says it lives. Not an audience: every such agent shares it.
+# Where a process nobody configured says it lives.
 DEFAULT_PUBLIC_URL = "http://localhost:8000"
 
 
@@ -64,12 +64,8 @@ class Settings(BaseSettings):
 
     # --- Entry security (common/a2a_server; docs/DEVELOPER_GUIDE.md §11) ---
     # Every control below is off by default, except that the k8s kind does not start with the
-    # development API key, with no API key (in an API-key mode) or without approval keys
-    # unless AGENT_ALLOW_UNSIGNED_APPROVALS is true.
+    # development API key or with no API key.
 
-    # AGENT_AUTH_MODE: api_key (x-api-key only) | jwt (signed request tokens
-    # only) | api_key_or_jwt (either; for migrating callers).
-    agent_auth_mode: str = "api_key"
     # More API keys, from a file (a mounted Secret): one entry per line or
     # comma-separated, `#` starts a comment. Re-read when the file changes.
     # With it set, the built-in development key is no longer accepted.
@@ -87,31 +83,6 @@ class Settings(BaseSettings):
     agent_auth_max_failures: int = 0
     agent_auth_failure_window_seconds: float = 60
     agent_auth_lockout_seconds: float = 300
-
-    # Signed request tokens (`Authorization: Bearer <JWT>`). Public keys only:
-    # PEM blocks in the variable, and/or a file holding PEM blocks or a JWKS.
-    agent_jwt_public_keys: str = ""
-    agent_jwt_public_keys_file: str = ""
-    # Accepted `iss` values, comma-separated. Required when JWTs are accepted.
-    agent_jwt_issuers: str = ""
-    # The `aud` a token must name. Empty: agent_public_url.
-    agent_jwt_audience: str = ""
-    # EdDSA (Ed25519) by default; add ES256 to accept P-256 keys as well.
-    agent_jwt_algorithms: str = "EdDSA"
-    agent_jwt_max_lifetime_seconds: float = 300
-    # Allowed clock difference for request and approval tokens.
-    agent_token_clock_skew_seconds: float = 30
-
-    # Signed approvals. Setting either makes every confirm_pending_action
-    # need an approval_token signed by one of these keys (EdDSA), which must
-    # not be request-token keys.
-    agent_approval_public_keys: str = ""
-    agent_approval_public_keys_file: str = ""
-    agent_approval_max_lifetime_seconds: float = 300
-    # AGENT_ALLOW_UNSIGNED_APPROVALS: the k8s kind refuses to start without
-    # approval keys unless this is true. Then a confirmation is a bare id,
-    # accepted from any caller with a credential. Other kinds do not read it.
-    agent_allow_unsigned_approvals: bool = False
 
     # Kill switch for confirmations. The file (a mounted ConfigMap key holding
     # true/false) is read on every confirmation; both must allow writes.
@@ -217,30 +188,6 @@ class Settings(BaseSettings):
         return self.temporal_interactive_task_queue or f"{self.temporal_task_queue}-interactive"
 
     @property
-    def auth_mode(self) -> str:
-        return self.agent_auth_mode.strip().lower()
-
-    @property
-    def api_keys_accepted(self) -> bool:
-        return self.auth_mode in ("api_key", "api_key_or_jwt")
-
-    @property
-    def jwt_accepted(self) -> bool:
-        return self.auth_mode in ("jwt", "api_key_or_jwt")
-
-    @property
-    def jwt_issuer_set(self) -> set[str]:
-        return set(_csv(self.agent_jwt_issuers))
-
-    @property
-    def jwt_audience(self) -> str:
-        return self.agent_jwt_audience.strip() or self.agent_public_url
-
-    @property
-    def jwt_algorithm_set(self) -> set[str]:
-        return set(_csv(self.agent_jwt_algorithms))
-
-    @property
     def trusted_proxy_cidrs(self) -> list[str]:
         return _csv(self.agent_trusted_proxy_cidrs)
 
@@ -249,24 +196,14 @@ class Settings(BaseSettings):
         """Whether any entry-security setting differs from its default: this is a deployment
         someone is securing, not a process started with nothing set."""
         return bool(
-            self.auth_mode != "api_key"
-            or self.agent_api_keys_file.strip()
+            self.agent_api_keys_file.strip()
             or self.agent_api_key_ids
             or self.trusted_proxy_cidrs
             or self.agent_auth_max_failures > 0
-            or self.agent_jwt_public_keys.strip()
-            or self.agent_jwt_public_keys_file.strip()
-            or self.agent_jwt_issuers.strip()
-            or self.agent_jwt_audience.strip()
-            or self.approvals_required
             or not self.agent_writes_enabled
             or self.agent_writes_switch_file.strip()
             or self.agent_audit_log
         )
-
-    @property
-    def approvals_required(self) -> bool:
-        return bool(self.agent_approval_public_keys.strip() or self.agent_approval_public_keys_file.strip())
 
 
 @lru_cache

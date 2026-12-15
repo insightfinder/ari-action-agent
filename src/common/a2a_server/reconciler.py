@@ -7,7 +7,7 @@ from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskManager, TaskStore, TaskUpdater
 from a2a.types import Part, Task
 
-from common.a2a_server.approval_token import NOT_STARTED, confirmation_never_started
+from common.a2a_server.confirmations import NOT_STARTED, confirmation_never_started
 from common.a2a_server.executor import _publish_result
 from common.a2a_server.task_store import FileTaskStore
 from common.orchestration.temporal_client import get_temporal_client
