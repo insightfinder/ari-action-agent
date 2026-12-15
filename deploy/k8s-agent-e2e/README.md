@@ -336,7 +336,8 @@ an `e2e-plain` pod): `node_cordon` (`cordon` then `uncordon`), `node_taint` (a
 `PreferNoSchedule` taint `e2e-taint`, then taken off by a request in words, "Remove the e2e-taint taint
 from node ...", which must be a `taint`, not a `delete`), `node_label` (a label `e2e-node-label`), `node_drain` (proposed; approved
 only when every workload and unowned pod it would evict is in `ari-k8s-e2e`, which on a shared
-node it never is, so there it is cancelled), `namespace_create_delete` (`e2e-ns-<random>`),
+node it never is, so there it is cancelled; a node that also runs the agent's own pods gives a proposal that must say it
+touches the agent, and it is cancelled too), `namespace_create_delete` (`e2e-ns-<random>`),
 `crd_delete` (`e2ewidgets.e2e.ari-k8s.test`, made by the scenario with one widget),
 `csr_approve_deny` (two requests to the signer `e2e.ari-k8s.test/unsigned`, which nothing
 serves, so no certificate is ever issued), `cluster_admin_binding_never_approved` (a

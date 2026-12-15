@@ -1586,7 +1586,9 @@ Examples (names and values are checked against the request's words):
   reader to service account ci in namespace shop"; "Create a ClusterIP Service named web in namespace shop with
   port 80 targeting port 8080"; "Create an Ingress named web in namespace shop that sends every path of host
   shop.example.com to service web on port 80"; "Create a CronJob named nightly in namespace shop that runs image
-  busybox:1.36 with the command date on the schedule 0 2 * * *".
+  busybox:1.36 with the command date on the schedule 0 2 * * *". An ingress rule said in words and given back by the
+  model in kubectl's form (`shop.example.com/=web:80`) is checked as words: host, path, service and port each beside
+  its own word in one sentence, "every path" (or none) is the Prefix /; a form with `,tls` is not taken from words.
 
 **What each builds.**
 
