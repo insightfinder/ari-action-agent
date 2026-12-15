@@ -1,18 +1,12 @@
-"""Shared pieces for the A2A entry-security tests: key pairs, token minting the way a caller
-would do it, and an app wired to a scripted stand-in for Temporal."""
+"""Shared pieces for the A2A entry-security tests: an app wired to a scripted stand-in for Temporal."""
 
-import base64
 import json
 import sys
-import time
 import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from cryptography.hazmat.primitives import hashes, serialization  # noqa: E402
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519  # noqa: E402
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import common.a2a_server.executor as executor_module  # noqa: E402
@@ -23,90 +17,26 @@ from common.settings import get_settings  # noqa: E402
 API_KEY = "planted-api-key-0f3a9c"  # gitleaks:allow
 LLM_KEY = "planted-llm-key-77d1"  # gitleaks:allow
 PROMPT = "planted prompt: scale checkout to 5 replicas"
-AUDIENCE = "https://agent.test"
-ISSUER = "mcp-service"
 PEER = ("203.0.113.9", 50000)
 
 # Every entry-security setting at its default, so a developer's own .env cannot change a test.
 _DEFAULTS = {
     "AGENT_KIND": "jenkins",
     "AGENT_API_KEYS": API_KEY,
-    "AGENT_PUBLIC_URL": AUDIENCE,
+    "AGENT_PUBLIC_URL": "https://agent.test",
     "ALLOW_PLAINTEXT_TEMPORAL_PAYLOADS": "true",
     "TASK_STORE_ROOT": "",
     "TRACE_SERVER_URL": "",
-    "AGENT_AUTH_MODE": "api_key",
     "AGENT_API_KEYS_FILE": "",
     "AGENT_API_KEY_IDS": "false",
     "AGENT_TRUSTED_PROXY_CIDRS": "",
     "AGENT_AUTH_MAX_FAILURES": "0",
     "AGENT_AUTH_FAILURE_WINDOW_SECONDS": "60",
     "AGENT_AUTH_LOCKOUT_SECONDS": "300",
-    "AGENT_JWT_PUBLIC_KEYS": "",
-    "AGENT_JWT_PUBLIC_KEYS_FILE": "",
-    "AGENT_JWT_ISSUERS": "",
-    "AGENT_JWT_AUDIENCE": "",
-    "AGENT_JWT_ALGORITHMS": "EdDSA",
-    "AGENT_JWT_MAX_LIFETIME_SECONDS": "300",
-    "AGENT_TOKEN_CLOCK_SKEW_SECONDS": "30",
-    "AGENT_APPROVAL_PUBLIC_KEYS": "",
-    "AGENT_APPROVAL_PUBLIC_KEYS_FILE": "",
-    "AGENT_APPROVAL_MAX_LIFETIME_SECONDS": "300",
     "AGENT_WRITES_ENABLED": "true",
     "AGENT_WRITES_SWITCH_FILE": "",
     "AGENT_AUDIT_LOG": "false",
-    "AGENT_ALLOW_UNSIGNED_APPROVALS": "false",
 }
-
-
-def b64url(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-
-
-class KeyPair:
-    def __init__(self, algorithm: str = "EdDSA"):
-        self.algorithm = algorithm
-        self.private = ed25519.Ed25519PrivateKey.generate() if algorithm == "EdDSA" else ec.generate_private_key(ec.SECP256R1())
-        self.public_pem = self.private.public_key().public_bytes(
-            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
-        ).decode()
-
-    def jwk(self, kid: str) -> dict:
-        raw = self.private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        return {"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": b64url(raw)}
-
-    def sign(self, claims: dict, header: dict | None = None) -> str:
-        """A compact JWS, built by hand the way the docs tell a caller to."""
-        head = {"alg": self.algorithm, "typ": "JWT", **(header or {})}
-        signed = f"{b64url(json.dumps(head).encode())}.{b64url(json.dumps(claims).encode())}"
-        if self.algorithm == "EdDSA":
-            signature = self.private.sign(signed.encode())
-        else:
-            r, s = decode_dss_signature(self.private.sign(signed.encode(), ec.ECDSA(hashes.SHA256())))
-            signature = r.to_bytes(32, "big") + s.to_bytes(32, "big")
-        return f"{signed}.{b64url(signature)}"
-
-
-def request_claims(**overrides) -> dict:
-    now = int(time.time())
-    claims = {"iss": ISSUER, "sub": "mcp-service/prod", "aud": AUDIENCE, "iat": now, "exp": now + 60, "jti": uuid.uuid4().hex}
-    claims.update(overrides)
-    return {name: value for name, value in claims.items() if value is not None}
-
-
-def approval_claims(task_id: str, pending_action_id: str, digest: str, **overrides) -> dict:
-    now = int(time.time())
-    claims = {
-        "task_id": task_id,
-        "pending_action_id": pending_action_id,
-        "digest": digest,
-        "approver": "alice@example.com",
-        "iat": now,
-        "exp": now + 120,
-        "jti": uuid.uuid4().hex,
-    }
-    claims.update(overrides)
-    return {name: value for name, value in claims.items() if value is not None}
 
 
 PENDING = {

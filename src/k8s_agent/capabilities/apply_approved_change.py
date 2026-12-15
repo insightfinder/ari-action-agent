@@ -65,7 +65,7 @@ from common.capabilities_base import StepContext, StepRefused
 from .. import actions
 from ..actions import kube_operations
 from ..actions.base import CLUSTER_SCOPED, artifact_int as _int, target_of
-from ..stepkit import approval_of, finish, options, scrubbed_errors
+from ..stepkit import finish, options, scrubbed_errors
 from ..tools import governance, persistence, sealing
 from ..tools.client import FIELD_MANAGER, MASK
 from ..tools.redact import REDACTED
@@ -258,7 +258,7 @@ _UNPROVABLE_RETRY = {
 }
 
 
-def _unknown_retry(ctx: StepContext, spec, proposal: dict, target: dict, drift: list[str]) -> dict:
+def _unknown_retry(spec, proposal: dict, target: dict, drift: list[str]) -> dict:
     """The result of a retried attempt that finds the approved result in place and cannot show it was its own:
     nothing is sent again and nothing is claimed. `partially_applied`, with the one operation `unknown` and what was
     found (`now`), as a retried proposal of sealed operations reports it."""
@@ -286,9 +286,6 @@ def _unknown_retry(ctx: StepContext, spec, proposal: dict, target: dict, drift: 
         "verification": verification,
         "executed_at": datetime.now(timezone.utc).isoformat(),
     }
-    approval = approval_of(ctx, proposal["id"])
-    if approval:
-        action_result["approval"] = approval
     return finish({"action_result": action_result})
 
 
@@ -333,7 +330,7 @@ async def run(ctx: StepContext) -> dict:
         ) from None
 
     if already and proposal["action"] in _UNPROVABLE_RETRY:
-        return _unknown_retry(ctx, spec, proposal, target, drift)
+        return _unknown_retry(spec, proposal, target, drift)
 
     # Second precision on pod creation timestamps: back off a little so pods
     # created by this very patch are never mistaken for older ones.
@@ -417,10 +414,6 @@ async def run(ctx: StepContext) -> dict:
         "persistence": hint,
         "executed_at": datetime.now(timezone.utc).isoformat(),
     }
-    approval = approval_of(ctx, proposal["id"])
-    if approval:
-        # Only with signed approvals on: who approved it, and the approval token's id.
-        action_result["approval"] = approval
     return finish({"action_result": action_result})
 
 

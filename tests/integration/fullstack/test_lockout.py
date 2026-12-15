@@ -24,7 +24,6 @@ def _lockout_env(canaries, trusted: str) -> dict:
         "AGENT_AUTH_LOCKOUT_SECONDS": str(LOCKOUT_SECONDS),
         "AGENT_TRUSTED_PROXY_CIDRS": trusted,
         "AGENT_AUDIT_LOG": "true",
-        "AGENT_ALLOW_UNSIGNED_APPROVALS": "true",
     }
 
 

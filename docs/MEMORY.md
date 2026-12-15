@@ -7950,3 +7950,37 @@ gen_ingress and node_drain fixed (2026-12-15):
   cordoned. No test node holds only e2e pods, so an approved drain was not run (unchanged; needs E2E_NODE). Flaky on the model: gen_ingress (the model sometimes writes the kubectl rule form, refused as not
 written; 3 of 6 runs passed), read_rollout_status (once answered by a wait read). Not verified: signed approvals and
 the writes switch (skipped: no keys or switch ConfigMap on test).
+
+
+API key only; key pairs removed (2026-12-15):
+- Decision (user, 2026-12-15): access to the k8s agent is managed with API keys only. Reason: several independent
+  mcp-service deployments (test's own, stg's, and others) connect to the test agent, and a signing key pair per
+  deployment is hard to manage and configure. Each mcp-service reads the API key from the Kubernetes card configured in
+  the UI and sends it as x-api-key; it needs no key id. One key per caller deployment, one line per key in the agent's
+  key file; removing a line stops that caller only. Key ids (AGENT_API_KEY_IDS) stay optional, for audit-log names only.
+- Removed from common/a2a_server (all kinds): signed request tokens (AGENT_AUTH_MODE, AGENT_JWT_*,
+  request_token.py), signed approvals (AGENT_APPROVAL_*, AGENT_TOKEN_CLOCK_SKEW_SECONDS, AGENT_ALLOW_UNSIGNED_APPROVALS,
+  approval_token.py, metadata.digest on artifacts, the card's bearerAuth scheme and signed-approvals extension, the
+  "approval" field of k8s action results), and jws.py. KeyConfigError and WatchedFile moved to watched_file.py; the
+  single-use confirmation code moved to confirmations.py. The k8s kind now starts with real API keys and no approval
+  setting (it still refuses the dev key and an empty key set). A confirmation is a bare id; it is still single use,
+  and two confirmations of one pending action racing in one API process now run once (in-process claim in the
+  executor; before, only signed approvals had that).
+- Trade-off accepted: whoever holds an API key can propose and confirm. The interface doc (section 3, rewritten)
+  tells the caller to confirm only on a person's own action, never on a path a model can reach.
+- Chart (charts repo, charts/oncallari, uncommitted): 0.3.26 drops authMode, jwt.* and approvals.* values and their
+  env; setting authMode other than api_key, jwt.publicKeys or approvals.publicKeys fails rendering with a message
+  that they are gone. test-fluxcd still pins 0.3.25 with approvals.allowUnsigned: true; that value is ignored by the
+  new image and can be dropped when the pin moves to 0.3.26 (old image + chart 0.3.26 would not start the k8s API).
+- Docs: K8S_AGENT_INTERFACE.md section 3 rewritten (3.1 API keys and key ids, with the one-key-per-caller rule; 3.2
+  single use; 3.3 writes switch; 3.4 lockout; 3.5 refusal texts; 3.6 key rotation), contract 0.2.0 list no longer
+  lists signed approvals or request tokens (0.2.0 not released past test); DEVELOPER_GUIDE section 11, README,
+  deploy/k8s-agent-e2e. Live script: signing support and approval_unsigned / approval_replay removed.
+- Verified: unit suite 4071 passed, 3 skipped (Python 3.12; the drop is the deleted signing tests); the in-process
+  claim test fails with the claim removed; integration suite collects (105), not run (needs FULLSTACK=1 and kind);
+  helm template with the test-fluxcd values renders, and authMode=jwt / approvals.publicKeys fail as intended; helm
+  lint passes. Live on test, image 2612151320-test (origin/test plus this change, set by kubectl set image): agent
+  card lists only apiKeyAuth, no extensions; auth, scale, gate_text_yes, gate_wrong_id, gate_cross_task,
+  gate_cancelled, gate_replay, double_approve all passed (8/8, claude-haiku-5-5). Not verified: the fullstack
+  integration run, writes_switch (no switch ConfigMap on test), mcp-service against the new image (it sends a bare
+  confirmation already, since test never had signing on).

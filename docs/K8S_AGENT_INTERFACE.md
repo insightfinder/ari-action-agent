@@ -6,7 +6,7 @@ self-contained: everything a caller needs is here. Two companion documents add d
 integrate:
 
 - [K8S_CAPABILITY_MATRIX.md](K8S_CAPABILITY_MATRIX.md): every kubectl command and how the agent covers it.
-- [DEVELOPER_GUIDE.md section 11](DEVELOPER_GUIDE.md#11-entry-security-authentication-signed-approvals-the-writes-switch-the-audit-log):
+- [DEVELOPER_GUIDE.md section 11](DEVELOPER_GUIDE.md#11-entry-security-api-keys-the-writes-switch-the-audit-log):
   the operator's settings for authentication, approvals, the writes switch and the audit log (environment variables,
   start-up checks, deployment notes).
 
@@ -17,7 +17,7 @@ abbreviated, `...` marks what was left out.
 
 1. [Overview](#1-overview)
 2. [Calling the agent](#2-calling-the-agent)
-3. [Authentication and approval](#3-authentication-and-approval)
+3. [Authentication and confirmation](#3-authentication-and-confirmation)
 4. [Capabilities](#4-capabilities)
 5. [Changes: typed actions and generic operations](#5-changes-typed-actions-and-generic-operations)
 6. [What every proposal carries](#6-what-every-proposal-carries)
@@ -115,8 +115,8 @@ bindings at the same base URL. Streaming is not served (`capabilities.streaming:
 
 The agent card names the agent, describes it, and lists its one skill (`id: "kubernetes_ops"`, name
 "Kubernetes Operations") with example requests. Its `securitySchemes` and `securityRequirements` list exactly the
-credentials this deployment accepts ([section 3.1](#31-which-controls-a-deployment-has-on)). `supportedInterfaces[].url`
-is the deployment's public URL, which is also the default audience of request tokens.
+credential this deployment accepts, an API key ([section 3](#3-authentication-and-confirmation)).
+`supportedInterfaces[].url` is the deployment's public URL.
 
 A webhook (`{"url": "https://..."}` as `configuration.task_push_notification_config` on the send, or posted to
 `/tasks/{id}/pushNotificationConfigs` later) receives one POST per published update, delivered by the SDK: first
@@ -129,8 +129,7 @@ the task with `GET /tasks/{id}` for its artifacts.
 | Header | Value |
 |---|---|
 | `A2A-Version` | `1.0` on every call. Without it the SDK assumes an older protocol version and answers 400 `VERSION_NOT_SUPPORTED`. |
-| `x-api-key` | An API key, when the deployment accepts keys. |
-| `Authorization` | `Bearer <request JWT>`, when the deployment accepts request tokens. A new token for every call. |
+| `x-api-key` | An API key ([section 3.1](#31-api-keys-and-key-ids)). |
 | `Content-Type` | `application/json` |
 
 ### 2.3 Sending a request
@@ -182,7 +181,7 @@ The config data part:
 | `options.include_logs` | boolean | true | Attach the previous log tail of crash-looping or probe-killed containers to a health report. |
 | `options.proposal_max_age_hours` | number | 24 | A confirmation of a proposal older than this is refused. Read from the confirming message. 0 or less turns the limit off. |
 | `options.pipeline_budget_seconds` | number | 3000 | The longest one run (one message) may take, counted from its start. |
-| `confirm_pending_action` | object | none | Only on a confirmation: `{"id": <pending_action.id>, "approval_token": <compact JWS>}` ([section 2.7](#27-proposals-pause-confirm-decline)). |
+| `confirm_pending_action` | object | none | Only on a confirmation: `{"id": <pending_action.id>}` ([section 2.7](#27-proposals-pause-confirm-decline)). |
 | `trace` | object | none | Optional: the agent sends OpenTelemetry spans of the run as children of `trace.traceparent` (W3C) into the caller's InsightFinder trace project. Fields: `traceparent`, `trace_project`, `trace_system`, `trace_admin_user`, `trace_admin_user_license`, `session_id?`, `username?`. Without `trace_project`, `trace_admin_user` or `trace_admin_user_license`, or when the deployment has no trace server, the run is not traced; tracing never fails a request. |
 
 `verified_approval` is a reserved key: the agent removes it from every incoming config.
@@ -225,8 +224,6 @@ Each artifact is published under its name with one data part, in this order:
 - Only `pending_action` carries a top-level `id`.
 - A data part is a protobuf `Struct`: every number arrives as a double (`3` reads as `3.0`). Values the agent means as
   text, such as quantities (`"512Mi"`) and the values in `persistence.changes` (`"5"`), are strings.
-- With signed approvals on, every artifact also carries `metadata.digest`: the digest the agent will compare an
-  approval against ([section 3.5](#35-the-approval-digest)).
 - Artifacts are data for programs. The status message (next section) is the text for people.
 
 ### 2.6 The status message
@@ -235,7 +232,7 @@ Every paused or terminal task has `status.message`, an agent message with one te
 from the run's results. It is the reply to show a person: plain sentences, "Label: value" lines and "-" bullets, with
 bold as the only emphasis, so it can be emailed as is. For a proposal it says what will change, the risk tier and
 risks, and that it waits for approval; for a listing it summarises and never reproduces the rows (those are only in
-`query_result`). Refusals of a confirmation by the API process are fixed texts instead ([section 3.9](#39-refusal-texts)).
+`query_result`). Refusals of a confirmation by the API process are fixed texts instead ([section 3.5](#35-refusal-texts)).
 If the reply step itself fails, the text is a fixed fallback beginning "Awaiting confirmation before proceeding:",
 "Completed", "No action was needed for this request." or "Gave up after exhausting retries:".
 
@@ -259,7 +256,7 @@ data part with `llm` and `confirm_pending_action`:
       {"data": {
         "llm": {"provider": "anthropic", "api_key": "<the caller's LLM key>", "model": "<model id>"},
         "options": {"proposal_max_age_hours": 24},
-        "confirm_pending_action": {"id": "<pending_action.id>", "approval_token": "<compact JWS>"}
+        "confirm_pending_action": {"id": "<pending_action.id>"}
       }}
     ]
   },
@@ -267,24 +264,20 @@ data part with `llm` and `confirm_pending_action`:
 }
 ```
 
-- The agent reads only `id` and `approval_token` from `confirm_pending_action`. It finds the proposal among the task's
+- The agent reads only `id` from `confirm_pending_action`. It finds the proposal among the task's
   own stored artifacts by `id` and applies that stored copy. Nothing of the proposal is sent back, so nothing a caller
   changes in its own copy can change what runs.
-- `approval_token` is required when the deployment has approval keys configured ([section 3.4](#34-signed-approval-tokens))
-  and ignored otherwise.
 - Text such as "yes" without `confirm_pending_action` confirms nothing.
 - The confirmation is a fresh run on the same task, with the confirming message's `options` (its own
-  `pipeline_budget_seconds` and `proposal_max_age_hours`). An approval token covers the proposal's content only, not
-  these options: whoever sends the confirmation chooses them, so a confirmation with `proposal_max_age_hours: 0` is
-  accepted for a proposal of any age.
+  `pipeline_budget_seconds` and `proposal_max_age_hours`). Whoever sends the confirmation chooses them, so a
+  confirmation with `proposal_max_age_hours: 0` is accepted for a proposal of any age.
 
-**Decline.** `POST /tasks/{id}:cancel` on the paused task. Nothing changes; the task ends `TASK_STATE_CANCELED`. No token is
-needed.
+**Decline.** `POST /tasks/{id}:cancel` on the paused task. Nothing changes; the task ends `TASK_STATE_CANCELED`.
 
-**A request that is not a valid confirmation changes nothing.** A wrong or malformed id, a missing, invalid, expired
-or reused token, a pending action already confirmed, or the writes switch off: the task stays
+**A request that is not a valid confirmation changes nothing.** A wrong or malformed id, a pending action already
+confirmed, or the writes switch off: the task stays
 `TASK_STATE_INPUT_REQUIRED` with its `pending_action` artifact, nothing is recorded as used, and only the status message
-changes, to one of the texts of [section 3.9](#39-refusal-texts) followed by "The proposal is unchanged and still
+changes, to one of the texts of [section 3.5](#35-refusal-texts) followed by "The proposal is unchanged and still
 waiting for approval." The same proposal can then be
 confirmed with a valid confirmation. (A confirmation sent as a new task, with no task id, ends that new task
 `TASK_STATE_FAILED`; there is nothing to keep. A confirmation on a task that has ended gets 400 `UNSUPPORTED_OPERATION`,
@@ -294,12 +287,11 @@ How a caller sees the refusal: a blocking send (no `return_immediately`) answers
 `TASK_STATE_INPUT_REQUIRED`; with `return_immediately` the answer is `TASK_STATE_SUBMITTED` and a read of the task
 shows `TASK_STATE_INPUT_REQUIRED` as soon as the API process has recorded the refusal. Either way the
 task's `pending_action` artifact has the same `id` as the one confirmed, and the status message starts with one of the
-texts of [section 3.9](#39-refusal-texts). A new proposal on the task would carry a new `id`. What each refusal leaves
+texts of [section 3.5](#35-refusal-texts). A new proposal on the task would carry a new `id`. What each refusal leaves
 the caller able to do is in the same section.
 
-**A valid confirmation is used once**, with signed approvals or without. It is recorded on the task before the change
-starts (`metadata["approval_consumed:<pending action id>"]`: `{pending_action_id, consumed_at}`, plus `approver`,
-`digest`, `approval_id`, `approved_at` with signed approvals). If the agent then refuses the change while applying it
+**A valid confirmation is used once.** It is recorded on the task before the change
+starts (`metadata["approval_consumed:<pending action id>"]`: `{pending_action_id, consumed_at}`). If the agent then refuses the change while applying it
 (the target changed, the proposal is too old; [section 7.5](#75-refused-at-apply-time)), the task ends
 `TASK_STATE_FAILED`: that confirmation was valid and is spent, and a fresh proposal is needed.
 
@@ -317,7 +309,7 @@ the answer comes depends on where the repeat lands:
   process stopped in between) and the latest run of the task is still the one that made the proposal, the repeat ends
   the task `TASK_STATE_FAILED` with "This confirmation was recorded as used, but the change it confirmed was never
   started, so nothing was changed. Ask again and a fresh proposal is made." The API does the same on its own when it
-  restarts and finds such a task ([section 3.6](#36-single-use)).
+  restarts and finds such a task ([section 3.2](#32-single-use)).
 
 After a lost response, read the task (`GET /tasks/{id}`) instead of sending the confirmation again: a read answers at
 once.
@@ -327,7 +319,7 @@ once.
 | End state | Artifact | What happened |
 |---|---|---|
 | `TASK_STATE_COMPLETED` | `action_result` | The change was sent (wholly or in part) and verified as far as possible. `ran` is always true; `status` says how it went ([section 7.4](#74-status-values)). |
-| `TASK_STATE_INPUT_REQUIRED`, status message one of the fixed texts of [section 3.9](#39-refusal-texts) | `pending_action` (unchanged) | Not a valid confirmation: refused by the API process before anything ran. Nothing changed, and the proposal still waits. |
+| `TASK_STATE_INPUT_REQUIRED`, status message one of the fixed texts of [section 3.5](#35-refusal-texts) | `pending_action` (unchanged) | Not a valid confirmation: refused by the API process before anything ran. Nothing changed, and the proposal still waits. |
 | `TASK_STATE_WORKING` | `pending_action` (unchanged) | A duplicate of a confirmation whose change is running, answered by another API process. Nothing was started; poll for the result. (On the process running the change, the duplicate is answered only when the run ends, with that run's end state; [section 2.7](#27-proposals-pause-confirm-decline).) |
 | `TASK_STATE_FAILED`, "... it could not be recorded as used. Ask again and a fresh proposal is made." | none | The confirmation was valid but its single-use record could not be written. Nothing changed. |
 | `TASK_STATE_FAILED`, "This confirmation was recorded as used, but the change it confirmed was never started, ..." | none | The confirmation was valid and recorded, but the API process stopped before starting its run. Nothing changed; a fresh proposal is needed. |
@@ -384,8 +376,8 @@ failed before writing; with both attempts a confirmation can take about 1,900 s,
 
 | Status | Body | When |
 |---|---|---|
-| 401 | `{"detail": "Invalid or missing x-api-key"}` on a key-only deployment; `{"detail": "Invalid or missing credentials"}` with `WWW-Authenticate: Bearer` on a deployment that accepts JWTs | missing or invalid credential; the reason is only in the agent's audit log |
-| 429 | `{"detail": "Too many failed authentication attempts; try again later"}` with `Retry-After: <seconds>` | the client address is locked out ([section 3.8](#38-lockout-and-trusted-proxies)); a valid credential is refused too until it ends |
+| 401 | `{"detail": "Invalid or missing x-api-key"}` | missing or invalid API key; the reason is only in the agent's audit log |
+| 429 | `{"detail": "Too many failed authentication attempts; try again later"}` with `Retry-After: <seconds>` | the client address is locked out ([section 3.4](#34-lockout-and-trusted-proxies)); a valid key is refused too until it ends |
 | 400 `VERSION_NOT_SUPPORTED` | A2A error with `status: "FAILED_PRECONDITION"` | missing or wrong `A2A-Version` |
 | 400 `UNSUPPORTED_OPERATION` | A2A error with `status: "FAILED_PRECONDITION"`, message "Task `<id>` is in terminal state: TASK_STATE_..." | a message for a completed, failed or cancelled task |
 | 400 `TASK_NOT_CANCELABLE` | A2A error | cancel of a task in a terminal state |
@@ -399,265 +391,72 @@ confirmation is not an HTTP error: the call succeeds and the task is returned (`
 [section 2.7](#27-proposals-pause-confirm-decline)). A message without a data part is HTTP 400 `INVALID_PARAMS`
 (`status: "INVALID_ARGUMENT"`; [section 2.3](#23-sending-a-request)).
 
-## 3. Authentication and approval
+## 3. Authentication and confirmation
 
-Each control below is turned on by the operator, and each can be on independently. A caller integrates
-with all of them. The agent card shows how calls authenticate (its `securitySchemes`) and whether signed approvals are
-on (an extension in `capabilities.extensions`); the writes switch and the lockout show only when they refuse. This agent's API does not start with the
-development API key or (in an API-key mode) with no API key, and does not start without approval keys unless the operator set
-`AGENT_ALLOW_UNSIGNED_APPROVALS=true`: a deployment that accepts a bare confirmation has said so explicitly. The settings themselves (names, defaults,
+Every call authenticates with an API key in `x-api-key`. There are no key pairs: no signed request tokens and no signed
+approvals. A confirmation is `confirm_pending_action {"id": <pending_action.id>}`, sent with the same API key. This
+agent's API does not start with the development API key or with no API key. The settings themselves (names, defaults,
 start-up checks) are in DEVELOPER_GUIDE section 11.
 
-### 3.1 Which controls a deployment has on
+**Whoever holds an API key can both propose and confirm.** The agent cannot tell whether a person approved a
+confirmation: a valid key and a pending action's `id` are all it checks. So the caller decides when a person has
+approved:
 
-| Control | How a caller sees it | What the caller does |
-|---|---|---|
-| API keys | `securitySchemes.apiKeyAuth` (header `x-api-key`) in the agent card | send `x-api-key` |
-| Signed request tokens | `securitySchemes.bearerAuth` (HTTP Bearer, format JWT) in the agent card; its description states the algorithms, the audience and the maximum lifetime | send a fresh `Authorization: Bearer <JWT>` on every call |
-| Both (moving callers over) | both schemes, each listed as an alternative in `securityRequirements` | send either |
-| Signed approvals | the agent card's `capabilities.extensions` lists `urn:insightfinder:ari:a2a:signed-approvals:v1`, with `params`: `field` (`confirm_pending_action.approval_token`), `algorithms`, `max_lifetime_seconds`, `audience`, `digest`; `metadata.digest` appears on every published artifact | put `approval_token` in every confirmation |
-| Writes switch | not visible until a confirmation is refused with its text | nothing; show the refusal |
-| Lockout | 429 with `Retry-After` | wait `Retry-After` seconds |
+- Send a confirmation only on a person's own action (a button, a link, a reply), read by code, after that person was
+  shown the proposal. Never send one on a path a model can reach, such as a tool call whose arguments a model writes
+  (`decision: "approve"`): that is an approval the model gave.
+- Keep the API key in the service that talks to the agent, never in a prompt, a log or a model's context.
 
-With approval keys configured, every confirmation needs a valid approval token; there is no confirmation without one.
+The agent card's `securitySchemes` has one scheme, `apiKeyAuth` (header `x-api-key`), and `capabilities.extensions` is
+empty. The writes switch and the lockout show only when they refuse.
 
-**Which keys the caller holds.** The approval key and the request credential are separate things. Which ones a caller
-needs depends on how the deployment authenticates calls (`AGENT_AUTH_MODE`, shown by the agent card's
-`securitySchemes`):
-
-| Call authentication | Every call carries | A confirmation also carries | Private keys the caller holds |
-|---|---|---|---|
-| `api_key` (the default) | `x-api-key`, a shared secret, not a key pair | `approval_token`, signed with the approval key | **one**: the approval key |
-| `jwt` | `Authorization: Bearer <JWT>`, signed with the request key | `approval_token`, signed with the approval key | **two**: the request key and the approval key, which must be different key pairs |
-| `api_key_or_jwt` | either of the above | `approval_token`, signed with the approval key | one if the caller sends API keys only, two if it sends request tokens |
-
-- The approval key is needed in every mode while signed approvals are on, which is the default for this agent. Only a
-  deployment with `AGENT_ALLOW_UNSIGNED_APPROVALS=true` accepts a confirmation without `approval_token`, and then the
-  caller holds no approval key.
-- "Two different keys" applies only when the deployment also verifies request tokens. The agent refuses to start when a
-  public key is configured both as a request key (`AGENT_JWT_PUBLIC_KEYS`) and as an approval key
-  (`AGENT_APPROVAL_PUBLIC_KEYS`), and refuses an approval token signed with a request key. With API keys only there are
-  no request keys, and this check has nothing to compare.
-- Never sign approvals with the request key, even where you could arrange it. The request key is used on every call,
-  typically by the component that runs the conversation and the model. If it could also approve, anyone who controls
-  that component (a leaked key, a compromised worker, a model steered by injected text) could propose a change and
-  approve it without a person. Keep the approval key only in the component that handles a person's approval, and sign
-  there, after the person approved what they saw.
-- The agent cannot see which component minted a token: one valid signature is all it checks. Where one process both
-  runs a model and receives a person's answer, a token minted on a path the model can reach (for example a tool call
-  whose arguments the model writes, such as `decision: "approve"`) is an approval the model gave, signed as if a person
-  had. Only a token minted on the person's own action, read by code, carries a person's approval.
-- The simplest setup that keeps this protection: authenticate calls with an API key and hold one Ed25519 approval key.
-  Request tokens add short-lived, single-use call credentials (a captured one is useless within minutes) at the cost of
-  a second key pair.
-
-### 3.2 API keys and key ids
+### 3.1 API keys and key ids
 
 - `x-api-key: <key>` on every call except the agent card and `/healthz`. Keys are compared in constant time against
   every accepted key.
-- A deployment can accept several keys at once (a list and a file the API re-reads when it changes), which is how a
-  key is rotated without downtime ([section 3.10](#310-key-rotation)).
-- With key ids on, the operator configures each key as `<id>:<key>`; the caller still sends only the key. The id is how
-  the agent's audit log names the caller (without ids: `api-key-<position>`).
-- In a JWT-only deployment (`AGENT_AUTH_MODE=jwt`) keys are not accepted.
+- A deployment can accept several keys at once (a list, and a file the API re-reads when it changes, with no restart).
+- **One key per caller.** Each caller gets its own key, and the agent's key file holds one key per line. A caller is one
+  deployment of the calling service, for example the mcp-service of each environment that connects to the same agent.
+  In mcp-service, the key a deployment sends is the API key configured on the Kubernetes card in the UI. To stop one
+  caller, remove its line: the others keep working.
+- Key ids are optional. With key ids on, the operator writes a key as `<id>:<key>` in the agent's key file, and the id is
+  how the agent's audit log names the caller. The caller still sends only the key, so nothing on the caller's side
+  changes. Without ids the audit log names a key by its position in the list (`api-key-<position>`). With ids on, a line
+  without a colon is still accepted and keeps its position name.
 
-### 3.3 Signed request tokens
+### 3.2 Single use
 
-In a deployment that accepts request tokens, the caller sends on **every** call (sends, polls, cancels, retries) a new
-compact JWS:
-
-```
-Authorization: Bearer <JWT>
-A2A-Version: 1.0
-```
-
-| Part | Required | Value |
-|---|---|---|
-| header `alg` | yes | `EdDSA` (Ed25519). `ES256` (P-256) only where the deployment allows it. The algorithm must match the key; anything else is refused. |
-| header `kid` | no | Selects the key when the agent was given a JWKS with `kid`s. Without it, every configured key of that algorithm is tried. |
-| header `crit` | no | Must be absent: a token with `crit` is refused. |
-| header `typ` | no | Not checked; `JWT` is customary. Any other header is ignored too. |
-| `iss` | yes | One of the deployment's accepted issuers. |
-| `sub` | yes | Who is calling, for example `mcp-service/prod` (at most 256 characters). The audit log names the caller by it. |
-| `aud` | yes | The agent's audience: its public URL unless the operator set another (the agent card's `bearerAuth` description states it, see below). A string, or a list containing it. |
-| `iat`, `exp` | yes | Seconds since the epoch. `exp` after `iat`, and `exp - iat` at most 300 s by default (the agent card states the deployment's limit). 60 s is plenty. |
-| `jti` | yes | Unique per token (at most 256 characters). Each `(iss, jti)` is accepted once, so a retried call needs a new token. |
-| `nbf` | no | Honoured when present. |
-
-The agent card's `bearerAuth` description is a sentence for people, always in this form: "A JWT signed with
-<algorithms joined by " or "> by a caller whose public key this agent holds, one per request: aud <audience>, exp at
-most <seconds> s after iat, a unique jti, and iss and sub." The accepted issuers and keys are not on the card; they
-are agreed with the operator.
-
-Clock skew: `iat` may be up to 30 s in the future, and a token is accepted until 30 s after `exp` (the operator can
-change the 30 s). A refused token gets 401 and no reason; the reason (for example `jwt_expired`, `jwt_wrong_audience`,
-`jwt_replayed`, `jwt_bad_signature`) is in the agent's audit log. In a deployment that accepts both, a request with a
-valid key is accepted even when its bearer token is not.
-
-The used-token cache is in memory per API replica: with several replicas a token could be accepted once by each, and
-after an API restart a captured token could be used once more until it expires. Minting a fresh token per call is
-what makes a token single-use from the caller's side.
-
-### 3.4 Signed approval tokens
-
-With approval keys configured, the confirmation's `confirm_pending_action` carries `approval_token`: a compact JWS
-(EdDSA, Ed25519 only) signed with the **approval key**. The approval key is needed whatever the call authentication is;
-where the deployment also accepts request tokens, it must be a different key pair from the request-signing key: the
-agent refuses to start with the same public key configured for both, and refuses an approval signed with a request key
-([section 3.1](#31-which-controls-a-deployment-has-on)). The token's lifetime (300 s by default) counts from its `iat`, so a token minted when the
-proposal is shown can expire before the person decides.
-
-| Part | Required | Value |
-|---|---|---|
-| header `alg` | yes | `EdDSA` |
-| header `kid` | no | As for request tokens. |
-| `task_id` | yes | The A2A task id of the paused task. |
-| `pending_action_id` | yes | The `id` of the `pending_action` being approved. |
-| `digest` | yes | `sha256:<hex>` over the `pending_action` artifact's data ([section 3.5](#35-the-approval-digest)). |
-| `approver` | yes | Who approved, for example a login or an email address (at most 256 characters). It reaches the run and comes back in `action_result.approval.approver`. The agent records it as given and cannot tell a person from an automatic approval: a token from an approving service's own policy is accepted like any other, and `approver` is the only place that can say so (for example `auto:<policy name>`). |
-| `iat`, `exp` | yes | `exp - iat` at most 300 s by default; the same clock skew as request tokens (30 s). |
-| `jti` | yes | Unique per approval. Comes back as `action_result.approval.approval_id`. |
-| `aud` | no | When present, it must be the agent's audience. |
-| `nbf` | no | Honoured when present. |
-
-What the agent checks, in this order, before anything runs:
-
-1. the writes switch allows changes ([section 3.7](#37-the-writes-switch));
-2. the task has a published artifact whose `id` is `confirm_pending_action.id`;
-3. the token is signed by a configured approval key that is not also a request key;
-4. `task_id` and `pending_action_id` match; `digest` matches the digest the agent computes from the stored artifact;
-   `aud`, when present, matches;
-5. `approver` and `jti` are present; the lifetime is within the limit, `iat` is not in the future, the token is not
-   expired, `nbf` has passed;
-6. neither this pending action nor this `jti` was used before ([section 3.6](#36-single-use)).
-
-The digest binds the signature to the proposal's content: the agent computes it from the artifact it stored when it
-made the proposal, and takes nothing about it from the confirming request. The token does not cover the confirming
-message's `options` ([section 2.7](#27-proposals-pause-confirm-decline)).
-
-**What the digest covers, and what it does not.** It covers the `pending_action` artifact's data and nothing else. The
-task's status message is written by the agent's model from that data and is not covered: it can leave things out or
-word them loosely. A signature means "this content" only as far as the person was shown that content. The fields that
-describe the change for a person, all in the hashed data, are `action_name`, `target` and `targets`, `verbs` and
-`categories`, `before`/`after` (typed actions), `operations_display` with each operation's `executes` (what runs),
-`risk_tier`, `risks`, `reversible`, `touches_secrets`, `touches_agent_itself`, `dry_run`, `notes` and, on
-directly applied actions, `capacity_outlook` and `drift_notice` ([section 6](#6-what-every-proposal-carries)). A person
-shown only the status message has not seen everything the token signs; a person shown these fields has.
-
-A verified approval comes back in `action_result.approval`: `{"approver", "approval_id", "approved_at"}`, where
-`approval_id` is the token's `jti` and `approved_at` its `iat` (ISO 8601, UTC). Without approval keys the field is
-absent.
-
-### 3.5 The approval digest
-
-`digest = "sha256:" + lowercase hex of SHA-256 over the canonical JSON of the pending_action artifact's data`.
-
-1. Take the data object of the `pending_action` artifact as received: the whole object, every field, including
-   `sealed_operations` and `operations_digest` unchanged.
-2. Turn every whole-valued number into an integer (`5.0` becomes `5`), for numbers whose absolute value is below 2^53.
-   Every number in an A2A data part is a double, and JSON libraries disagree on how to print a whole one. Booleans
-   stay booleans. NaN and infinity are not allowed.
-3. Serialise as JSON with keys sorted, no spaces (separators `,` and `:`), non-ASCII characters written as themselves
-   (not `\u` escapes), and encode as UTF-8.
-4. `digest = "sha256:" + hex(sha256(bytes))`.
-
-Every other number (not whole, or whole with an absolute value of 2^53 or more) is written the way Python's `json`
-(`repr`) writes a double:
-
-- Digits: the shortest decimal digit string that reads back as the same double (the digits JavaScript's
-  `Number.prototype.toString` and Go's `strconv.FormatFloat(x, 'g', -1, 64)` also choose).
-- Layout, with the value written as d.ddd x 10^n: when -4 <= n < 16, fixed notation, always with a decimal point and at
-  least one digit after it (`0.5`, `0.0001`, `123456789.125`, `9007199254740992.0`); otherwise scientific
-  notation: the digits, with a point after the first only when there is more than one, then `e`, the exponent's sign
-  (`+` or `-`) and at least two exponent digits (`1e+16`, `1.5e+300`, `1e-05`, `1e-07`). A negative number
-  starts with `-`.
-
-A signer in another language takes the shortest digits from its own formatter and lays them out by these rules; its
-default JSON output differs for exactly these numbers (JavaScript's `JSON.stringify` writes `10000000000000000` for
-1e16 and `1e-7` for 1e-07). The agent's proposals carry quantities as strings, so such numbers are rare.
-
-```python
-import hashlib, json
-
-def normalize(value):
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, float) and value.is_integer() and abs(value) < 2**53:
-        return int(value)
-    if isinstance(value, dict):
-        return {key: normalize(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [normalize(item) for item in value]
-    return value
-
-def content_digest(data: dict) -> str:
-    canonical = json.dumps(normalize(data), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-```
-
-Worked example. The artifact's data, as it comes off the wire:
-
-```json
-{"id": "b2c1", "action": "scale", "target": {"kind": "Deployment", "namespace": "shop", "name": "checkout"},
- "after": {"replicas": 5.0}, "ratio": 0.5, "note": "café"}
-```
-
-Canonical form (one line, 147 characters, 148 bytes in UTF-8):
-
-```
-{"action":"scale","after":{"replicas":5},"id":"b2c1","note":"café","ratio":0.5,"target":{"kind":"Deployment","name":"checkout","namespace":"shop"}}
-```
-
-`digest`: `sha256:a05f3e247ec7c24081af2d5bbd55cad22c98689263e50475b140e71c0fb7ea70`
-
-(`tests/test_a2a_security_approvals.py` pins this example.)
-
-With approvals on, each published artifact carries `metadata.digest`, the value the agent will compare against. Use
-it to check your own computation; a signer that copies it into the token instead of hashing what it showed the person
-signs something it did not check.
-
-A digest that differs from `metadata.digest` means one of two things: the caller's canonical form differs from the
-recipe above (a bug on the caller's side), or the data the caller hashed is not the data the agent published (changed
-on the way, or by the caller's own processing, such as rewriting strings for display). A token over such a digest is
-refused ("does not match the content of the proposal this agent published"), and nothing changes. Hash the data as
-received, before any rewriting for display.
-
-### 3.6 Single use
-
-- A pending action is confirmed at most once, and an approval token's `jti` is accepted once.
-- Both are recorded in the task's `metadata` under `approval_consumed:<pending_action_id>` (with `approver`,
-  `pending_action_id`, `digest`, `approval_id`, `approved_at`, `consumed_at`) before the change starts. If that record
-  cannot be written within 5 s, the confirmation is refused and the task ends `TASK_STATE_FAILED`.
-- Without signed approvals the same record is written (`pending_action_id` and `consumed_at` only), so a bare
-  confirmation is single-use too: after an API restart a second confirmation of the same pending action does not run
-  the change again.
+- A pending action is confirmed at most once.
+- The confirmation is recorded in the task's `metadata` under `approval_consumed:<pending_action_id>`
+  (`{pending_action_id, consumed_at}`) before the change starts. If that record cannot be written within 5 s, the
+  confirmation is refused and the task ends `TASK_STATE_FAILED`. Two confirmations of the same pending action that
+  arrive at the same moment: the first counts, the second is refused as already confirmed.
 - Only a valid confirmation is recorded. A refused one records nothing and leaves the proposal confirmable.
-- With a persistent task store the record survives an API restart.
+- With a persistent task store the record survives an API restart: after a restart, a second confirmation of the same
+  pending action does not run the change again.
 - If the API process stops after writing the record and before starting the change, nothing runs and the record
   stays. When the API starts again it reads the latest run of the task's workflow; if that is still the run that made
-  the proposal, it ends the task `TASK_STATE_FAILED` with the fixed text of [section 3.9](#39-refusal-texts) ("...
+  the proposal, it ends the task `TASK_STATE_FAILED` with the fixed text of [section 3.5](#35-refusal-texts) ("...
   was never started, so nothing was changed ..."). A repeat confirmation sent more than 60 s after the record was
   written does the same check.
-- Declining (cancelling the task) needs no token.
 
-### 3.7 The writes switch
+### 3.3 The writes switch
 
 The operator can turn every change off, by a setting or by a file the API reads on each confirmation (a mounted
 ConfigMap key holding `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off` or `enabled`/`disabled`; a missing, unreadable or
 other value counts as off). While it is off, every confirmation is refused before anything else is looked at, with the
-fixed text of [section 3.9](#39-refusal-texts); the task stays paused, and its proposal can be confirmed once changes are
-enabled again. Reads and proposals keep working. A run already
-confirmed is not stopped by it.
+fixed text of [section 3.5](#35-refusal-texts); the task stays paused, and its proposal can be confirmed once changes are
+enabled again. Reads and proposals keep working. A run already confirmed is not stopped by it.
 
-### 3.8 Lockout and trusted proxies
+### 3.4 Lockout and trusted proxies
 
 When the operator enables it, a client address with too many failed authentications within a window (defaults: the
-count is set by the operator, a 60 s window, a 300 s lockout) is locked out: every request from it, a valid credential
+count is set by the operator, a 60 s window, a 300 s lockout) is locked out: every request from it, a valid key
 included, gets 429 with `Retry-After` until the lockout ends. The client address is the TCP peer, or the
 `X-Forwarded-For` address when the peer is a proxy the operator listed as trusted. `Retry-After` is the number of seconds
 left. Counts are in memory per API replica and reset when the API restarts.
 
-### 3.9 Refusal texts
+### 3.5 Refusal texts
 
 **HTTP refusals** (the request does not reach the agent): see [section 2.11](#211-http-errors).
 
@@ -672,28 +471,11 @@ longer holds.
 
 | Text | Meaning | What still works |
 |---|---|---|
-| "Changes are disabled on this agent by its operator, so this confirmation was refused and nothing was changed. Reading and proposing still work." | The writes switch is off. | The same proposal and the same token, once the operator turns writes back on and while the token has not expired. |
+| "Changes are disabled on this agent by its operator, so this confirmation was refused and nothing was changed. Reading and proposing still work." | The writes switch is off. | The same proposal, once the operator turns writes back on. |
 | "Could not find a pending action with id '`<id>`' to confirm in this conversation — it may be stale, already handled, or this isn't the right conversation; nothing was changed." | No artifact of this task has that `id` (also a malformed `confirm_pending_action`). | A confirmation that names the task's `pending_action.id` on that task. |
 | "This confirmation was refused and nothing was changed: it could not be recorded as used. Ask again and a fresh proposal is made." | The single-use record could not be written within 5 s. The task ends `TASK_STATE_FAILED`. | Only a fresh proposal (a new request). |
-| "This confirmation was recorded as used, but the change it confirmed was never started, so nothing was changed. Ask again and a fresh proposal is made." | The confirmation was valid and recorded, but the API process stopped before starting its run ([section 3.6](#36-single-use)). The task ends `TASK_STATE_FAILED`. | Only a fresh proposal (a new request). |
-| "This confirmation was refused and nothing was changed: this pending action has already been confirmed once." | Without signed approvals: this pending action was confirmed before (the task paused again on a later proposal). | The task's later proposal, by its own `id`. |
-| "This confirmation was refused and nothing was changed: `<detail>`. This agent applies a change only with an approval signed by the approving service." | The approval token was refused; `<detail>` is one of the lines below. | See the detail. |
-
-`<detail>` in the last row:
-
-| Detail | Cause | What still works |
-|---|---|---|
-| "it carries no approval_token" | `approval_token` missing or empty. | The same proposal with a token. |
-| "its approval token was issued for a different task" | `task_id` claim differs. | A token minted for this task. |
-| "its approval token was issued for a different pending action" | `pending_action_id` claim differs. | A token minted for this `pending_action.id`. |
-| "its approval token does not match the content of the proposal this agent published" | `digest` claim differs from the digest of the stored artifact. | A token over the digest of the artifact as published. What the person approved was not that artifact, so whether the approval itself still stands is the approving service's call. |
-| "its approval token has expired" | Past `exp` plus the clock skew. | The same proposal with a new token (new `jti`, fresh `iat`/`exp`). The proposal's content is unchanged, so the person's approval covers it as before. |
-| "its approval token is valid for longer than this agent accepts" | `exp - iat` above the limit. | A new token within the limit (the card's extension gives `max_lifetime_seconds`). |
-| "its approval token is dated in the future" | `iat` later than now plus the clock skew. | A new token from a signer with a correct clock. |
-| "this pending action has already been confirmed once" | This pending action was confirmed before. | Nothing on this proposal: it ran (or is running). Read the task for its result. |
-| "its approval token has already been used" | This `jti` was used before. | A new token with a new `jti`. |
-| "its approval token is signed with the request-signing key, not the approval key" | Signed by a request key. | A token signed with the approval key (a configuration fault of the signer). |
-| "its approval token is not valid" | Anything else: not a compact JWS, a disallowed `alg`, a `crit` header, a bad signature or unknown key, a missing `approver`, `jti`, `iat` or `exp`, `exp` not after `iat`, `nbf` in the future, a wrong `aud`. | A well-formed token signed with a key the agent holds; usually a configuration fault of the signer. |
+| "This confirmation was recorded as used, but the change it confirmed was never started, so nothing was changed. Ask again and a fresh proposal is made." | The confirmation was valid and recorded, but the API process stopped before starting its run ([section 3.2](#32-single-use)). The task ends `TASK_STATE_FAILED`. | Only a fresh proposal (a new request). |
+| "This confirmation was refused and nothing was changed: this pending action has already been confirmed once." | This pending action was confirmed before: the task paused again on a later proposal, or two confirmations of it arrived at the same moment. | The task's later proposal, by its own `id`; otherwise nothing on this proposal: it ran (or is running). Read the task for its result. |
 
 **Refusals of the apply step** (after the checks above passed): the task ends FAILED and its status message is written
 by the agent's model from the step's reason, so its wording varies. The reasons are listed in
@@ -702,57 +484,11 @@ by the agent's model from the step's reason, so its wording varies. The reasons 
 **Refusals of a request** (nothing proposed): the task ends COMPLETED with a `refusal` artifact whose `reason` is written
 for people ([section 6.7](#67-the-refusal-artifact)).
 
-### 3.10 Key rotation
+### 3.6 Key rotation
 
-Every key setting accepts several keys, and the key files are re-read while the API runs, so no rotation needs a
-moment in which nothing verifies:
-
-1. Generate the new key pair. Give the agent's operator the new **public** key, to be added next to the old one.
-2. Once the agent has it (the file is re-read on the next request after the mount syncs), sign with the new private
-   key.
-3. After the longest token lifetime (300 s by default) has passed, have the old public key removed.
-
-The request key pair and the approval key pair rotate separately. An API key rotates the same way: the new key is
-added, callers move to it, the old one is removed.
-
-### 3.11 Minting tokens
-
-With the `cryptography` package only:
-
-```python
-import base64, json, time, uuid
-from cryptography.hazmat.primitives.serialization import load_pem_private_key
-
-def b64url(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-
-def sign(private_key, claims: dict, kid: str | None = None) -> str:
-    header = {"alg": "EdDSA", "typ": "JWT", **({"kid": kid} if kid else {})}
-    signed = b64url(json.dumps(header).encode()) + "." + b64url(json.dumps(claims).encode())
-    return signed + "." + b64url(private_key.sign(signed.encode()))
-
-now = int(time.time())
-
-# One per call to the agent, only where the deployment accepts request tokens (AGENT_AUTH_MODE jwt or
-# api_key_or_jwt). A caller that authenticates with x-api-key skips this and holds only the approval key.
-request_key = load_pem_private_key(open("/secrets/request-signing-key.pem", "rb").read(), password=None)
-request_token = sign(request_key, {
-    "iss": "mcp-service", "sub": "mcp-service/prod", "aud": "https://k8s-agent.example.com",
-    "iat": now, "exp": now + 60, "jti": uuid.uuid4().hex,
-})
-
-# One per approval, when the person approves. Needed in every mode while signed approvals are on.
-approval_key = load_pem_private_key(open("/secrets/approval-signing-key.pem", "rb").read(), password=None)
-approval_token = sign(approval_key, {
-    "task_id": task_id, "pending_action_id": pending_action["id"], "digest": content_digest(pending_action),
-    "approver": "alice@example.com", "iat": now, "exp": now + 120, "jti": uuid.uuid4().hex,
-})
-```
-
-With PyJWT the same is `jwt.encode(claims, key, algorithm="EdDSA")`. A key pair:
-`openssl genpkey -algorithm ed25519 -out request-signing-key.pem`, then
-`openssl pkey -in request-signing-key.pem -pubout` for the public key the agent is given (PEM; a JWKS works too).
-Generate the approval key pair the same way, as a separate pair (`approval-signing-key.pem`).
+The agent accepts several keys at once and re-reads its key file while it runs, so a key is rotated without a moment in
+which nothing is accepted: the operator adds the new key, the caller moves to it (for mcp-service, the key on the
+Kubernetes card), and the operator removes the old one.
 
 ## 4. Capabilities
 
@@ -1901,7 +1637,7 @@ agent acts on none of them itself beyond what this document describes.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `id` | string (UUID) | The proposal's id: what a confirmation names and an approval token binds. |
+| `id` | string (UUID) | The proposal's id: what a confirmation names. |
 | `action` | string | One of [section 5.1](#51-every-action). |
 | `action_name` | string | A one-line title, for example "Scale shop/checkout from 3 to 5 replicas", "create ConfigMap shop/feature-flags". |
 | `kubernetes_change` | `true` | This proposal changes the cluster; the same marker is on every `action_result`. |
@@ -2028,8 +1764,7 @@ Typical values for typed actions: `scale` of a Deployment `["patch:Deployment/sc
 
 Sealed proposals carry `sealed_operations` (`v1.<hex>`: the exact operations, the snapshot, the targets, `created_at` and the
 action's own check, encrypted with AES-256-GCM under the worker's sealing key and bound to the proposal id) and
-`operations_digest` (64 hex characters). Only the worker can read them. They are part of the artifact an approval digest
-covers, so a caller keeps them byte for byte as received. A confirmation does not send them: the agent applies its own
+`operations_digest` (64 hex characters). Only the worker can read them. A caller keeps them byte for byte as received. A confirmation does not send them: the agent applies its own
 stored copy, and refuses one whose seal is missing, altered or another proposal's, whose shown `targets` or `created_at`
 differ from the sealed ones, or whose sealed operations use a verb the action never sends. A change of the worker's
 sealing key makes proposals waiting for approval unconfirmable (refused at apply time).
@@ -2073,7 +1808,6 @@ was proposed and the cluster is unchanged. Other fields only when they apply:
 | `applied` | What the write returned ([7.2](#72-directly-applied-result-fields), [7.3](#73-sealed-result-fields)), or the retry markers of [section 7.7](#77-retries-and-done-by-someone-else). |
 | `status` | The verified outcome ([section 7.4](#74-status-values)). |
 | `verification` | `{"status", ...}`: the same status and what it was read from (`detail`, `note`, counts, `check`, `rollouts`, ...). Text the cluster wrote in it is fenced. |
-| `approval` | `{"approver", "approval_id", "approved_at"}` with signed approvals on; absent otherwise. |
 | `drift_notice`, `persistence` | How long the change lasts and where it lives in Git ([section 7.6](#76-drift_notice-and-persistence)); on sealed results only when the proposal had them. |
 | `executed_at` | ISO 8601 UTC. |
 
@@ -2370,7 +2104,7 @@ carries them (doubles).
 
 ```
 POST /message:send
-x-api-key: <key>            (or Authorization: Bearer <request JWT>)
+x-api-key: <key>
 A2A-Version: 1.0
 ```
 
@@ -2407,7 +2141,7 @@ Response: `{"task": {"id": "9c0e...", "contextId": "41aa...", "status": {"state"
 }
 ```
 
-### 10.2 A typed change: proposal, approval token, result
+### 10.2 A typed change: proposal, confirmation, result
 
 Request text "scale checkout in namespace shop to 5 replicas". The task ends paused:
 
@@ -2418,7 +2152,6 @@ Request text "scale checkout in namespace shop to 5 replicas". The task ends pau
              "message": {"role": "ROLE_AGENT", "parts": [{"text": "Proposed: scale Deployment shop/checkout from 3 to 5 replicas. Risk: medium. ... It is waiting for approval."}]}},
   "artifacts": [{
     "name": "pending_action",
-    "metadata": {"digest": "sha256:<64 hex characters>"},
     "parts": [{"data": {
       "id": "cad4fea8-e3a8-4c42-a640-021ddd410429",
       "action": "scale", "action_name": "Scale shop/checkout from 3 to 5 replicas",
@@ -2450,23 +2183,13 @@ Request text "scale checkout in namespace shop to 5 replicas". The task ends pau
 }
 ```
 
-The person approves. The approving service computes `content_digest` over the whole data object exactly as received
-([section 3.5](#35-the-approval-digest)), checks it against `metadata.digest`, and signs an approval token with the
-approval key. Its claims:
-
-```json
-{"task_id": "7d2c...", "pending_action_id": "cad4fea8-e3a8-4c42-a640-021ddd410429",
- "digest": "sha256:<the digest it computed>", "approver": "alice@example.com",
- "iat": 1796820940, "exp": 1796821060, "jti": "3f9a0c..."}
-```
-
-The confirmation:
+The person approves. The approving service sends the confirmation with its API key:
 
 ```json
 {"message": {"message_id": "a41e...", "role": "ROLE_USER", "task_id": "7d2c...", "context_id": "e81b...", "parts": [
    {"text": "approve"},
    {"data": {"llm": {"provider": "openai", "api_key": "<the caller's LLM key>", "model": "<model id>"},
-             "confirm_pending_action": {"id": "cad4fea8-e3a8-4c42-a640-021ddd410429", "approval_token": "<compact JWS>"}}}]},
+             "confirm_pending_action": {"id": "cad4fea8-e3a8-4c42-a640-021ddd410429"}}}]},
  "configuration": {"return_immediately": true}}
 ```
 
@@ -2477,7 +2200,7 @@ The task goes to `TASK_STATE_WORKING` and ends:
   "id": "7d2c...",
   "status": {"state": "TASK_STATE_COMPLETED",
              "message": {"role": "ROLE_AGENT", "parts": [{"text": "Scaled shop/checkout from 3 to 5 replicas; all 5 are ready. ..."}]}},
-  "metadata": {"approval_consumed:cad4fea8-e3a8-4c42-a640-021ddd410429": {"approver": "alice@example.com", "...": "..."}},
+  "metadata": {"approval_consumed:cad4fea8-e3a8-4c42-a640-021ddd410429": {"pending_action_id": "cad4fea8-e3a8-4c42-a640-021ddd410429", "consumed_at": "2026-12-09T12:55:41+00:00"}},
   "artifacts": [
     {"name": "pending_action", "...": "..."},
     {"name": "action_result", "parts": [{"data": {
@@ -2491,7 +2214,6 @@ The task goes to `TASK_STATE_WORKING` and ends:
       "verification": {"done": true, "status": "succeeded",
                        "replicas": {"desired": 5.0, "updated": 5.0, "ready": 5.0, "available": 5.0},
                        "waited_seconds": 52.0, "stable_for_seconds": 45.0},
-      "approval": {"approver": "alice@example.com", "approval_id": "3f9a0c...", "approved_at": "2026-12-09T12:55:40+00:00"},
       "drift_notice": "This object is rendered by a Helm release: ...",
       "persistence": {"needed": true, "ready_to_persist": true, "readiness_reason": "The change is live and verified; ...", "...": "..."},
       "executed_at": "2026-12-09T12:56:38+00:00"
@@ -2548,28 +2270,27 @@ Approve as in 10.2 (the digest covers `sealed_operations` and `operations_digest
   "applied": {"done": 1.0, "failed": 0.0, "unknown": 0.0, "not_run": 0.0},
   "status": "succeeded",
   "verification": {"status": "succeeded"},
-  "approval": {"approver": "alice@example.com", "approval_id": "...", "approved_at": "..."},
   "executed_at": "2026-12-09T12:55:34.787691+00:00"
 }}]}
 ```
 
 ### 10.4 A refused confirmation
 
-The approving service signed a digest of a copy it had changed (or of another proposal). The confirmation is sent as in
-10.2, with `return_immediately`. The call succeeds and answers `TASK_STATE_SUBMITTED`, as every confirmation does.
-The next read of the task (`GET /tasks/{id}`):
+The same pending action is confirmed a second time, after its change already ran and the task paused again on a later
+proposal. The confirmation is sent as in 10.2, with `return_immediately`. The call succeeds and answers
+`TASK_STATE_SUBMITTED`, as every confirmation does. The next read of the task (`GET /tasks/{id}`):
 
 ```json
 {
   "id": "7d2c...",
   "status": {"state": "TASK_STATE_INPUT_REQUIRED",
-             "message": {"role": "ROLE_AGENT", "parts": [{"text": "This confirmation was refused and nothing was changed: its approval token does not match the content of the proposal this agent published. This agent applies a change only with an approval signed by the approving service. The proposal is unchanged and still waiting for approval."}]}},
-  "artifacts": [{"name": "pending_action", "...": "..."}]
+             "message": {"role": "ROLE_AGENT", "parts": [{"text": "This confirmation was refused and nothing was changed: this pending action has already been confirmed once. The proposal is unchanged and still waiting for approval."}]}},
+  "artifacts": [{"name": "pending_action", "...": "..."}, {"name": "action_result", "...": "..."}, {"name": "pending_action", "...": "..."}]
 }
 ```
 
-No `action_result` is published and nothing changed. The task is still paused on the same proposal: a confirmation
-with a token over the digest of the artifact as published is accepted. Nothing was recorded as used.
+No new `action_result` is published and nothing changed. The task is still paused on its later proposal, which is
+confirmed by its own `id`. Nothing was recorded as used.
 
 ## 11. Limits
 
@@ -2612,13 +2333,11 @@ was built against and refuse to run, or warn, on a version it does not know. Thi
 | Change | Sections |
 |---|---|
 | Actions renamed in kubectl word order, with no aliases: `scale_replicas` is `scale`, `restart_rollout` is `rollout_restart`. A proposal made under an old name cannot be confirmed after the upgrade. | [5.1](#51-every-action) |
-| Signed approvals: with approval keys configured (the default; the card's extension says so), every `confirm_pending_action` carries `approval_token`. | [3.4](#34-signed-approval-tokens), [3.5](#35-the-approval-digest) |
-| A confirmation that is not valid (wrong id, bad or missing token, writes switch off) leaves the task `TASK_STATE_INPUT_REQUIRED` on the same proposal with a fixed refusal text; it used to end the task `TASK_STATE_FAILED`. A valid confirmation is used once. | [2.7](#27-proposals-pause-confirm-decline), [3.6](#36-single-use), [3.9](#39-refusal-texts) |
+| A confirmation that is not valid (wrong id, already confirmed, writes switch off) leaves the task `TASK_STATE_INPUT_REQUIRED` on the same proposal with a fixed refusal text; it used to end the task `TASK_STATE_FAILED`. A valid confirmation is used once. | [2.7](#27-proposals-pause-confirm-decline), [3.2](#32-single-use), [3.5](#35-refusal-texts) |
 | Every Kubernetes operation can be proposed: new typed actions (rollout, CronJob, node, Flux, kubectl convenience and request-level actions) and `kube_operations`. Changes the agent used to refuse (StatefulSet and DaemonSet writes, image changes, rollbacks, ...) are now proposed, with their risks. | [5](#5-changes-typed-actions-and-generic-operations) |
 | New proposal fields: `targets`, `verbs`, `categories`, `reversible`, `touches_secrets`, `touches_agent_itself`, `operations_display` (with `executes`), `notes`, sealing fields. | [6](#6-what-every-proposal-carries) |
 | New artifact `resources` (full objects, logs, non-resource reads). | [4.5](#45-read_resources-full-reads) |
 | `action_result`: new `status` values `applied_unverified`, `partially_applied`, `job_failed`, `job_missing`, `node_gone`, `drain_incomplete`, `reconcile_failed`, `not_handled`, `no_ready_condition`, `suspended`, `object_missing`; sealed results have `operations[]` with a per-operation `outcome` and `applied` as counts ([7.3](#73-sealed-result-fields)), and `deployment` is null on sealed results. | [7](#7-results-action_result) |
-| Signed request tokens (`Authorization: Bearer`) beside `x-api-key`, per deployment. | [3.3](#33-signed-request-tokens) |
 | A directly applied typed action's `risk_tier` includes the GitOps or Helm owner's `medium` risk, as for every other risk: a scale of a Helm-rendered Deployment is `medium`, not `low`. | [6.4](#64-risk_tier-risks-and-reversible) |
 
 **Reading a status a caller does not know.** Every `action_result.status`, known or not, means the change was or may

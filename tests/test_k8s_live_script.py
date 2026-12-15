@@ -2,8 +2,8 @@
 worker to have must be granted by docs/examples/k8s-rbac.yaml (a wildcard grant), the fixtures its scenarios name
 must exist in deploy/k8s-agent-e2e/, every request it sends must pass the agent's own gate for the action it must
 become (k8s_agent.actions), every typed action, generic verb and read must have a scenario, the guard on what it
-approves must hold for typed and generic proposals, and the signed credentials it mints must be accepted by the
-agent's own verifiers in src/common/a2a_server, also through the real app. All of these drift silently otherwise:
+approves must hold for typed and generic proposals, and what it sends must be accepted by the agent's own app in
+src/common/a2a_server. All of these drift silently otherwise:
 the rbac scenario once listed `delete pods` as denied after a change granted it.
 """
 
@@ -417,238 +417,33 @@ def test_scenarios_that_touch_a_cluster_scoped_object_need_the_cluster_scope_fla
     assert ok is None and "--allow-cluster-scope" in note
 
 
-def test_signed_approval_scenarios_are_skipped_without_signed_approvals(monkeypatch):
-    monkeypatch.delenv("E2E_APPROVAL_PRIVATE_KEY_FILE", raising=False)
-    args = argparse.Namespace(allow_writes=True, allow_cluster_scope=False)
-    for scenario in ("approval_unsigned", "approval_replay"):
-        ok, note = live.SCENARIOS[scenario](args)
-        assert ok is None and "E2E_APPROVAL_PRIVATE_KEY_FILE" in note
-
-
-# ---------------------------------------------------------------- signed credentials against the agent's own verifiers
-# The script writes the recipe of docs/K8S_AGENT_INTERFACE.md section 3 out again; these tests are what stops the script
-# and src/common/a2a_server from drifting apart.
-
-pytest.importorskip("cryptography")
-
-from cryptography.hazmat.primitives.asymmetric import ec  # noqa: E402
-from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat  # noqa: E402
-
-from common.a2a_server.approval_token import ApprovalVerifier, content_digest  # noqa: E402
-from common.a2a_server.jws import KeyConfigError, TokenError  # noqa: E402
-from common.a2a_server.request_token import RequestTokenVerifier  # noqa: E402
-from common.settings import Settings  # noqa: E402
-
-ISSUER = "k8s-live-test-issuer"
-AUDIENCE = "https://k8s-agent.test"
-# What the agent's artifact looks like after the A2A round trip: whole numbers are doubles, text is not ASCII.
-PENDING = {
-    "id": "pa-1", "action": "kube_operations", "namespace": None, "risk_tier": "high", "reversible": False,
-    "targets": [{"kind": "ConfigMap", "namespace": "ari-k8s-e2e", "name": "e2e-generic"}], "after": {"replicas": 5.0},
-    "ratio": 0.5, "note": "café", "dry_run": [{"index": 1.0, "status": "ok"}],
-}
-
-
-@pytest.fixture
-def keys(tmp_path, monkeypatch, capsys):
-    """A throwaway key pair per signature, made by the script's own helper, and the environment that points at them."""
-    assert live._make_keys(tmp_path) == 0
-    capsys.readouterr()
-    monkeypatch.setenv("E2E_JWT_PRIVATE_KEY_FILE", str(tmp_path / "request-signing-key.pem"))
-    monkeypatch.setenv("E2E_JWT_ISSUER", ISSUER)
-    monkeypatch.setenv("E2E_JWT_AUDIENCE", AUDIENCE)
-    monkeypatch.setenv("E2E_APPROVAL_PRIVATE_KEY_FILE", str(tmp_path / "approval-signing-key.pem"))
-    monkeypatch.setenv("E2E_APPROVER", "carol@example.com")
-    monkeypatch.delenv("ARI_API_KEY", raising=False)
-    return tmp_path
-
-
-def _settings(keys_dir) -> Settings:
-    return Settings(
-        _env_file=None,
-        agent_public_url=AUDIENCE,
-        agent_auth_mode="jwt",
-        agent_jwt_public_keys=(keys_dir / "request-signing-public.pem").read_text(),
-        agent_jwt_issuers=ISSUER,
-        agent_approval_public_keys=(keys_dir / "approval-signing-public.pem").read_text(),
-    )
-
-
-def _claims(token: str) -> dict:
-    payload = token.split(".")[1]
-    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-
-
-def test_make_keys_writes_two_distinct_key_pairs_and_prints_no_private_key(tmp_path, capsys):
-    assert live._make_keys(tmp_path / "keys") == 0
-    shown = capsys.readouterr().out
-    names = sorted(p.name for p in (tmp_path / "keys").iterdir())
-    assert names == ["approval-signing-key.pem", "approval-signing-public.pem", "request-signing-key.pem", "request-signing-public.pem"]
-    for private in ("approval-signing-key.pem", "request-signing-key.pem"):
-        body = (tmp_path / "keys" / private).read_text()
-        assert body.startswith("-----BEGIN PRIVATE KEY") and oct((tmp_path / "keys" / private).stat().st_mode & 0o777) == "0o600"
-        assert body.strip().splitlines()[1] not in shown
-        assert "BEGIN PRIVATE KEY" not in shown
-    assert (tmp_path / "keys" / "request-signing-public.pem").read_text() != (tmp_path / "keys" / "approval-signing-public.pem").read_text()
-    assert "E2E_JWT_PRIVATE_KEY_FILE=" in shown and "E2E_APPROVAL_PRIVATE_KEY_FILE=" in shown
-
-
-def test_make_keys_never_overwrites_a_key(tmp_path):
-    live._make_keys(tmp_path)
-    before = (tmp_path / "approval-signing-key.pem").read_bytes()
-    with pytest.raises(SystemExit, match="refusing to overwrite"):
-        live._make_keys(tmp_path)
-    assert (tmp_path / "approval-signing-key.pem").read_bytes() == before
-
-
-def test_main_makes_keys_without_a_cluster_or_a_context(tmp_path, monkeypatch, capsys):
-    monkeypatch.delenv("KUBE_CONTEXT", raising=False)
-    monkeypatch.setattr("sys.argv", ["k8s_agent_live_test.py", "--make-keys", str(tmp_path / "k")])
-    assert live.main() == 0
-    assert (tmp_path / "k" / "request-signing-key.pem").is_file()
-    capsys.readouterr()
-
-
-def test_a_key_that_is_not_ed25519_is_refused_without_showing_it(tmp_path, monkeypatch):
-    path = tmp_path / "ec.pem"
-    pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
-    path.write_bytes(pem)
-    monkeypatch.setattr(live, "_private_keys", {})
-    with pytest.raises(SystemExit) as refused:
-        live._private_key(str(path))
-    assert "Ed25519" in str(refused.value) and pem.decode().splitlines()[1] not in str(refused.value)
-    path.write_text("not a key")
-    with pytest.raises(SystemExit, match="cannot read an unencrypted PEM private key"):
-        live._private_key(str(path))
-
-
-def test_the_request_token_is_accepted_by_the_agents_verifier_once(keys):
-    verifier = RequestTokenVerifier(_settings(keys))
-    token = live._headers()["Authorization"].removeprefix("Bearer ")
-    caller = verifier.verify(token)
-    assert (caller.issuer, caller.subject) == (ISSUER, "k8s-agent-live-test")
-    claims = _claims(token)
-    assert claims["aud"] == AUDIENCE and 0 < claims["exp"] - claims["iat"] <= 300
-    with pytest.raises(TokenError) as replay:
-        verifier.verify(token)
-    assert replay.value.reason == "replayed"
-
-
-def test_every_request_gets_a_new_token_and_no_api_key(keys):
-    first, second = live._headers(), live._headers()
-    assert "x-api-key" not in first and first["A2A-Version"] == "1.0"
-    assert _claims(first["Authorization"].split()[1])["jti"] != _claims(second["Authorization"].split()[1])["jti"]
-
-
-def test_without_key_files_the_script_sends_the_api_key_as_before(monkeypatch):
-    for name in [n for n in os.environ if n.startswith("E2E_")]:
-        monkeypatch.delenv(name)
-    monkeypatch.setenv("ARI_API_KEY", "a-key")
-    assert live._headers() == {"x-api-key": "a-key", "A2A-Version": "1.0", "Content-Type": "application/json"}
-    assert live._confirmation({"id": "t"}, "pa-1") == {"id": "pa-1"}
-
-
-def test_a_token_signed_by_another_key_is_refused_by_the_agent(keys):
-    verifier = RequestTokenVerifier(_settings(keys))
-    token = live._wrong_credentials()["Authorization"].removeprefix("Bearer ")
-    with pytest.raises(TokenError) as refused:
-        verifier.verify(token)
-    assert refused.value.reason == "bad_signature"
-
-
-def test_the_approval_token_is_accepted_by_the_agents_verifier_and_names_the_approver(keys):
-    task = {"id": "task-1", "artifacts": [{"name": "pending_action", "parts": [{"data": PENDING}]}]}
-    block = live._confirmation(task, "pa-1")
-    assert set(block) == {"id", "approval_token"} and block["id"] == "pa-1"
-    verifier = ApprovalVerifier(_settings(keys))
-    approval = verifier.verify(block["approval_token"], "task-1", "pa-1", PENDING, {})
-    assert (approval.approver, approval.pending_action_id, approval.digest) == ("carol@example.com", "pa-1", content_digest(PENDING))
-    claims = _claims(block["approval_token"])
-    assert claims["aud"] == AUDIENCE and 0 < claims["exp"] - claims["iat"] <= 300 and claims["task_id"] == "task-1"
-    with pytest.raises(TokenError) as again:  # one approval, one use
-        verifier.verify(block["approval_token"], "task-1", "pa-1", PENDING, {})
-    assert again.value.reason in ("already_confirmed", "replayed")
-
-
-@pytest.mark.parametrize(
-    "data",
-    [
-        PENDING,
-        {"id": "x", "n": 3.0, "big": 2.0**60, "neg": -0.0, "list": [1.0, 1.5, True, None, "1.0"], "unicode": "☃ é \U0001f600"},
-        {"id": "y", "nested": {"b": 2.0, "a": [{"z": 1.0, "y": {}}]}, "empty": []},
-        {"id": "b2c1", "action": "scale", "target": {"kind": "Deployment", "namespace": "shop", "name": "checkout"},
-         "after": {"replicas": 5.0}, "ratio": 0.5, "note": "café"},
-    ],
-)
-def test_the_scripts_digest_is_the_agents_digest(data):
-    assert live._content_digest(data) == content_digest(data)
-
-
-def test_the_script_reproduces_the_documented_worked_example():
-    # The example of docs/K8S_AGENT_INTERFACE.md section 3.5 (and tests/test_a2a_security_approvals.py EXAMPLE).
-    example = {"id": "b2c1", "action": "scale", "target": {"kind": "Deployment", "namespace": "shop", "name": "checkout"},
-               "after": {"replicas": 5.0}, "ratio": 0.5, "note": "café"}
-    assert live._content_digest(example) == "sha256:a05f3e247ec7c24081af2d5bbd55cad22c98689263e50475b140e71c0fb7ea70"
-
-
-def test_an_approval_over_content_the_person_did_not_see_is_refused(keys):
-    task = {"id": "task-1", "artifacts": [{"name": "pending_action", "parts": [{"data": PENDING}]}]}
-    token = live._confirmation(task, "pa-1")["approval_token"]
-    swapped = {**PENDING, "risk_tier": "low"}
-    with pytest.raises(TokenError) as refused:
-        ApprovalVerifier(_settings(keys)).verify(token, "task-1", "pa-1", swapped, {})
-    assert refused.value.reason == "wrong_digest"
-
-
-def test_an_approval_signed_with_the_request_key_is_refused(keys, monkeypatch):
-    monkeypatch.setenv("E2E_APPROVAL_PRIVATE_KEY_FILE", str(keys / "request-signing-key.pem"))
-    task = {"id": "task-1", "artifacts": [{"name": "pending_action", "parts": [{"data": PENDING}]}]}
-    token = live._confirmation(task, "pa-1")["approval_token"]
-    settings = _settings(keys)
-    verifier = ApprovalVerifier(settings, RequestTokenVerifier(settings).keys)
-    with pytest.raises(TokenError) as refused:
-        verifier.verify(token, "task-1", "pa-1", PENDING, {})
-    assert refused.value.reason == "signed_with_request_key"
-
-
-def test_an_id_the_task_never_proposed_is_signed_over_what_it_did_propose(keys, monkeypatch):
-    """gate_wrong_id and gate_cross_task send ids that are not the task's: the agent's refusal must be the one
-    that decides, so the token is well formed and covers a real proposal."""
-    other = {**PENDING, "id": "pa-other"}
-    monkeypatch.setitem(live._proposals, "pa-other", other)
-    task = {"id": "task-1", "artifacts": [{"name": "pending_action", "parts": [{"data": PENDING}]}]}
-    assert _claims(live._confirmation(task, "not-pa-1")["approval_token"])["digest"] == content_digest(PENDING)
-    assert _claims(live._confirmation(task, "pa-other")["approval_token"])["digest"] == content_digest(other)
-
-
-def test_a_private_key_where_a_public_one_belongs_stops_the_agent(keys, monkeypatch):
-    from tests.a2a_security_fakes import FakeTemporal, make_client, reset_caches
-
-    try:
-        with pytest.raises(KeyConfigError):
-            make_client(monkeypatch, FakeTemporal(), AGENT_APPROVAL_PUBLIC_KEYS_FILE=str(keys / "approval-signing-key.pem"))
-    finally:
-        reset_caches()
-
-
+# ---------------------------------------------------------------- the script against the agent's own app
 # The real app, with Temporal scripted, driven by the script's own send / wait / approve functions.
 
 
+def test_the_script_sends_the_api_key_and_nothing_else_as_a_credential(monkeypatch):
+    monkeypatch.setenv("ARI_API_KEY", "a-key")
+    assert live._headers() == {"x-api-key": "a-key", "A2A-Version": "1.0", "Content-Type": "application/json"}
+
+
+def test_the_script_does_not_start_without_an_api_key(monkeypatch):
+    monkeypatch.delenv("ARI_API_KEY", raising=False)
+    with pytest.raises(SystemExit, match="ARI_API_KEY"):
+        live._headers()
+
+
+def test_the_script_has_no_scenario_that_needs_signed_approvals():
+    assert not {"approval_unsigned", "approval_replay"} & set(live.SCENARIOS)
+
+
 @pytest.fixture
-def agent(keys, monkeypatch):
-    from tests.a2a_security_fakes import AUDIENCE as APP_AUDIENCE, ISSUER as APP_ISSUER, PENDING as APP_PENDING, FakeTemporal, make_client, reset_caches
+def agent(monkeypatch):
+    from tests.a2a_security_fakes import API_KEY as APP_API_KEY, PENDING as APP_PENDING, FakeTemporal, make_client, reset_caches
 
     second = {"id": "pa2", "action": "trigger_build", "job": "deploy/checkout", "parameters": {"replicas": 6}}
     temporal = FakeTemporal(confirmed_results=[{"status": "needs_approval", "message": "one more", "pending_action": second}])
-    client = make_client(
-        monkeypatch, temporal,
-        AGENT_AUTH_MODE="jwt",
-        AGENT_JWT_PUBLIC_KEYS=(keys / "request-signing-public.pem").read_text(),
-        AGENT_JWT_ISSUERS=APP_ISSUER,
-        AGENT_APPROVAL_PUBLIC_KEYS=(keys / "approval-signing-public.pem").read_text(),
-    )
-    monkeypatch.setenv("E2E_JWT_ISSUER", APP_ISSUER)
-    monkeypatch.setenv("E2E_JWT_AUDIENCE", APP_AUDIENCE)
+    client = make_client(monkeypatch, temporal)
+    monkeypatch.setenv("ARI_API_KEY", APP_API_KEY)
     monkeypatch.setenv("ARI_BASE_URL", "http://testserver")
     monkeypatch.setenv("LLM_PROVIDER", "anthropic")
     monkeypatch.setenv("LLM_API_KEY", "planted-llm-key-for-this-test")
@@ -670,26 +465,20 @@ def agent(keys, monkeypatch):
     reset_caches()
 
 
-@pytest.mark.parametrize("replay", ["the same signed block", "a fresh token for the same proposal"])
-def test_the_script_proposes_waits_and_approves_through_the_real_app_with_signed_credentials(agent, replay):
+def test_the_script_proposes_waits_and_approves_through_the_real_app(agent):
     temporal, pending = agent
     task, _ = live._wait(live._send("scale checkout", live._config())["id"])
     assert task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
     assert live._artifact(task, "pending_action")["id"] == pending["id"]
 
-    artifact, data = live._pending_with_id(task, "pa1")
-    assert artifact["metadata"]["digest"] == live._content_digest(data)  # the agent published what the script computes
-
-    block = live._confirmation(task, "pa1")
-    paused_again, _ = live._wait(live._send_approval(task, "pa1", confirmation=block)["id"])
+    paused_again, _ = live._wait(live._send_approval(task, "pa1")["id"])
     assert paused_again["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"  # the first change ran; a second proposal waits
     [confirmed] = temporal.confirmations
-    approval = confirmed["config"]["verified_approval"]
-    assert approval["approver"] == "carol@example.com" and approval["pending_action_id"] == "pa1"
+    assert confirmed["confirmed_action"]["id"] == "pa1" and "verified_approval" not in confirmed["config"]
 
-    # Replayed, either way: refused, and nothing more runs. The task keeps waiting on its second proposal (a refused
-    # confirmation used to end the task, which let one bad request cost a pending approval).
-    state, done = live._approval_after(paused_again, "pa1", confirmation=block if replay.startswith("the same") else None)
+    # Replayed: refused, and nothing more runs. The task keeps waiting on its second proposal (a refused confirmation
+    # does not end the task, so one bad request cannot cost a pending approval).
+    state, done = live._approval_after(paused_again, "pa1")
     assert state == "TASK_STATE_INPUT_REQUIRED" and "already been confirmed" in live._status_text(done)
     assert len(temporal.confirmations) == 1
 
@@ -705,26 +494,21 @@ def test_a_request_that_carries_a_secret_value_is_not_a_leak_but_an_agent_that_e
     assert live._leaks(echoed)
 
 
-def test_a_confirmation_without_a_token_or_over_other_content_is_refused_and_the_task_keeps_waiting(agent):
+def test_a_confirmation_of_an_id_the_task_never_proposed_is_refused_and_the_task_keeps_waiting(agent):
     temporal, _ = agent
     task, _ = live._wait(live._send("scale checkout", live._config())["id"])
-    state, done = live._approval_after(task, "pa1", confirmation={"id": "pa1"})
-    assert state == "TASK_STATE_INPUT_REQUIRED" and "approval_token" in live._status_text(done)
 
-    task, _ = live._wait(live._send("scale checkout", live._config())["id"])
-    tampered = json.loads(json.dumps(task))
-    tampered["artifacts"][0]["parts"][0]["data"]["parameters"]["replicas"] = 6.0
-    state, done = live._approval_after(task, "pa1", confirmation=live._confirmation(tampered, "pa1"))
-    assert state == "TASK_STATE_INPUT_REQUIRED" and "does not match the content" in live._status_text(done)
+    state, done = live._approval_after(task, "not-pa1", unproposed=True)
+
+    assert state == "TASK_STATE_INPUT_REQUIRED" and "Could not find a pending action" in live._status_text(done)
     assert temporal.confirmations == []
 
 
-def test_the_agent_refuses_a_request_the_script_did_not_sign_and_a_token_it_used_twice(agent, monkeypatch):
-    first = live._http_status(lambda: live.httpx.get("http://testserver/tasks/nope", headers=live._wrong_credentials()))
-    assert first == 401
-    used = {"A2A-Version": "1.0", "Authorization": f"Bearer {live._request_token()}"}
-    codes = [live._http_status(lambda: live.httpx.get("http://testserver/tasks/nope", headers=used)) for _ in range(2)]
-    assert codes[0] not in (401, 500) and codes[1] == 401
+def test_the_agent_refuses_a_request_with_a_wrong_key_and_accepts_the_scripts_own(agent):
+    wrong = live._http_status(lambda: live.httpx.get("http://testserver/tasks/nope", headers=live._wrong_credentials()))
+    none = live._http_status(lambda: live.httpx.get("http://testserver/tasks/nope"))
+    own = live._http_status(lambda: live.httpx.get("http://testserver/tasks/nope", headers=live._headers()))
+    assert (wrong, none) == (401, 401) and own not in (401, 500)
 
 
 # ---------------------------------------------------------------- scenarios run against a stand-in for the agent and the cluster
@@ -749,7 +533,7 @@ class World:
 
     def __init__(self, monkeypatch, *, secret_shown=False):
         for name in [n for n in os.environ if n.startswith("E2E_")]:
-            monkeypatch.delenv(name)  # an exported approval key would sign what this stand-in agent never checks
+            monkeypatch.delenv(name)  # an exported E2E_ setting must not change what this stand-in agent is asked
         self.objects: dict = {}
         self.bulk = list(live.BULK)
         self.sts = "1"
@@ -1393,17 +1177,6 @@ def test_a_proposal_the_guard_passed_may_be_approved_and_one_it_refused_may_not(
     with pytest.raises(live.ApprovalRefused):
         live._send_approval(task, "never-seen")
     assert sent == ["ok"]
-
-
-def test_an_approval_block_naming_another_proposal_is_held_to_the_same_rule(monkeypatch):
-    _fresh_cleared(monkeypatch)
-    sent = []
-    monkeypatch.setattr(live, "_config", lambda **options: {"options": options})
-    monkeypatch.setattr(live, "_send", lambda prompt, config, **kwargs: sent.append(config) or {"id": "t"})
-    live._clear(_scale_pending("ok"), **live._typed_expect("scale", "Deployment", "e2e-plain"))
-    with pytest.raises(live.ApprovalRefused):
-        live._send_approval({"id": "t"}, "ok", confirmation={"id": "other"})
-    assert sent == []
 
 
 def test_an_id_no_task_proposed_may_be_sent_only_when_the_scenario_says_so(monkeypatch):

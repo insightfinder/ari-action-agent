@@ -1,12 +1,6 @@
-"""What the full-stack tests share: signing keys and tokens, an A2A client, the agent's API as a process, and
-canaries with a leak scanner.
-
-The signing and digest code is written from docs/K8S_AGENT_INTERFACE.md section 3, not imported from the agent: these
-tests hold the agent to the contract a caller (mcp-service) implements, so a drift between the two shows up here.
-"""
+"""What the full-stack tests share: an A2A client, the agent's API as a process, and canaries with a leak scanner."""
 
 import base64
-import hashlib
 import json
 import os
 import re
@@ -21,121 +15,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 REPO = Path(__file__).resolve().parents[3]
 WAITING = ("TASK_STATE_SUBMITTED", "TASK_STATE_WORKING")
 POLL_SECONDS = 0.5
-
-
-# ---------------------------------------------------------------- keys and tokens
-
-
-def b64url(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-
-
-@dataclass(repr=False)
-class KeyPair:
-    private: Ed25519PrivateKey
-
-    def __repr__(self) -> str:
-        return "KeyPair(<private>)"
-
-    @classmethod
-    def generate(cls) -> "KeyPair":
-        return cls(Ed25519PrivateKey.generate())
-
-    @property
-    def public_pem(self) -> str:
-        return self.private.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
-
-    def write_public(self, path: Path) -> Path:
-        path.write_text(self.public_pem)
-        return path
-
-
-def sign(key: KeyPair, claims: dict, header: dict | None = None) -> str:
-    """A compact JWS signed with EdDSA, as section 11 shows a caller minting one."""
-    head = header if header is not None else {"alg": "EdDSA", "typ": "JWT"}
-    signed = b64url(json.dumps(head).encode()) + "." + b64url(json.dumps(claims).encode())
-    return signed + "." + b64url(key.private.sign(signed.encode()))
-
-
-def claims_of(token: str) -> dict:
-    """The claims of a compact JWS, unverified (the tests read what they themselves signed)."""
-    return json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=" * (-len(token.split(".")[1]) % 4)))
-
-
-def unsigned(claims: dict) -> str:
-    """alg "none": a token with no signature at all."""
-    return b64url(json.dumps({"alg": "none", "typ": "JWT"}).encode()) + "." + b64url(json.dumps(claims).encode()) + "."
-
-
-def normalize(value):
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, float) and value.is_integer() and abs(value) < 2**53:
-        return int(value)
-    if isinstance(value, dict):
-        return {key: normalize(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [normalize(item) for item in value]
-    return value
-
-
-def content_digest(data: dict) -> str:
-    canonical = json.dumps(normalize(data), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-@dataclass
-class RequestSigner:
-    """Mints request JWTs (one per request) the way mcp-service is told to."""
-
-    key: KeyPair = field(repr=False)
-    issuer: str
-    audience: str
-    subject: str = "mcp-service/fullstack"
-    minted: list[str] = field(default_factory=list, repr=False)
-
-    def claims(self, **overrides) -> dict:
-        now = int(time.time())
-        claims = {"iss": self.issuer, "sub": self.subject, "aud": self.audience, "iat": now, "exp": now + 60, "jti": uuid.uuid4().hex}
-        claims.update(overrides)
-        return {k: v for k, v in claims.items() if v is not None}
-
-    def token(self, key: KeyPair | None = None, header: dict | None = None, **overrides) -> str:
-        token = sign(key or self.key, self.claims(**overrides), header)
-        self.minted.append(token)
-        return token
-
-
-@dataclass
-class ApprovalSigner:
-    """Mints approval tokens the way the approving service is told to: over the digest of the pending_action data as
-    received, never over the agent's own metadata.digest."""
-
-    key: KeyPair = field(repr=False)
-    approver: str = "approver@fullstack.test"
-    minted: list[str] = field(default_factory=list, repr=False)
-
-    def token(self, task_id: str, pending: dict, *, key: KeyPair | None = None, **overrides) -> str:
-        now = int(time.time())
-        claims = {
-            "task_id": task_id,
-            "pending_action_id": pending["id"],
-            "digest": content_digest(pending),
-            "approver": self.approver,
-            "iat": now,
-            "exp": now + 120,
-            "jti": uuid.uuid4().hex,
-        }
-        claims.update(overrides)
-        token = sign(key or self.key, {k: v for k, v in claims.items() if v is not None})
-        self.minted.append(token)
-        return token
 
 
 # ---------------------------------------------------------------- canaries
@@ -183,11 +66,6 @@ class Canaries:
             if any(form in text for form in self.forms(value)):
                 found.append(label)
         return found
-
-
-def find_tokens(text: str, tokens: list[str]) -> int:
-    """How many of the given tokens (or their signature part) appear in text."""
-    return sum(1 for token in tokens if token and (token in text or token.rsplit(".", 1)[-1] in text))
 
 
 # ---------------------------------------------------------------- the agent's API as a process
@@ -321,7 +199,7 @@ def audit_events(log: str) -> list[dict]:
 
 class A2AClient:
     """The REST binding of section 3: message:send (non-blocking) and polling tasks/{id}. `auth` returns the
-    credential headers of one request (a new JWT each time in a JWT mode)."""
+    credential headers of one request."""
 
     def __init__(self, api: AgentApi, auth, *, task_log: list | None = None, forwarded_for: str | None = None):
         self.api = api

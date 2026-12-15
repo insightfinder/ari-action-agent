@@ -1027,24 +1027,19 @@ async def test_applied_but_not_as_approved_is_applied_unverified(cluster, monkey
 
 
 @pytest.mark.asyncio
-async def test_the_verified_approver_is_recorded_in_the_result(cluster):
-    """With signed approvals on, the executor passes the verified approval in the reserved config key."""
+async def test_a_result_claims_no_approver_whatever_the_request_config_holds(cluster):
+    """A confirmation is a bare id: nobody is named as the approver, even when a caller plants one in the config."""
 
-    def approved(pa, **over):
+    def approved(pa):
         ctx = _ctx("apply_approved_change", "ok", params=fx.a2a_round_trip(pa), confirmed=True, attempt=1)
-        ctx.config["verified_approval"] = {"approver": "alice@example.com", "pending_action_id": pa["id"], "digest": "sha256:ab", "approval_id": "jti-1",
-                                           "approved_at": "2026-12-09T04:00:00+00:00", **over}
+        ctx.config["verified_approval"] = {"approver": "alice@example.com", "pending_action_id": pa["id"], "approval_id": "jti-1"}
         return ctx
 
-    expected = {"approver": "alice@example.com", "approval_id": "jti-1", "approved_at": "2026-12-09T04:00:00+00:00"}
     generic = await _proposed("create cm", CM)
-    assert (await apply_approved_change.run(approved(generic)))["action_result"]["approval"] == expected
+    assert "approval" not in (await apply_approved_change.run(approved(generic)))["action_result"]
     typed, _ = await _propose("scale checkout to 4", _change(action="scale", replicas=4, replicas_quote="to 4"), results=_resolved("checkout"))
-    assert (await apply_approved_change.run(approved(typed["pending_action"])))["action_result"]["approval"] == expected
-    # Approvals off, or an approval for another proposal: no approver is claimed.
+    assert "approval" not in (await apply_approved_change.run(approved(typed["pending_action"])))["action_result"]
     assert "approval" not in (await _apply(await _proposed("create cm", {**CM, "name": "second"})))["action_result"]
-    other = await _proposed("create cm", {**CM, "name": "third"})
-    assert "approval" not in (await apply_approved_change.run(approved(other, pending_action_id="someone-elses")))["action_result"]
 
 
 def test_the_generic_action_is_registered_but_never_offered_by_name():

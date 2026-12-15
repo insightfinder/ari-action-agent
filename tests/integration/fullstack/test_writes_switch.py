@@ -15,8 +15,8 @@ DISABLED = "Changes are disabled on this agent by its operator"
 
 
 @pytest.fixture
-def switch(jwt_dir):
-    path = jwt_dir / "switch" / "writes"
+def switch(switch_dir):
+    path = switch_dir / "writes"
     path.write_text("true\n")
     yield path
     path.write_text("true\n")
@@ -33,44 +33,44 @@ def writes_disabled_reasons(api, mark: int) -> list[str]:
     return [e.get("reason") for e in audit_events(api.log()[mark:]) if e.get("phase") == "task" and e.get("outcome") == "writes_disabled"]
 
 
-def test_the_kill_switch_refuses_a_pending_approval_and_flipping_it_back_needs_no_restart(jwt_api, jwt_flows, kube, switch):
-    pid = jwt_api.pid
-    pending_task, pending, config = jwt_flows.propose_scale(2)
+def test_the_kill_switch_refuses_a_pending_approval_and_flipping_it_back_needs_no_restart(api_key_api, key_flows, kube, switch):
+    pid = api_key_api.pid
+    pending_task, pending, config = key_flows.propose_scale(2)
     assert pending, status_text(pending_task)
 
     switch.write_text("false\n")
     # Reads and proposals keep working while changes are off.
-    listing = jwt_flows.query(f"list the pods in namespace {NS}", {"kind": "Pod", "namespace": NS, "filters": [], "sort": [], "columns": None, "limit": None})
+    listing = key_flows.query(f"list the pods in namespace {NS}", {"kind": "Pod", "namespace": NS, "filters": [], "sort": [], "columns": None, "limit": None})
     assert listing["status"]["state"] == "TASK_STATE_COMPLETED" and artifact(listing, "query_result"), status_text(listing)
-    second_task, second, second_config = jwt_flows.propose_scale(2)
+    second_task, second, second_config = key_flows.propose_scale(2)
     assert second_task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED" and second, status_text(second_task)
 
-    mark = len(jwt_api.log())
-    refused = jwt_flows.approve(pending_task, pending, config)
+    mark = len(api_key_api.log())
+    refused = key_flows.approve(pending_task, pending, config)
     assert refused["status"]["state"] == "TASK_STATE_INPUT_REQUIRED" and DISABLED in status_text(refused)
     time.sleep(3)
     assert kube.replicas() == 1
-    assert writes_disabled_reasons(jwt_api, mark) == ["disabled_by_switch_file"]
+    assert writes_disabled_reasons(api_key_api, mark) == ["disabled_by_switch_file"]
 
     switch.write_text("true\n")
-    done = jwt_flows.approve(second_task, second, second_config)
+    done = key_flows.approve(second_task, second, second_config)
     assert done["status"]["state"] == "TASK_STATE_COMPLETED", status_text(done)
     assert kube.replicas() == 2
-    assert jwt_api.pid == pid and jwt_api.process.poll() is None, "the API restarted"
+    assert api_key_api.pid == pid and api_key_api.process.poll() is None, "the API restarted"
 
 
 @pytest.mark.parametrize("content, reason", [("maybe\n", "switch_file_invalid"), (None, "switch_file_unreadable")])
-def test_a_switch_file_that_is_not_a_clear_yes_means_off(jwt_api, jwt_flows, kube, switch, content, reason):
-    task, pending, config = jwt_flows.propose_scale(2)
+def test_a_switch_file_that_is_not_a_clear_yes_means_off(api_key_api, key_flows, kube, switch, content, reason):
+    task, pending, config = key_flows.propose_scale(2)
     assert pending, status_text(task)
     if content is None:
         switch.unlink()
     else:
         switch.write_text(content)
-    mark = len(jwt_api.log())
-    refused = jwt_flows.approve(task, pending, config)
+    mark = len(api_key_api.log())
+    refused = key_flows.approve(task, pending, config)
     assert refused["status"]["state"] == "TASK_STATE_INPUT_REQUIRED" and DISABLED in status_text(refused)
-    assert writes_disabled_reasons(jwt_api, mark) == [reason]
+    assert writes_disabled_reasons(api_key_api, mark) == [reason]
     time.sleep(2)
     assert kube.replicas() == 1
 
@@ -78,7 +78,7 @@ def test_a_switch_file_that_is_not_a_clear_yes_means_off(jwt_api, jwt_flows, kub
 def test_writes_disabled_by_setting(apis, canaries, fake_llm, scenario, kube, task_log):
     from .conftest import Flows
 
-    api = apis.make("writes-off", {"AGENT_API_KEYS": canaries.values["api_key"], "AGENT_WRITES_ENABLED": "false", "AGENT_AUDIT_LOG": "true", "AGENT_ALLOW_UNSIGNED_APPROVALS": "true"}).start()
+    api = apis.make("writes-off", {"AGENT_API_KEYS": canaries.values["api_key"], "AGENT_WRITES_ENABLED": "false", "AGENT_AUDIT_LOG": "true"}).start()
     try:
         flows = Flows(A2AClient(api, lambda: {"x-api-key": canaries.values["api_key"]}, task_log=task_log), fake_llm, scenario, canaries)
         task, pending, config = flows.propose_scale(2)

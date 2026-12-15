@@ -77,11 +77,8 @@ out here explicitly rather than left to be discovered the hard way.
 Missing/invalid `x-api-key` → `401`. Missing/wrong `A2A-Version` → a `400`
 with a structured A2A error body (shown in §7).
 
-That is the default. A deployment can also accept or require a signed
-per-request token (`Authorization: Bearer <JWT>`) instead of the key, and
-can require a signed approval on every confirmation; the Agent Card's
-`securitySchemes` says which schemes a deployment accepts. See
-[§11](#11-entry-security-authentication-signed-approvals-the-writes-switch-the-audit-log).
+An API key is the only credential: there are no signed request tokens and no
+signed approvals. See [§11](#11-entry-security-api-keys-the-writes-switch-the-audit-log).
 
 ## 3. Sending a message — the one operation that does everything
 
@@ -526,7 +523,7 @@ change the Kubernetes API offers, each proposed first and applied only after a
 person approves that exact proposal. The caller contract is in
 [docs/K8S_AGENT_INTERFACE.md](K8S_AGENT_INTERFACE.md): the config `DataPart`,
 the approval round trip, every artifact and its fields, every action and
-status value, authentication, signed approvals and the approval digest. This
+status value, authentication and confirmation. This
 section covers what an operator needs.
 
 The optional `trace` block of §5 works here too. This kind has no opencode,
@@ -564,7 +561,7 @@ Environment variables of the k8s worker pod (the API process reads none of them;
 | `K8S_KUBELET_METRICS_TIMEOUT_SECONDS` | `10` | Timeout of reading one kubelet's metrics |
 | `LOG_LEVEL` | `info` | See "Debug logs of the k8s worker" in section 11 |
 
-## 11. Entry security: authentication, signed approvals, the writes switch, the audit log
+## 11. Entry security: API keys, the writes switch, the audit log
 
 Shared by every agent kind (`src/common/a2a_server`). This section is the
 operator's side; the caller's side is in docs/K8S_AGENT_INTERFACE.md section 3.
@@ -574,14 +571,17 @@ authenticates with `x-api-key` and confirms with a bare
 Kubernetes agent's chart turns them on, because that agent changes a cluster.
 
 **The `k8s` kind is the exception: it has no unconfigured mode.** With `AGENT_KIND=k8s` the API
-does not start
+does not start with the built-in development API key accepted, or with no API key at all. The
+other kinds start as described above.
 
-- with the built-in development API key accepted, or (in an API-key mode) with no API key at all;
-- without approval keys, unless `AGENT_ALLOW_UNSIGNED_APPROVALS=true` says a bare confirmation
-  from any caller with a credential is acceptable (a test deployment, or one whose approvals are
-  enforced somewhere else).
-
-The other kinds start as described above, and do not read that setting.
+**An API key is the only credential, and there are no key pairs.** Whoever holds a key can both
+propose and confirm; the agent cannot tell whether a person approved. Keeping confirmations behind
+a person's own action is the caller's job (docs/K8S_AGENT_INTERFACE.md section 3). Give **each
+caller its own key**, one line per key in the key file (`AGENT_API_KEYS_FILE`): for example the
+mcp-service of each environment that connects to the same agent, each sending the key configured
+on its Kubernetes card in the UI. Removing a line stops that caller and no other. Key ids
+(`AGENT_API_KEY_IDS`) are optional: they only name callers in the audit log, and a caller sends
+the key alone either way.
 
 What each control is for:
 
@@ -589,10 +589,8 @@ What each control is for:
 |---|---|---|
 | Keys from a file, key ids | `AGENT_API_KEYS_FILE`, `AGENT_API_KEY_IDS` | Keys living in a Deployment's env; rotation needing a restart; an audit log that cannot say which caller |
 | Lockout after failed logins | `AGENT_AUTH_MAX_FAILURES` | Guessing keys |
-| Signed request tokens | `AGENT_AUTH_MODE=jwt` (or `api_key_or_jwt`) | A leaked credential being usable: a token is good for minutes, for this agent, once |
-| **Signed approvals** | `AGENT_APPROVAL_PUBLIC_KEYS[_FILE]` | **A caller approving its own proposal.** Without it, whoever can call the agent can confirm any pending action whose id it knows |
 | Writes switch | `AGENT_WRITES_ENABLED`, `AGENT_WRITES_SWITCH_FILE` | Every confirmation, while an operator has it off, and nothing else. The `k8s` kind changes its cluster only on a confirmation (`apply_approved_change`), so for that kind it is every change |
-| Audit log | `AGENT_AUDIT_LOG` | Not knowing who asked for and who approved a change |
+| Audit log | `AGENT_AUDIT_LOG` | Not knowing which caller asked for and confirmed a change |
 
 ### Settings
 
@@ -600,7 +598,6 @@ All are environment variables of the API process (the worker reads none of them)
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AGENT_AUTH_MODE` | `api_key` | `api_key`: `x-api-key` only. `jwt`: signed request tokens only. `api_key_or_jwt`: either, for moving callers over. Anything else: the process does not start |
 | `AGENT_API_KEYS` | `change-me-dev-key` | Accepted keys, comma-separated |
 | `AGENT_API_KEYS_FILE` | empty | A file with more keys (a mounted Secret): one per line or comma-separated, lines starting with `#` ignored. Re-read when it changes, no restart. With it set, the built-in `change-me-dev-key` is not accepted. If the file becomes unreadable its keys stop working until it is back |
 | `AGENT_API_KEY_IDS` | `false` | `true`: every entry, in the variable and the file, is `<id>:<key>` (split at the first colon). The id is what the audit log calls the caller. Off by default because an existing key may contain a colon. Without ids a key is logged as `api-key-<position>` |
@@ -608,41 +605,23 @@ All are environment variables of the API process (the worker reads none of them)
 | `AGENT_AUTH_MAX_FAILURES` | `0` (off) | Failed authentications from one client address within the window before that address is locked out |
 | `AGENT_AUTH_FAILURE_WINDOW_SECONDS` | `60` | The window |
 | `AGENT_AUTH_LOCKOUT_SECONDS` | `300` | How long a lockout lasts. During it every request from the address gets `429` with `Retry-After`, a valid credential included. With the lockout on, this and the window must be positive numbers or the process does not start |
-| `AGENT_JWT_PUBLIC_KEYS` | empty | Public keys request tokens are verified with: one or more PEM blocks (newlines may be written as `\n`), or a JWKS document |
-| `AGENT_JWT_PUBLIC_KEYS_FILE` | empty | The same from a file (PEM blocks or a JWKS). Re-read when it changes |
-| `AGENT_JWT_ISSUERS` | empty | Accepted `iss` values, comma-separated. Required in a JWT mode |
-| `AGENT_JWT_AUDIENCE` | empty = `AGENT_PUBLIC_URL` | The `aud` a token must name |
-| `AGENT_JWT_ALGORITHMS` | `EdDSA` | `EdDSA` (Ed25519). Add `ES256` to accept P-256 keys too. Nothing else is supported |
-| `AGENT_JWT_MAX_LIFETIME_SECONDS` | `300` | The longest `exp - iat` accepted |
-| `AGENT_TOKEN_CLOCK_SKEW_SECONDS` | `30` | Clock difference allowed, for request and approval tokens. From 0 to 300; outside that range the process does not start while JWTs or approval tokens are verified |
-| `AGENT_APPROVAL_PUBLIC_KEYS` | empty | Public keys (Ed25519) approval tokens are verified with. **Setting this or the file makes every confirmation need an approval token** |
-| `AGENT_APPROVAL_PUBLIC_KEYS_FILE` | empty | The same from a file. Re-read when it changes |
-| `AGENT_APPROVAL_MAX_LIFETIME_SECONDS` | `300` | The longest `exp - iat` accepted for an approval token |
-| `AGENT_ALLOW_UNSIGNED_APPROVALS` | `false` | `k8s` kind only. `true`: the API starts without approval keys, and a confirmation is a bare id. Without it (and without approval keys) the `k8s` API does not start |
 | `AGENT_WRITES_ENABLED` | `true` | `false`: every confirmation is refused |
 | `AGENT_WRITES_SWITCH_FILE` | empty | A file holding `true` or `false` (a mounted ConfigMap key), read on every confirmation. Both this and `AGENT_WRITES_ENABLED` must allow writes. Missing, unreadable or holding anything else: writes are off |
 | `AGENT_AUDIT_LOG` | `false` | `true`: one `a2a_audit` log event per request and per task decision |
 
 A control that is turned on but cannot work stops the process at start-up
-instead of running open or refusing every request: a JWT mode with no key or
-no issuer, a key that cannot be parsed, a private key where a public one
-belongs, approval settings that yield no key, an approval key that is also a
-request key, a clock skew outside 0 to 300 s while JWTs or approval tokens are
-verified, and a lockout (`AGENT_AUTH_MAX_FAILURES` above 0) whose window or
-lockout length is not a positive number. Two defaults are refused as well once any setting in this table
-is set: the built-in `change-me-dev-key` still being an accepted key (leave
-`AGENT_API_KEYS` unset and it is), and, in a JWT mode, an audience equal to
-the built-in `http://localhost:8000` (set `AGENT_JWT_AUDIENCE` or
-`AGENT_PUBLIC_URL`).
+instead of running open or refusing every request: a lockout
+(`AGENT_AUTH_MAX_FAILURES` above 0) whose window or lockout length is not a
+positive number. Once any setting in this table is set, the built-in
+`change-me-dev-key` still being an accepted key is refused as well (leave
+`AGENT_API_KEYS` unset and it is).
 
-The failure counts and the used-token cache are in memory, **per API
-replica**, and forgotten when the API restarts. With several replicas a
-client gets `AGENT_AUTH_MAX_FAILURES` tries on each, and a request token
-could be accepted once by each; after a restart a captured request token can
-be used once more until it expires (at most 300 s after it was minted), and
-a lockout in progress ends. The failure table holds at most 50,000
-addresses; past that the oldest entries are dropped. An
-approval's single use is recorded on the task, which closes that gap for a
+The failure counts are in memory, **per API replica**, and forgotten when
+the API restarts. With several replicas a client gets
+`AGENT_AUTH_MAX_FAILURES` tries on each, and after a restart a lockout in
+progress ends. The failure table holds at most 50,000 addresses; past that
+the oldest entries are dropped. A confirmation's single use is recorded on
+the task, which closes that gap for a
 single API replica (what the charts run) and across its restarts; several
 replicas would each keep their own copy of a task in memory, so run one, or
 give them a task store they all read through before relying on it.
@@ -653,32 +632,27 @@ client failing a few times locks everyone out.
 
 ### The caller's side
 
-What a caller sends and checks (API keys, signed request tokens with their
-claims, lifetime, audience and clock skew, signed approval tokens with their
-claims, the approval digest recipe with its worked example, single use, the
-refusal texts a caller sees, key rotation from the signer's side) is in
-[docs/K8S_AGENT_INTERFACE.md section 3](K8S_AGENT_INTERFACE.md#3-authentication-and-approval).
-It holds for every agent kind on this codebase; only the artifacts differ. The
-settings above decide which of it a deployment requires: a JWT mode makes
-every call need a request token, and approval keys make every confirmation
-need an approval token.
+What a caller sends and checks (API keys, single use, the refusal texts a
+caller sees, key rotation from the caller's side) is in
+[docs/K8S_AGENT_INTERFACE.md section 3](K8S_AGENT_INTERFACE.md#3-authentication-and-confirmation).
+It holds for every agent kind on this codebase; only the artifacts differ.
 
 ### What a refused confirmation does to the task
 
 A request that is **not a valid confirmation** changes nothing: a wrong or
-malformed pending-action id, a missing, invalid, expired or reused approval
-token, a confirmation while changes are disabled. The task stays in
+malformed pending-action id, a pending action already confirmed, a
+confirmation while changes are disabled. The task stays in
 `TASK_STATE_INPUT_REQUIRED` with its proposal, nothing is recorded as used, and
 only the status message says why ("... The proposal is unchanged and still
 waiting ..."). Otherwise any caller with a credential could end somebody's
 pending approval with one bad request. Each such refusal is an audit event
-(`pending_action_not_found`, `approval_invalid`, `already_confirmed`,
-`writes_disabled`).
+(`pending_action_not_found`, `already_confirmed`, `writes_disabled`).
 
-A **valid confirmation is used once**, with signed approvals or without: it
-is recorded on the task (`metadata["approval_consumed:<id>"]`) before the
-change starts, so the same pending action is not run a second time after an
-API restart either. If the agent then refuses the change when it applies it
+A **valid confirmation is used once**: it is recorded on the task
+(`metadata["approval_consumed:<id>"]`) before the change starts, so the same
+pending action is not run a second time after an API restart either. Two
+confirmations of the same pending action arriving at one API process at the
+same moment: the first counts, the second is refused as already confirmed. If the agent then refuses the change when it applies it
 (the cluster drifted, the proposal is too old), the task ends
 `TASK_STATE_FAILED` and a fresh proposal is needed: that confirmation was
 valid, and it is spent.
@@ -722,18 +696,17 @@ is authenticated, one when the executor has read it and decided.
 |---|---|---|
 | `time` | both | UTC, ISO 8601 |
 | `phase` | both | `request` or `task` |
-| `outcome` | both | `request`: `accepted`, `auth_failed`, `rate_limited`. `task`: `accepted`, `writes_disabled`, `approval_invalid`, `approval_not_recorded`, `pending_action_not_found`, `already_confirmed`, `duplicate_confirmation`, `confirmation_not_started` |
-| `reason` | failures | A fixed code: `invalid_api_key`, `missing_credentials`, `jwt_expired`, `jwt_wrong_audience`, `jwt_replayed`, `wrong_digest`, `already_confirmed`, `disabled_by_switch_file`, ... |
-| `caller` | both | The API key's id or the token's `sub`; `anonymous` when authentication failed |
-| `auth_method` | both | `api_key`, `jwt`, or `none` |
+| `outcome` | both | `request`: `accepted`, `auth_failed`, `rate_limited`. `task`: `accepted`, `writes_disabled`, `approval_not_recorded`, `pending_action_not_found`, `already_confirmed`, `duplicate_confirmation`, `confirmation_not_started` |
+| `reason` | failures | A fixed code: `invalid_api_key`, `missing_credentials`, `disabled_by_switch_file`, ... |
+| `caller` | both | The API key's id (`api-key-<position>` without key ids); `anonymous` when authentication failed |
+| `auth_method` | both | `api_key`, or `none` |
 | `client_ip` | both | Per the trusted-proxy rule above |
 | `http_method`, `path` | `request` | The REST operation. A cancel shows here as `POST /tasks/{id}:cancel` |
 | `a2a_method` | both | `request`: the JSON-RPC method, on the JSON-RPC route. `task`: `message/send` or `tasks/cancel` |
 | `task_id` | `task` | |
 | `confirmation`, `pending_action_id` | `task` | Whether the message confirms a pending action, and which |
-| `approver`, `digest`, `approval_id` | `task` | From a verified approval |
 
-Never in an event: keys, tokens, request bodies, prompts. Values a caller
+Never in an event: keys, request bodies, prompts. Values a caller
 controls are cut to 200 characters and stripped of control characters.
 
 ### Debug logs of the k8s worker
@@ -755,43 +728,30 @@ them, e.g. `kubectl logs deploy/ari-k8s-worker | grep -E "execute_step|kube_"`.
 
 ### Rotating keys
 
-Every key setting takes several keys, and the files are re-read while
-running, so a rotation never needs a moment where nothing verifies:
-
-1. Generate the new key pair. Add its **public** key to the agent's list (the
-   mounted Secret) next to the old one.
-2. Once the agent has it (the file is re-read on the next request after the
-   mount syncs), switch the signer to the new private key.
-3. After the longest token lifetime has passed, remove the old public key.
-
-The same three steps rotate an API key through `AGENT_API_KEYS_FILE`.
+`AGENT_API_KEYS_FILE` takes several keys and is re-read while running, so a
+rotation never needs a moment where nothing is accepted: add the new key next
+to the old one, move the caller to it (for mcp-service, the key on its
+Kubernetes card), then remove the old key.
 
 ### Deploying it
 
 - Mount the key Secret and the switch ConfigMap as **directories**, not with
   `subPath`: a `subPath` mount never sees an update, so neither a rotated key
   nor a flipped switch would arrive without a restart.
-- Set `AGENT_JWT_AUDIENCE` (or `AGENT_PUBLIC_URL`) to the URL callers
-  actually use; a token minted for the ingress host does not verify against
-  an in-cluster Service name.
 - The API image runs uvicorn with `--no-proxy-headers`; keep it (and don't
   set `FORWARDED_ALLOW_IPS`). With uvicorn's default, a loopback peer (a
   port-forward, a sidecar proxy) has its own `X-Forwarded-For` taken as the
   client address before the `AGENT_TRUSTED_PROXY_CIDRS` rule runs, which
   evades the lockout and fakes the audit log's `client_ip`. Behind an
   ingress, list the ingress in `AGENT_TRUSTED_PROXY_CIDRS`.
-- Moving callers to JWT: `api_key_or_jwt` first, `jwt` once the audit log
-  shows no `auth_method: api_key` left. A `jwt` deployment ignores
-  `AGENT_API_KEYS`.
 - A confirmation sent to a task that is already finished or cancelled is
   refused by the A2A SDK (HTTP 400, "terminal state") before the executor
   runs, so the audit log shows only the request-phase `accepted` event for
   it and no task-phase decision. Nothing is applied in that case.
 - What these controls do not cover: any authenticated caller can still read
   tasks and cancel them (cancelling a paused task declines its proposal, and
-  cancelling a running one stops its verification). An approval covers the
-  `pending_action` content, not the confirming request's other config
-  (`options` such as `proposal_max_age_hours`).
+  cancelling a running one stops its verification), and any caller with a key
+  can confirm a pending action whose id it knows.
 
 ### Local full-stack tests
 
@@ -801,10 +761,10 @@ with nothing shared: a kind cluster with its own kubeconfig (context
 that cluster built from `Dockerfile.k8s` (its client only loads in-cluster
 credentials, so no test-only seam), one API process per entry-security
 configuration from the working tree, a scripted OpenAI-compatible stand-in
-for the LLM, and Ed25519 key pairs made per run. Each test checks the cluster
+for the LLM. Each test checks the cluster
 with kubectl; the last module scans every API log, the worker log, every
 returned task, every Temporal history and every model prompt for the run's
-canaries (API keys, the LLM key, a Secret value, request and approval tokens).
+canaries (API keys, the LLM key, a Secret value).
 
 Needs Docker Desktop (the pod reaches the host's loopback as
 `host.docker.internal`), `kind`, `kubectl` and the `temporal` CLI. Skipped

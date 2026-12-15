@@ -65,16 +65,6 @@ def resolved_target(ctx: StepContext) -> dict:
     return target
 
 
-def approval_of(ctx: StepContext, proposal_id) -> dict | None:
-    """Who approved the proposal being applied, when signed approvals are on: the A2A executor verified the
-    approval token and passes it as `config["verified_approval"]` (a reserved key a caller cannot set). None
-    when approvals are off, or when the verified approval is for another proposal."""
-    verified = ctx.config.get("verified_approval")
-    if not isinstance(verified, dict) or not verified.get("approver") or verified.get("pending_action_id") != proposal_id:
-        return None
-    return {key: verified.get(key) for key in ("approver", "approval_id", "approved_at")}
-
-
 def refusal(reason: str, **details) -> dict:
     """A deliberate "no" — the run completes and nothing is proposed or
     executed; the response step explains why from this structure."""

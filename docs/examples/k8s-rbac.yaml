@@ -1,7 +1,7 @@
 # RBAC for the `k8s` agent kind's worker (reference; the oncallari Helm chart
 # renders the same rules). The agent supports every Kubernetes operation:
 # what is allowed is decided by the caller's guardrail
-# (mcp-service), and every change still needs a person's signed approval.
+# (mcp-service), and every change still needs a person's approval.
 # So the worker may do anything the API server serves, including exec,
 # attach, proxy (port-forward), RBAC and Secrets (whose values the agent
 # masks in everything it returns). Narrow these rules if an install wants less.
