@@ -1281,6 +1281,9 @@ async def test_set_subject_direction_must_be_the_one_the_request_asks_for(cluste
     result, _ = await _propose("add user alice to rolebinding viewers in shop and remove serviceaccount ari-k8s-agent from rolebinding viewers",
                                _answer("set_subject", kind="rolebinding", namespace="shop", name="viewers", subjects=[{"kind": "User", "name": "alice"}]))
     _refused(result, "both to add and to remove")
+    pa = await _proposed("Add the user alice as a subject of rolebinding viewers in namespace shop",
+                         _answer("set_subject", kind="rolebinding", namespace="shop", name="viewers", subjects=[{"kind": "User", "name": "alice"}]))
+    assert "add User alice" in pa["action_name"]
     pa = await _proposed("kubectl set subject rolebinding viewers -n shop --user=alice",
                          _answer("set_subject", kind="rolebinding", namespace="shop", name="viewers", subjects=[{"kind": "User", "name": "alice"}]))
     assert "add User alice" in pa["action_name"]

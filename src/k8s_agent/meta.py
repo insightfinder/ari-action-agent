@@ -239,7 +239,7 @@ confirmation path that bypasses planning; a planned one refuses to run.
     prompt_redacted_fields=("sealed_operations", "operations_digest", "sealed_action", "action_digest"),
     # A proposal shows its operations whole, up to hundreds of kilobytes; the response model gets a bounded copy.
     prompt_view=prompt_view,
-    # 0.2.0: actions renamed in kubectl word order (scale, rollout_restart), every Kubernetes operation, signed
-    # approvals; see "Contract versions" in docs/K8S_AGENT_INTERFACE.md.
+    # 0.2.0: actions renamed in kubectl word order (scale, rollout_restart), every Kubernetes operation, API
+    # keys only; see "Contract versions" in docs/K8S_AGENT_INTERFACE.md.
     version="0.2.0",
 )

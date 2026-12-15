@@ -570,6 +570,15 @@ async def test_no_operations_means_no_proposal(cluster):
 
 
 @pytest.mark.asyncio
+async def test_an_operation_on_part_of_a_candidates_name_is_refused_with_the_candidates(cluster):
+    unclear = {"find_workload": {"resolution": None, "candidates": ["shop/checkout", "shop/checkout-gateway"]}}
+    op = {"verb": "patch", "kind": "Deployment", "namespace": "shop", "name": "gateway", "body": {"spec": {"replicas": 2}}}
+    result, _ = await _propose("scale the gateway in shop to 2", _ops(op), results=unclear)
+    assert "Which workload to change is not clear" in result["refusal"]["reason"] and result["refusal"]["candidates"] == unclear["find_workload"]["candidates"]
+    assert not cluster.patches
+
+
+@pytest.mark.asyncio
 async def test_without_the_sealing_key_generic_proposals_are_refused(cluster, monkeypatch):
     monkeypatch.delenv(sealing.KEY_ENV)
     result, _ = await _propose("create configmap feature-flags", _ops(CM))

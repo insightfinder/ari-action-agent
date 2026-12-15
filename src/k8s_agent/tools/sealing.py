@@ -13,8 +13,7 @@ operations travel twice: once sanitized, for people (`operations_display`), and 
 - The blob is `v1.` followed by lower-case hex (nonce, ciphertext, tag): no scrubbing pattern matches hex, so
   redaction leaves it byte for byte.
 - `operations_digest` is the SHA-256 of the canonical plaintext. The plaintext carries a random salt, so the
-  digest says nothing about a low-entropy body; it is what a signature over the published artifact covers,
-  and what `unseal` re-checks.
+  digest says nothing about a low-entropy body; `unseal` re-checks it.
 
 Without the key, proposals of sealed operations (generic, kubectl convenience and request-level actions) are refused
 with a message that says so (`SealingUnavailable`); a directly applied typed action is proposed without a seal.
