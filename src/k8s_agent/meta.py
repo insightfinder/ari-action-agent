@@ -35,10 +35,18 @@ def _keep_plans_safe(plan: Plan, options: dict, prompt: str = "") -> list[Step]:
       out as generic operations.
     - A request for kubectl's top ("top pods by memory") is read with `read_resources` (its `top` read), not
       listed with `query_resources`: the planner sees "show ..." and may pick the table.
+    - A request for a kind's or field's schema ("explain the field spec.replicas of a Deployment") is read with
+      `read_resources` (its `explain` read): the planner may take it for a plain question and plan nothing, and the
+      answer then comes from the model's memory, not from the schema this cluster serves.
     """
     steps = [s for s in plan.steps if s.capability in _PLANNABLE]
     if policy.asks_top(prompt) and not any(s.capability == "read_resources" for s in steps):
         steps = [Step(capability="read_resources", params=s.params) if s.capability == "query_resources" else s for s in steps]
+    if policy.asks_explain(prompt) and not any(s.capability == "read_resources" for s in steps):
+        if not steps:
+            steps = [Step(capability="read_resources")]
+        else:
+            steps = [Step(capability="read_resources", params=s.params) if s.capability == "query_resources" else s for s in steps]
     dropped = [s.capability for s in plan.steps if s.capability not in _PLANNABLE]
     if dropped:
         logger.warning("k8s_plan_steps_dropped", dropped=dropped)
@@ -116,7 +124,7 @@ request names as its `namespace` param. Read-only. Prefer it over "check_health"
 everything of some kind rather than what is wrong.
 - A request to see one object in full or something a table does not show ("show / describe / get the yaml of \
 X", a custom resource, RBAC, a Secret (its values come back masked), a pod's logs, the API server's version or \
-the kinds it serves): plan "read_resources" alone. Read-only; never needs approval.
+the kinds it serves, a kind's or a field's schema as in kubectl explain): plan "read_resources" alone. Read-only; never needs approval.
 - A health question ("what's wrong with X", "check the pods in namespace Y", "is the cluster healthy"): \
 plan "find_workload" then "check_health". Read-only; never needs approval.
 - A change of any kind, to anything in the cluster (scale, resources, restart, delete, create, patch, apply, \

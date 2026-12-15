@@ -879,6 +879,10 @@ Ask: "list all pods with cpu and memory limit and usage in namespace shop", "whi
 ready replicas than desired", "list certificates.cert-manager.io in all namespaces", "how many nodes are there".
 Read-only. Optional param: `namespace`.
 
+**One kind per request.** A `query_result` is a table of one kind. The agent does not split or combine requests: one
+that names several kinds ("Deployments and StatefulSets whose names contain web") gets a table of only one of them.
+Splitting such a request into one request per kind, and putting the tables together, is the caller's job.
+
 Any kind the API server serves can be listed. Named as the request names it: a kind, plural, short name or
 `<name>.<group>`; a name served by several groups is refused until the group is named. Kind `Container` is one row per
 container of every pod not Succeeded or Failed, with CPU/memory request, limit, usage, and usage as % of request and
@@ -939,7 +943,10 @@ checkout", "are you allowed to delete pods in shop", "does this cluster support 
 request names at most 5 reads. A request for kubectl's top ("top pods ...", "top 5 nodes ...", "kubectl top ...", "which nodes are using the most
 memory", "the busiest nodes") is
 always answered here with a `top` read (pods or nodes, the namespace it names, `sortBy` from "cpu" or "memory"), not
-as a `query_resources` table, whatever the planner or the model would choose.
+as a `query_resources` table, whatever the planner or the model would choose. A request for a schema ("explain the
+field spec.replicas of a Deployment", "kubectl explain pod.spec", "explain the fields of a HelmRelease", "the schema of
+HelmRelease") always runs this capability, so the answer comes from the schema this cluster's API server serves, not
+from the model's memory; "explain why ..." and "explain the incident" are not schema requests.
 
 **`resources`:** `{"reads": [{"request", "result"}], "gaps": [...]}`. `request` is the read as run (a `diff`'s operation
 as a proposal displays it); `result` is one of the shapes below, or `{"error": "..."}` (also listed in `gaps`). Each
