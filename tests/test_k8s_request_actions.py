@@ -1395,6 +1395,19 @@ async def test_an_ingress_rule_said_in_words_is_built_from_its_parts(cluster):
 
 
 @pytest.mark.asyncio
+async def test_an_ingress_rule_said_in_words_and_given_in_kubectl_form_is_checked_as_words(cluster):
+    # Seen live (claude-haiku-4-5, about 1 in 2): "rules": ["e2e.ari-k8s.test/=e2e-http:8080"] for a rule said in words.
+    prompt = "Create an Ingress named ing1 in namespace shop that sends every path of host shop.example.com to service web on port 80."
+    pa, _ = await _pending(prompt, "create_ingress", name="ing1", namespace="shop", rules=["shop.example.com/=web:80"])
+    assert pa["action"] == "create_ingress"
+    assert "shop.example.com" in json.dumps(pa) and '"pathType": "Prefix"' in json.dumps(pa)
+    for rule in ("evil.example.com/=web:80", "shop.example.com/=web:81", "shop.example.com/=api:80", "shop.example.com/=web:80,tls=cert",
+                 "shop.example.com/admin=web:80"):
+        result, _ = await _propose(prompt, _change(action="create_ingress", params={"name": "ing1", "namespace": "shop", "rules": [rule]}))
+        assert "pending_action" not in result, rule
+
+
+@pytest.mark.asyncio
 async def test_an_ingress_route_whose_parts_are_not_written_is_refused(cluster):
     prompt = "Create an Ingress named ing1 in namespace shop that sends every path of host shop.example.com to service web on port 80."
     result, _ = await _propose(prompt, _change(action="create_ingress", params={"name": "ing1", "namespace": "shop",

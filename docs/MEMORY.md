@@ -8830,6 +8830,18 @@ answer came from the model's memory. It was not the time section. Now `policy.as
 the planner guidance lists schema questions under read_resources. "explain why ..." and "explain the incident" are not
 matched; none of the 89 stg requests and no other live-script prompt matches. Verified: unit suite 4204 passed; on
 test, image 2612150333-test (test branch plus this change), read_explain 3/3 with an explain read, and read_top_nodes,
-read_describe, quiet_why_restarted, quiet_oom_check, real_namespace_overview passed. Flaky on the model: gen_ingress (the model sometimes writes the kubectl rule form, refused as not
+read_describe, quiet_why_restarted, quiet_oom_check, real_namespace_overview passed.
+
+gen_ingress and node_drain fixed (2026-12-15):
+- gen_ingress: for "sends every path of host X to service Y on port Z", claude-haiku-4-5 often returned the rule in
+  kubectl's form ("X/=Y:Z") instead of as a route in words, and create_ingress refused it as not written verbatim.
+  A kubectl-form rule not written verbatim is now parsed into host/path/service/port and checked with the same
+  words check (`CreateIngress._route`: each part beside its own word in one sentence); a `,tls` rule is still
+  refused. Unit test fails with the fix reverted. Live on test, image 2612150426-test: gen_ingress 6/6 (was 3/6).
+- node_drain: the e2e node (the first e2e-plain pod's node) can also run the agent, and the scenario's guard
+  refused any proposal that touches the agent, so it failed. The scenario now checks the drain proposal with that flag
+  set aside, requires a drain that touches the agent to also evict pods outside ari-k8s-e2e, and cancels it (never
+  approves). Live: node_drain on the node running ari-k8s-worker passed twice, touches_agent=True, no node left
+  cordoned. No test node holds only e2e pods, so an approved drain was not run (unchanged; needs E2E_NODE). Flaky on the model: gen_ingress (the model sometimes writes the kubectl rule form, refused as not
 written; 3 of 6 runs passed), read_rollout_status (once answered by a wait read). Not verified: signed approvals and
 the writes switch (skipped: no keys or switch ConfigMap on test).

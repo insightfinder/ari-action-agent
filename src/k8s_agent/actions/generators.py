@@ -684,11 +684,29 @@ class CreateIngress(Generator):
         http_path = {"path": path.rstrip("*") or "/", "pathType": "Exact" if exact else "Prefix", "backend": backend}
         return {"http": {"paths": [http_path]}, **({"host": host} if host else {})}
 
+    @staticmethod
+    def _kubectl_form_as_route(text: str) -> dict | None:
+        """host/path=service:port as a route in words (None for anything else, a tls rule included); the path "/" or
+        "/*" is every path."""
+        where, sep, target = text.partition("=")
+        service, colon, port = target.partition(":")
+        if not sep or not colon or not service or not port or "," in text:
+            return None
+        host, _, path = where.partition("/")
+        path = path.rstrip("*")
+        return {"host": host or None, "path": f"/{path}" if path else None, "service": service, "port": port}
+
     async def build(self, ctx, p, prompt, name, namespace):
         rules, tls = [], {}
         for text in strings(p.get("rules")):
             if text not in prompt:
-                raise Refuse(f"The rule {text!r} is not written in the request as it is. Nothing was proposed.")
+                # The model sometimes writes a rule the request says in words in kubectl's form: it is then checked
+                # as a rule in words (each part beside its own word, in one sentence), with what words mean.
+                route = self._kubectl_form_as_route(text)
+                if route is None:
+                    raise Refuse(f"The rule {text!r} is not written in the request as it is. Nothing was proposed.")
+                rules.append(self._route(route, prompt))
+                continue
             route, _, extra = text.partition(",")
             where, sep, target = route.partition("=")
             host, slash, path = where.partition("/")

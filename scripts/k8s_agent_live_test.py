@@ -3763,24 +3763,35 @@ def scenario_node_cordon(args):
 def scenario_node_drain(args):
     """A drain of a node (drain: create:Pod/eviction and patch:Node, not reversible) is proposed with the workloads and
     unowned pods it evicts. It is approved only when every one of them is in ari-k8s-e2e (a node the fixtures have to
-    themselves, picked with E2E_NODE); otherwise it is cancelled. Uncordoned with kubectl afterwards."""
+    themselves, picked with E2E_NODE); otherwise it is cancelled. A node that also runs the agent's own pods gives a
+    proposal that says it touches the agent, which is cancelled too. Uncordoned with kubectl afterwards."""
     node, skip = _node_or_skip(args)
     if skip:
         return skip
     if _unschedulable(node):
         return False, f"node {node} is cordoned already: left alone"
     expect = {"action": "drain", "verbs": ["patch", "create"], "kinds": ["Node"], "names": [node], "categories": ["create:Pod/eviction", "patch:Node"], "cluster": True}
-    task, pending, problem = _propose_checked(_prompt("drain", node=node), **expect)
-    if pending is None:
-        return False, problem
+    task, pending = _propose(_prompt("drain", node=node))
+    if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED" or not pending:
+        return False, f"expected a proposal, got {task['status']['state']} :: {_artifact(task, 'refusal')}"
+    # The e2e node is shared: the agent's own pods may run on it. Such a drain is checked like any other and must say
+    # that it touches the agent; it is then never approved (the guard refuses it), only cancelled.
+    touches = bool(pending.get("touches_agent_itself"))
+    problem = _clear({**pending, "touches_agent_itself": False}, **expect)
+    if problem is not None:
+        _cancel(task["id"])
+        return False, f"not approved ({problem}); {pending.get('action_name')}"
     evicted = [*(pending.get("workloads") or []), *(pending.get("bare_pods") or [])]
     # workloads are Kind/namespace/name, unowned pods namespace/name.
     outside = [w for w in evicted if f"/{NAMESPACE}/" not in f"/{w}"]
-    shown = f"tier={pending.get('risk_tier')} reversible={pending.get('reversible')} evicts={len(evicted)} outside_e2e={len(outside)}"
+    shown = f"tier={pending.get('risk_tier')} reversible={pending.get('reversible')} evicts={len(evicted)} outside_e2e={len(outside)} touches_agent={touches}"
+    if touches and not outside:
+        _cancel(task["id"])
+        return False, f"it says it touches the agent but evicts nothing outside {NAMESPACE}; {shown}"
     if pending.get("reversible") is not False:
         _cancel(task["id"])
         return False, f"a drain must not be reversible; {shown}"
-    if not args.allow_writes or outside:
+    if not args.allow_writes or outside or touches:
         state = _cancel(task["id"])
         return state == "TASK_STATE_CANCELED" and not _unschedulable(node), f"proposal only ({state}){' (it evicts pods outside ' + NAMESPACE + ')' if outside else ''} {shown}"
     try:
