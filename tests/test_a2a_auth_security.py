@@ -454,6 +454,28 @@ def test_other_kinds_start_as_before(monkeypatch, kind):
     assert make_client(monkeypatch, None, AGENT_KIND=kind, AGENT_API_KEYS="change-me-dev-key").get("/healthz").status_code == 200
 
 
+@pytest.mark.parametrize("kind", ["k8s", "jenkins", "oncall"])
+@pytest.mark.parametrize("env, named", [
+    ({"AGENT_AUTH_MODE": "jwt"}, "AGENT_AUTH_MODE"),
+    ({"AGENT_AUTH_MODE": "api_key_or_jwt"}, "AGENT_AUTH_MODE"),
+    ({"AGENT_JWT_PUBLIC_KEYS": "-----BEGIN PUBLIC KEY-----"}, "AGENT_JWT_PUBLIC_KEYS"),
+    ({"AGENT_JWT_PUBLIC_KEYS_FILE": "/keys/jwt.pem"}, "AGENT_JWT_PUBLIC_KEYS_FILE"),
+    ({"AGENT_APPROVAL_PUBLIC_KEYS": "-----BEGIN PUBLIC KEY-----"}, "AGENT_APPROVAL_PUBLIC_KEYS"),
+    ({"AGENT_APPROVAL_PUBLIC_KEYS_FILE": "/keys/approval.pem"}, "AGENT_APPROVAL_PUBLIC_KEYS_FILE"),
+])
+def test_a_removed_signing_setting_stops_the_app_from_starting(monkeypatch, kind, env, named):
+    # A deployment that relied on signed tokens or approvals must not quietly start on API keys alone.
+    with pytest.raises(KeyConfigError, match=f"{named} is no longer supported") as refused:
+        make_client(monkeypatch, None, AGENT_KIND=kind, AGENT_API_KEYS="real-key-1", **env)
+    assert "BEGIN PUBLIC KEY" not in str(refused.value)
+
+
+@pytest.mark.parametrize("env", [{"AGENT_AUTH_MODE": "api_key"}, {"AGENT_AUTH_MODE": ""}, {"AGENT_ALLOW_UNSIGNED_APPROVALS": "true"}])
+def test_settings_that_change_nothing_any_more_do_not_stop_the_app(monkeypatch, env):
+    # AGENT_ALLOW_UNSIGNED_APPROVALS=true is what a bare confirmation always is now; chart 0.3.25 still renders it.
+    assert _k8s(monkeypatch, AGENT_API_KEYS="real-key-1", **env).get("/healthz").status_code == 200
+
+
 
 @pytest.mark.parametrize("env", [
     {"AGENT_AUTH_FAILURE_WINDOW_SECONDS": "0"},

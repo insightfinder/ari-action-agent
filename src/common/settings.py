@@ -66,6 +66,15 @@ class Settings(BaseSettings):
     # Every control below is off by default, except that the k8s kind does not start with the
     # development API key or with no API key.
 
+    # Removed settings, read only so that a deployment still setting one does not start
+    # (auth.py): signed request tokens and signed approvals are gone, and a process that
+    # relied on them must not start answering to API keys instead without anyone noticing.
+    agent_auth_mode: str = ""
+    agent_jwt_public_keys: str = ""
+    agent_jwt_public_keys_file: str = ""
+    agent_approval_public_keys: str = ""
+    agent_approval_public_keys_file: str = ""
+
     # More API keys, from a file (a mounted Secret): one entry per line or
     # comma-separated, `#` starts a comment. Re-read when the file changes.
     # With it set, the built-in development key is no longer accepted.
@@ -186,6 +195,22 @@ class Settings(BaseSettings):
         if self.interactive_max_concurrent_activities <= 0:
             return ""
         return self.temporal_interactive_task_queue or f"{self.temporal_task_queue}-interactive"
+
+    @property
+    def removed_security_settings(self) -> list[str]:
+        """The removed entry-security settings this process was still given."""
+        found = [] if self.agent_auth_mode.strip().lower() in ("", "api_key") else ["AGENT_AUTH_MODE"]
+        found += [
+            name
+            for name, value in (
+                ("AGENT_JWT_PUBLIC_KEYS", self.agent_jwt_public_keys),
+                ("AGENT_JWT_PUBLIC_KEYS_FILE", self.agent_jwt_public_keys_file),
+                ("AGENT_APPROVAL_PUBLIC_KEYS", self.agent_approval_public_keys),
+                ("AGENT_APPROVAL_PUBLIC_KEYS_FILE", self.agent_approval_public_keys_file),
+            )
+            if value.strip()
+        ]
+        return found
 
     @property
     def trusted_proxy_cidrs(self) -> list[str]:

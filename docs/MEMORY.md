@@ -8861,6 +8861,10 @@ API key only; key pairs removed (2026-12-15):
   setting (it still refuses the dev key and an empty key set). A confirmation is a bare id; it is still single use,
   and two confirmations of one pending action racing in one API process now run once (in-process claim in the
   executor; before, only signed approvals had that).
+- A process still given a removed signing setting (AGENT_AUTH_MODE other than api_key, AGENT_JWT_PUBLIC_KEYS[_FILE],
+  AGENT_APPROVAL_PUBLIC_KEYS[_FILE]) refuses to start (any kind), so a deployment that relied on signatures does not
+  quietly fall back to API keys; AGENT_ALLOW_UNSIGNED_APPROVALS is ignored (chart 0.3.25 still renders it on test).
+  Raised by an automated security review of the first commit; unit tests cover each setting for k8s, jenkins, oncall.
 - Trade-off accepted: whoever holds an API key can propose and confirm. The interface doc (section 3, rewritten)
   tells the caller to confirm only on a person's own action, never on a path a model can reach.
 - Chart (charts repo, charts/oncallari, uncommitted): 0.3.26 drops authMode, jwt.* and approvals.* values and their

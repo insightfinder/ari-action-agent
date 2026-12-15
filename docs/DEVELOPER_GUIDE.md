@@ -609,6 +609,12 @@ All are environment variables of the API process (the worker reads none of them)
 | `AGENT_WRITES_SWITCH_FILE` | empty | A file holding `true` or `false` (a mounted ConfigMap key), read on every confirmation. Both this and `AGENT_WRITES_ENABLED` must allow writes. Missing, unreadable or holding anything else: writes are off |
 | `AGENT_AUDIT_LOG` | `false` | `true`: one `a2a_audit` log event per request and per task decision |
 
+A process that is still given a removed setting of the signed-token
+scheme (`AGENT_AUTH_MODE` other than `api_key`, `AGENT_JWT_PUBLIC_KEYS[_FILE]`,
+`AGENT_APPROVAL_PUBLIC_KEYS[_FILE]`) does not start: a deployment that relied on
+signatures must not quietly run on API keys alone. `AGENT_ALLOW_UNSIGNED_APPROVALS`
+is ignored (a bare confirmation is what every confirmation is now).
+
 A control that is turned on but cannot work stops the process at start-up
 instead of running open or refusing every request: a lockout
 (`AGENT_AUTH_MAX_FAILURES` above 0) whose window or lockout length is not a

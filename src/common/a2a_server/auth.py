@@ -300,6 +300,13 @@ class Authenticator:
 
     def __init__(self, settings: Settings | None = None, audit: AuditLog | None = None):
         settings = settings or get_settings()
+        removed = settings.removed_security_settings
+        if removed:
+            raise KeyConfigError(
+                f"{', '.join(removed)} {'is' if len(removed) == 1 else 'are'} no longer supported: this agent accepts "
+                "API keys only (AGENT_API_KEYS or AGENT_API_KEYS_FILE) and a confirmation needs no signature; "
+                "remove the setting"
+            )
         self.audit = audit or AuditLog(False)
         self.api_keys = ApiKeys(settings)
         # The development key is printed in this repository. It is tolerated only on a process
