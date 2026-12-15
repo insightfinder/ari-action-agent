@@ -8883,3 +8883,7 @@ API key only; key pairs removed (2026-12-15):
   gate_cancelled, gate_replay, double_approve all passed (8/8, claude-haiku-5-5). Not verified: the fullstack
   integration run, writes_switch (no switch ConfigMap on test), mcp-service against the new image (it sends a bare
   confirmation already, since test never had signing on).
+- Deployed on test 2026-12-15 via test-fluxcd 64a7b22d: HelmRelease ari-k8s v169, chart oncallari 0.3.26, image
+  2612151320-test; API env has no signing variables; public agent card lists only apiKeyAuth; no key gives 401.
+  Live: auth, scale, gate_wrong_id, gate_replay, double_approve passed (5/5). The test-branch image with the
+  removed-settings refusal was not built yet at that time.
