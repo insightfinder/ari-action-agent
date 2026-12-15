@@ -8101,9 +8101,30 @@ system will also use. Everything that could be fixed was fixed.
   field, so the contract version stays the same.
 - Seen once and not reproduced: real_probe_config got a 500 from the API server's service proxy on GET /tasks. The
   agent's API logged 200 for every request of that task, so it was the proxy hop. real_autoscalers missed e2e-hpa
-  once on haiku-5-5, then passed 3/3.
+  once on haiku-5-5, then passed 3/3; the full run below found the cause.
 - Verified: unit suite 4104 passed (Python 3.12), with new tests for the pod rows, the usage in them and their limit,
   the rollout-status override and the wording gate. Live on test, worker image 2612151611-test (origin/test plus
   these files, hand-built, tag in UTC), claude-haiku-5-5: read_rollout_status 4/4, real_instance_health 2/2,
   real_autoscalers 3/3, real_probe_config, health_statefulset and health passed. On the previous image 2612151549-test
   (the pod rows alone), all health_*, real_*, quiet_* scenarios passed, except the three listed above.
+
+Full e2e on worker 2612151611-test, claude-haiku-5-5 (2026-12-16, night): 210 scenarios, 206 passed, 3 failed, 1
+skipped (writes_switch: no switch ConfigMap on test). All three were fixed:
+- delete_by_label: refused with "which kind of object to delete is not stated". The prompt says "ConfigMaps"; the
+  model wrote the kind as "ConfigMap", and the delete's check that the kind is written in the request matched whole
+  words only. `_stated_word` in actions/delete_resource.py now also accepts the word's plural (s or es).
+- flux_helmrelease_suspend_resume: the resume's planner answer was a stray tool-call tag
+  (`<parameter__rationale>placeholder</parameter__rationale>`), not JSON, so the fallback steps (find_workload,
+  check_health) ran and nothing was proposed. common/: `AgentMeta.planner_retries` (default 0, so oncall is
+  unchanged) asks the model again that many times before the fallback; each retry logs
+  `planner_output_unusable_retrying` with the raw answer. The k8s kind sets 1. docs/ARCHITECTURE.md documents it.
+  Unit-tested only: the stray answer did not come back in the reruns.
+- real_autoscalers: the prompt asked for KEDA ScaledObjects and HPAs in one request. query_resources lists one kind
+  per request (multi-kind requests are split by the coordinator), so the answer held e2e-hpa only when the model
+  picked HPAs. The check was wrong, not the agent: the prompt is now two, real_autoscalers (ScaledObjects, must name
+  e2e-keda) and real_hpas (must name e2e-hpa).
+- Verified: unit suite 4108 passed (Python 3.12); tests/test_k8s_live_script.py 682 passed. Live on test, worker
+  image 2612151923-test (local test plus these files, hand-built, tag in UTC): delete_by_label 3/3,
+  flux_helmrelease_suspend_resume 2/2, real_autoscalers 3/3 and real_hpas 3/3 with the split prompts.
+- Fixtures after the runs: e2e-bulk-1..3 present, e2e-hr not suspended, data-e2e-disk-0 Bound at 2Gi (grown by the
+  expand scenarios), no ResourceQuota.

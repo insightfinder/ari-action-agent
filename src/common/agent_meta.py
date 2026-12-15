@@ -76,6 +76,9 @@ class AgentMeta:
     # capability: it could only plan a step that does not exist here, and the
     # guarantee should not hang on the image remembering SKILLS_ENABLED=false.
     planner_skills: bool = True
+    # How many more times planner.py asks the model when its answer is not a plan, before the fallback steps run.
+    # 0 keeps a kind on the fallback at the first unusable answer.
+    planner_retries: int = 0
     prompt_redacted_fields: tuple[str, ...] = ()
     # What the response step's prompt gets of the step results, when that is not all of them: a function from the
     # results (after `prompt_redacted_fields`) to a copy that fits a prompt. None: the results as they are.
