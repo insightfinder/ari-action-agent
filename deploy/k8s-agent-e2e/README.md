@@ -212,7 +212,11 @@ no cluster can reach. What they change meanwhile:
   `requests.storage` 1Mi) makes the first attempt's growth of
   `data-e2e-disk-0` fail at the API; in the 10 s before the retry the quota is
   deleted and kubectl grows the PVC to the approved 2Gi. The retry must refuse
-  (done by someone else) and the size stay owned by kubectl.
+  (done by someone else) and the size stay owned by kubectl. The scenario
+  watches the worker's log as a stream and, when `ARI_BASE_URL` is a kubectl
+  proxy, deletes the quota and grows the PVC through it (field manager
+  `kubectl-patch`): each kubectl call fetches an EKS token first and takes
+  seconds, which missed the 10 s window.
   `worker_restart` and `late_delete_pod_retry` are the other side: the agent's
   own write, then a retry that reports it done (`worker_restart` also requires
   `applied.field_manager` `ari-k8s-agent`).

@@ -8949,3 +8949,56 @@ Follow-up fixes (2026-12-15, same day):
   e2e-readers" proposed set_subject 3/3 (cancelled); live scenarios ambiguous, health, health_default_namespace,
   health_missing, real_namespace_overview, real_find_namespace, scale, rolebinding_subject: 8/8 PASS.
 - Not verified: the full e2e matrix on the new image; mcp-service chat path for these wordings.
+
+
+Full e2e on the Jenkins image (2026-12-15, evening):
+- Images 2612151045-test (Jenkins build of the test branch at dcadf2d), worker and API, on test, fixtures deleted and
+  re-applied fresh first. Full run, --allow-writes --allow-cluster-scope, through kubectl proxy, LLM_MODEL
+  claude-haiku-5-5 (the local scripts/.env; stg's coordinator uses claude-haiku-4-5): 210 scenarios, 205 passed,
+  2 skipped (writes_switch: no switch ConfigMap on test; resume_after_restart: ARI_API_SERVICE was not set, and it
+  passed twice when run with it), 3 failed.
+- read_rollout_status and real_instance_health failed 4/4 and 6/6 on claude-haiku-5-5 and passed 3/3 each on
+  claude-haiku-4-5, so the cause is the model. read_rollout_status: haiku-5-5 often asks for a `wait` read with
+  for=rollout, which the agent runs exactly like rollout-status, but the scenario counts only a read whose verb is
+  rollout-status. real_instance_health: the health report of StatefulSet e2e-sts lists no names of healthy pods, and
+  haiku-5-5's answer says the pod details were not established instead of naming e2e-sts-0.
+  Both were fixed later the same night, for claude-haiku-5-5, which the coordinator will move to (next entry).
+- retry_done_by_someone_else was fixed in the script. It needs the quota's delete and kubectl's growth to land
+  inside the 10 s before the agent's retry. It took 15 s and 18 s today because it polled the worker log (three
+  kubectl calls per poll) and then used two more kubectl calls; each kubectl call on EKS fetches a token first and
+  takes seconds. Now the worker's log is read as a live stream (`kubectl logs -f`, one stream per pod, starting a
+  minute back so a line written while it connects is not missed). The quota's delete and the growth go through the
+  verified kubectl proxy when ARI_BASE_URL is one, with field manager kubectl-patch; plain kubectl is the fallback.
+  The note now gives both times. Verified live, image 2612151045-test, claude-haiku-4-5: 3/3 passed (growth
+  3.2 to 5.6 s after the approval, against the retry at about 11 s). One earlier attempt with the stream but still
+  kubectl for the writes passed 2/3: one growth came 11.3 s after the approval, the retry wrote first, and the agent
+  owned the size. tests/test_k8s_live_script.py: 679 passed. deploy/k8s-agent-e2e/README.md updated.
+- Fixtures after the runs: data-e2e-disk-0 Bound at 1Gi, no e2e-retry-quota, no e2e-late-owner. The planted failing
+  pods are in their usual states.
+
+Fixes for claude-haiku-5-5 (2026-12-16, night): the user switched the e2e model back to claude-haiku-5-5, which the
+system will also use. Everything that could be fixed was fixed.
+- read_rollout_status: on haiku-5-5 the read planner mostly read the Deployment with get and describe, with no
+  rollout read; once it wrote a `wait` for=rollout. Agent: `policy.asks_rollout_status` matches "rollout status",
+  "status of the rollout" and "has the rollout ... finished/complete/stuck". When it matches and the model wrote no
+  rollout read, read_resources puts a rollout-status read first, for the workload one of the model's reads names (a
+  Deployment, StatefulSet or DaemonSet), else for the workload find_workload resolved. It works like the top
+  override. Of the live script's prompts and paraphrases, only rollout_status matches. Script: a wait read with
+  for=rollout counts as a rollout-status read (the agent runs rollout-status as that same wait). The check also
+  requires the result to be the rollout of e2e-plain.
+- real_instance_health: the health report had no row for a healthy pod, so a question about the pods themselves
+  ("list any pods with this name, their status, restart counts") could not be answered from it. haiku-5-5 said so
+  instead of naming e2e-sts-0. health_report now has `pods`: one row per pod of the scope, healthy ones included,
+  unhealthy first. Each row has namespace, name, phase, ready ("1/1"), restarts summed over containers, node,
+  deleting when true, and usage per container when metrics-server reports it. Up to 50 rows (30 for the cluster);
+  `pods_omitted` counts the rest. The respond guidance says to answer pod questions from these rows, and the prompt
+  view writes them one compact line per pod. docs/K8S_AGENT_INTERFACE.md 4.3 documents the field. This only adds a
+  field, so the contract version stays the same.
+- Seen once and not reproduced: real_probe_config got a 500 from the API server's service proxy on GET /tasks. The
+  agent's API logged 200 for every request of that task, so it was the proxy hop. real_autoscalers missed e2e-hpa
+  once on haiku-5-5, then passed 3/3.
+- Verified: unit suite 4104 passed (Python 3.12), with new tests for the pod rows, the usage in them and their limit,
+  the rollout-status override and the wording gate. Live on test, worker image 2612151611-test (origin/test plus
+  these files, hand-built, tag in UTC), claude-haiku-5-5: read_rollout_status 4/4, real_instance_health 2/2,
+  real_autoscalers 3/3, real_probe_config, health_statefulset and health passed. On the previous image 2612151549-test
+  (the pod rows alone), all health_*, real_*, quiet_* scenarios passed, except the three listed above.

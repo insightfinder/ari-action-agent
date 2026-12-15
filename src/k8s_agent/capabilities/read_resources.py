@@ -95,6 +95,31 @@ def _top_read(prompt: str, default_ns: str | None) -> dict:
     return read
 
 
+_ROLLOUT_KINDS = frozenset({"deployment", "deployments", "deploy", "statefulset", "statefulsets", "sts", "daemonset", "daemonsets", "ds"})
+
+
+def _verb(read: dict) -> str:
+    return str(read.get("verb") or "").strip().lower().replace("_", "-").replace(" ", "-")
+
+
+def _is_rollout_status(read: dict) -> bool:
+    return _verb(read) == "rollout-status" or (_verb(read) == "wait" and str(read.get("for") or "").strip().lower() == "rollout")
+
+
+def _rollout_status_read(wanted: list[dict], resolved: dict) -> dict | None:
+    """A rollout-status read of the workload the model's own reads name (the first Deployment, StatefulSet or
+    DaemonSet one of them names), else of the workload find_workload resolved; None when neither names one."""
+    for read in wanted:
+        kind = str(read.get("kind") or "").strip()
+        if kind.lower().split(".")[0] in _ROLLOUT_KINDS and read.get("name"):
+            return {"verb": "rollout-status", "kind": kind, "namespace": read.get("namespace"), "name": read["name"]}
+    if resolved.get("name") and resolved.get("scope") in ("deployment", "workload"):
+        kind = resolved.get("kind") or "Deployment"
+        if kind.lower() in _ROLLOUT_KINDS:
+            return {"verb": "rollout-status", "kind": kind, "namespace": resolved.get("namespace"), "name": resolved["name"]}
+    return None
+
+
 @scrubbed_errors
 async def run(ctx: StepContext) -> dict:
     default_ns = ctx.params.get("namespace") or options(ctx).get("namespace")
@@ -143,6 +168,11 @@ async def run(ctx: StepContext) -> dict:
     if policy.asks_top(ctx.prompt) and not any(str(r.get("verb") or "").strip().lower() == "top" for r in wanted):
         # kubectl's top is the metrics read, whatever the model chose instead (a list of the pods, for one).
         wanted = [_top_read(ctx.prompt, default_ns)]
+    if policy.asks_rollout_status(ctx.prompt) and not any(_is_rollout_status(r) for r in wanted):
+        # kubectl's rollout status, whatever the model chose instead (a get or a describe of the Deployment).
+        rollout = _rollout_status_read(wanted, resolved)
+        if rollout:
+            wanted = [rollout, *wanted][:MAX_READS]
     if not wanted:
         return refusal(
             "The request does not name something to read from the cluster. Nothing was read. Ask again naming the "

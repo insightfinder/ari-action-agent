@@ -277,6 +277,21 @@ def asks_explain(prompt: str) -> bool:
     return _asks(_EXPLAIN_WORDS, prompt)
 
 
+# "show the rollout status of deployment X", "kubectl rollout status deploy/X", "has the rollout of X finished": kubectl's
+# rollout status (a bounded wait for the rollout), which a get or a describe of the object only approximates.
+_ROLLOUT_STATUS_WORDS = (
+    re.compile(
+        r"(?i)(?P<verb>\brollout[\s_-]+status\b|\bstatus\s+of\s+(?:the\s+|its\s+)?rollout\b"
+        r"|\b(?:has|is)\s+(?:the\s+|its\s+)?rollout\b(?=[^.?!\n]{0,40}\b(?:finished|complete|completed|done|progressing|stuck)\b))"
+    ),
+)
+
+
+def asks_rollout_status(prompt: str) -> bool:
+    """Does the request ask for kubectl's rollout status of a workload?"""
+    return _asks(_ROLLOUT_STATUS_WORDS, prompt)
+
+
 def asks_top(prompt: str) -> bool:
     """Does the request ask for kubectl's top (the pods or nodes that use the most CPU or memory, from metrics)?"""
     # Not `reported`: "show the top pods" is a request, though "the" stands before "top".

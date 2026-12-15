@@ -148,7 +148,7 @@ def prompt_view(results):
 
 
 # Keys whose long lists of records go to the response model one compact line per record, and how long "long" is.
-_COMPACT_KEYS = frozenset({"rows", "findings", "warning_events", "settled_events", "items", "events", "objects", "revisions", "resources"})
+_COMPACT_KEYS = frozenset({"rows", "pods", "findings", "warning_events", "settled_events", "items", "events", "objects", "revisions", "resources"})
 _COMPACT_FROM = 4
 
 

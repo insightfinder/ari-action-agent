@@ -26,6 +26,33 @@ STARTING_GRACE_SECONDS = 600
 _SCHEDULING_NAMESPACES = 5
 _LOG_TAILS = 5
 _RESOURCES_LIMIT = 20
+# One row per pod of the scope (unhealthy first, then by name): what a question about the pods themselves is answered
+# from, healthy ones included.
+_POD_ROWS_LIMIT = {"deployment": 50, "workload": 50, "node": 50, "namespace": 50, "cluster": 30}
+
+
+def _pod_rows(pods: list[dict], usage: dict, unhealthy: set, limit: int) -> tuple[list[dict], int]:
+    """Each pod's name, phase, ready containers, restarts, node and (when metrics-server reports it) usage per
+    container, unhealthy pods first; and how many rows the limit left out."""
+    rows = []
+    for p in pods:
+        containers = p.get("containers") or []
+        key = f"{p.get('namespace')}/{p.get('name')}"
+        row = {
+            "namespace": p.get("namespace"),
+            "name": p.get("name"),
+            "phase": p.get("phase"),
+            "ready": f"{sum(1 for c in containers if c.get('ready'))}/{len(containers)}",
+            "restarts": sum(int(c.get("restart_count") or 0) for c in containers),
+            "node": p.get("node_name"),
+        }
+        if p.get("deleting"):
+            row["deleting"] = True
+        if usage.get(key):
+            row["usage"] = usage[key]
+        rows.append(row)
+    rows.sort(key=lambda r: ((r["namespace"], r["name"]) not in unhealthy, r["namespace"] or "", r["name"] or ""))
+    return rows[:limit], max(0, len(rows) - limit)
 
 
 def _event_groups(events: list[dict]) -> list[dict]:
@@ -450,6 +477,7 @@ async def run(ctx: StepContext) -> dict:
     # A missing pod proves it is gone only when every pod of the scope was listed.
     pod_index = None if incomplete else {(p.get("namespace"), p.get("name")): p for p in pods}
     ongoing, settled = _digest(groups, pod_index, nodes)
+    pod_rows, pods_omitted = _pod_rows(pods, usage, unhealthy_pods, _POD_ROWS_LIMIT[scope])
     report = {
         "scope": {
             "type": scope,
@@ -469,6 +497,8 @@ async def run(ctx: StepContext) -> dict:
         },
         "findings": bounded,
         "findings_omitted": omitted,
+        "pods": pod_rows,
+        "pods_omitted": pods_omitted,
         "warning_events": ongoing[:_EVENTS_LIMIT],
         # Warning events the cluster shows are over (the pod is gone or started, the node is gone): not current
         # problems, kept so a reader can see what happened.
