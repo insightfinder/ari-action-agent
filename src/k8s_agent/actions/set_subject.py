@@ -32,7 +32,7 @@ _SUBJECT_WORDS = (
 _ADD_WORDS = (
     re.compile(
         rf"(?i)(?P<verb>\bkubectl\s+set\s+subject\b|\bset\s+(?:the\s+)?subjects?\b"
-        rf"|\b(?:add|grant|bind)\b(?=[^.\n]{{0,80}}\b(?:to|in|on)\s+(?:the\s+)?{_BINDING}))"
+        rf"|\b(?:add|grant|bind)\b(?=[^.\n]{{0,80}}\b(?:to|in|on|as\s+(?:an?\s+)?(?:new\s+)?subjects?\s+(?:of|for))\s+(?:the\s+)?{_BINDING}))"
     ),
 )
 _REMOVE_WORDS = (

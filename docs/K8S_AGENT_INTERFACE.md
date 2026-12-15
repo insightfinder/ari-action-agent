@@ -7,7 +7,7 @@ integrate:
 
 - [K8S_CAPABILITY_MATRIX.md](K8S_CAPABILITY_MATRIX.md): every kubectl command and how the agent covers it.
 - [DEVELOPER_GUIDE.md section 11](DEVELOPER_GUIDE.md#11-entry-security-api-keys-the-writes-switch-the-audit-log):
-  the operator's settings for authentication, approvals, the writes switch and the audit log (environment variables,
+  the operator's settings for API keys, the writes switch, the lockout and the audit log (environment variables,
   start-up checks, deployment notes).
 
 Field names, status values and texts quoted in this document are the ones the code produces. Where an example is
@@ -183,8 +183,6 @@ The config data part:
 | `options.pipeline_budget_seconds` | number | 3000 | The longest one run (one message) may take, counted from its start. |
 | `confirm_pending_action` | object | none | Only on a confirmation: `{"id": <pending_action.id>}` ([section 2.7](#27-proposals-pause-confirm-decline)). |
 | `trace` | object | none | Optional: the agent sends OpenTelemetry spans of the run as children of `trace.traceparent` (W3C) into the caller's InsightFinder trace project. Fields: `traceparent`, `trace_project`, `trace_system`, `trace_admin_user`, `trace_admin_user_license`, `session_id?`, `username?`. Without `trace_project`, `trace_admin_user` or `trace_admin_user_license`, or when the deployment has no trace server, the run is not traced; tracing never fails a request. |
-
-`verified_approval` is a reserved key: the agent removes it from every incoming config.
 
 ### 2.4 Task lifecycle and states
 
@@ -362,7 +360,11 @@ failed before writing; with both attempts a confirmation can take about 1,900 s,
 - A message without `confirm_pending_action` sent on a paused task starts another run on that task, with the task's
   earlier messages as history. When that run ends COMPLETED or FAILED, the task is closed and its earlier proposal can
   no longer be confirmed. A plain "approve" is such a message: it confirms nothing. The status message of that run is
-  the model's reply and need not say that the proposal was closed; the task state says it.
+  the model's reply and need not say that the proposal was closed (seen on test: "Nothing was approved, because there
+  was nothing to approve"); the task state says it.
+- When that run pauses on a new proposal instead, the task holds both `pending_action` artifacts and either one can be
+  confirmed by its own `id`. Confirming one runs its change and ends the task, so the other can no longer be confirmed
+  (a confirmation of it is 400 `UNSUPPORTED_OPERATION`, as on any ended task).
 - Confirmations are not deduplicated by any request id. While a confirmed change runs, the task is
   `TASK_STATE_WORKING`; a message sent to it then is answered only when the run ends if it reaches the API process
   running it ([section 2.7](#27-proposals-pause-confirm-decline)). After a lost response, `GET /tasks/{id}` shows at once whether
@@ -395,7 +397,8 @@ confirmation is not an HTTP error: the call succeeds and the task is returned (`
 
 Every call authenticates with an API key in `x-api-key`. There are no key pairs: no signed request tokens and no signed
 approvals. A confirmation is `confirm_pending_action {"id": <pending_action.id>}`, sent with the same API key. This
-agent's API does not start with the development API key or with no API key. The settings themselves (names, defaults,
+agent's API does not start with the development API key, with no API key, or while a removed signing setting
+(`AGENT_AUTH_MODE`, `AGENT_JWT_*`, `AGENT_APPROVAL_*`) is still set. The settings themselves (names, defaults,
 start-up checks) are in DEVELOPER_GUIDE section 11.
 
 **Whoever holds an API key can both propose and confirm.** The agent cannot tell whether a person approved a
@@ -407,8 +410,8 @@ approved:
   (`decision: "approve"`): that is an approval the model gave.
 - Keep the API key in the service that talks to the agent, never in a prompt, a log or a model's context.
 
-The agent card's `securitySchemes` has one scheme, `apiKeyAuth` (header `x-api-key`), and `capabilities.extensions` is
-empty. The writes switch and the lockout show only when they refuse.
+The agent card's `securitySchemes` has one scheme, `apiKeyAuth` (header `x-api-key`), and the card has no
+`capabilities.extensions` (the field is absent). The writes switch and the lockout show only when they refuse.
 
 ### 3.1 API keys and key ids
 
@@ -430,7 +433,8 @@ empty. The writes switch and the lockout show only when they refuse.
 - The confirmation is recorded in the task's `metadata` under `approval_consumed:<pending_action_id>`
   (`{pending_action_id, consumed_at}`) before the change starts. If that record cannot be written within 5 s, the
   confirmation is refused and the task ends `TASK_STATE_FAILED`. Two confirmations of the same pending action that
-  arrive at the same moment: the first counts, the second is refused as already confirmed.
+  reach the same API process at the same moment: the first counts, the second is refused as already confirmed. Across
+  several API replicas this is not guaranteed (the claim is held per process).
 - Only a valid confirmation is recorded. A refused one records nothing and leaves the proposal confirmable.
 - With a persistent task store the record survives an API restart: after a restart, a second confirmation of the same
   pending action does not run the change again.
@@ -472,10 +476,10 @@ longer holds.
 | Text | Meaning | What still works |
 |---|---|---|
 | "Changes are disabled on this agent by its operator, so this confirmation was refused and nothing was changed. Reading and proposing still work." | The writes switch is off. | The same proposal, once the operator turns writes back on. |
-| "Could not find a pending action with id '`<id>`' to confirm in this conversation — it may be stale, already handled, or this isn't the right conversation; nothing was changed." | No artifact of this task has that `id` (also a malformed `confirm_pending_action`). | A confirmation that names the task's `pending_action.id` on that task. |
+| "Could not find a pending action with id '`<id>`' to confirm in this conversation — it may be stale, already handled, or this isn't the right conversation; nothing was changed." | No artifact of this task has that `id` (also a `confirm_pending_action` whose `id` is missing, empty or not a string; the text then shows the id as `''`; an empty object, `null`, `""` or `false` is no confirmation at all: the message is a new run on the task, [section 2.10](#210-follow-ups-and-paused-tasks)). | A confirmation that names the task's `pending_action.id` on that task. |
 | "This confirmation was refused and nothing was changed: it could not be recorded as used. Ask again and a fresh proposal is made." | The single-use record could not be written within 5 s. The task ends `TASK_STATE_FAILED`. | Only a fresh proposal (a new request). |
 | "This confirmation was recorded as used, but the change it confirmed was never started, so nothing was changed. Ask again and a fresh proposal is made." | The confirmation was valid and recorded, but the API process stopped before starting its run ([section 3.2](#32-single-use)). The task ends `TASK_STATE_FAILED`. | Only a fresh proposal (a new request). |
-| "This confirmation was refused and nothing was changed: this pending action has already been confirmed once." | This pending action was confirmed before: the task paused again on a later proposal, or two confirmations of it arrived at the same moment. | The task's later proposal, by its own `id`; otherwise nothing on this proposal: it ran (or is running). Read the task for its result. |
+| "This confirmation was refused and nothing was changed: this pending action has already been confirmed once." | Two confirmations of this pending action reached the same API process at the same moment; this is the second. | Nothing on this proposal: it ran (or is running) under the first confirmation. Read the task for its result. |
 
 **Refusals of the apply step** (after the checks above passed): the task ends FAILED and its status message is written
 by the agent's model from the step's reason, so its wording varies. The reasons are listed in
@@ -508,7 +512,10 @@ A model plans each request into steps of these capabilities; code then corrects 
 Code guarantees: only these capabilities run; `find_workload` always comes before `check_health` and `propose_change`;
 `apply_approved_change` cannot be planned (a planned one refuses). A request can produce several artifacts (a health
 check and a proposal, for example). Wording that helps routing: name the kind, the object and the namespace as they
-appear in the cluster, and the exact value of any change.
+appear in the cluster, and the exact value of any change. Typed actions are chosen from the words of the request: a
+request reworded away from them can be planned as generic operations or refused (seen on test: "set the storage
+request of PVC x" became a generic patch where "grow the disk of PVC x" is `expand_pvc`; "an ephemeral debug container"
+became a generic patch where "debug pod x" is `debug`).
 
 The text is the whole request: there is no field that names a capability, a read or an action. The plan is a model's
 reading of the text, so the same text can be planned differently from one request to the next, and any request can
@@ -1673,7 +1680,7 @@ agent acts on none of them itself beyond what this document describes.
 | `ownership` | who renders the object: `{"class": "helm" \| "kustomization" \| "unowned", ...}` with the Flux object (`flux_helmrelease` or the Kustomization) |
 | `drift_notice` | one sentence on how long a direct change lasts given the owner ([section 7.6](#76-drift_notice-and-persistence)) |
 | `persistence` | where the change lives in Git ([section 7.6](#76-drift_notice-and-persistence)) |
-| `sealed_action`, `action_digest` | on a worker with a sealing key: the planned action's own values, the snapshot, the target and `created_at`, sealed under the proposal id ([section 6.6](#66-sealing-opaque-fields)). Opaque; keep them as received |
+| `sealed_action`, `action_digest` | on a worker with a sealing key: the planned action's own values, the snapshot, the target and `created_at`, sealed under the proposal id ([section 6.6](#66-sealing-opaque-fields)). Opaque. A caller need not store, show or send them: a confirmation names only the `id`, and the agent opens its own stored copy |
 
 ### 6.3 operations_display
 
@@ -1764,7 +1771,7 @@ Typical values for typed actions: `scale` of a Deployment `["patch:Deployment/sc
 
 Sealed proposals carry `sealed_operations` (`v1.<hex>`: the exact operations, the snapshot, the targets, `created_at` and the
 action's own check, encrypted with AES-256-GCM under the worker's sealing key and bound to the proposal id) and
-`operations_digest` (64 hex characters). Only the worker can read them. A caller keeps them byte for byte as received. A confirmation does not send them: the agent applies its own
+`operations_digest` (64 hex characters). Only the worker can read them. A caller need not keep them. A confirmation does not send them: the agent applies its own
 stored copy, and refuses one whose seal is missing, altered or another proposal's, whose shown `targets` or `created_at`
 differ from the sealed ones, or whose sealed operations use a verb the action never sends. A change of the worker's
 sealing key makes proposals waiting for approval unconfirmable (refused at apply time).
@@ -2253,7 +2260,8 @@ same change asked as "create configmap feature-flags in namespace shop with beta
 }}]}
 ```
 
-Approve as in 10.2 (the digest covers `sealed_operations` and `operations_digest` as received). The result:
+Approve as in 10.2, naming this proposal's `id`. The confirmation carries only the id; the agent applies the copy it
+stored, sealed operations included. The result:
 
 ```json
 {"name": "action_result", "parts": [{"data": {
@@ -2276,21 +2284,21 @@ Approve as in 10.2 (the digest covers `sealed_operations` and `operations_digest
 
 ### 10.4 A refused confirmation
 
-The same pending action is confirmed a second time, after its change already ran and the task paused again on a later
-proposal. The confirmation is sent as in 10.2, with `return_immediately`. The call succeeds and answers
+A confirmation names an `id` that no artifact of the paused task has (a typo, or a proposal of another task). The
+confirmation is sent as in 10.2, with `return_immediately`. The call succeeds and answers
 `TASK_STATE_SUBMITTED`, as every confirmation does. The next read of the task (`GET /tasks/{id}`):
 
 ```json
 {
   "id": "7d2c...",
   "status": {"state": "TASK_STATE_INPUT_REQUIRED",
-             "message": {"role": "ROLE_AGENT", "parts": [{"text": "This confirmation was refused and nothing was changed: this pending action has already been confirmed once. The proposal is unchanged and still waiting for approval."}]}},
-  "artifacts": [{"name": "pending_action", "...": "..."}, {"name": "action_result", "...": "..."}, {"name": "pending_action", "...": "..."}]
+             "message": {"role": "ROLE_AGENT", "parts": [{"text": "Could not find a pending action with id 'pa-0000' to confirm in this conversation — it may be stale, already handled, or this isn't the right conversation; nothing was changed. The proposal is unchanged and still waiting for approval."}]}},
+  "artifacts": [{"name": "pending_action", "...": "..."}]
 }
 ```
 
-No new `action_result` is published and nothing changed. The task is still paused on its later proposal, which is
-confirmed by its own `id`. Nothing was recorded as used.
+No `action_result` is published and nothing changed. The task is still paused on its proposal, which a confirmation
+with its own `id` still confirms. Nothing was recorded as used.
 
 ## 11. Limits
 
@@ -2339,6 +2347,7 @@ was built against and refuse to run, or warn, on a version it does not know. Thi
 | New artifact `resources` (full objects, logs, non-resource reads). | [4.5](#45-read_resources-full-reads) |
 | `action_result`: new `status` values `applied_unverified`, `partially_applied`, `job_failed`, `job_missing`, `node_gone`, `drain_incomplete`, `reconcile_failed`, `not_handled`, `no_ready_condition`, `suspended`, `object_missing`; sealed results have `operations[]` with a per-operation `outcome` and `applied` as counts ([7.3](#73-sealed-result-fields)), and `deployment` is null on sealed results. | [7](#7-results-action_result) |
 | A directly applied typed action's `risk_tier` includes the GitOps or Helm owner's `medium` risk, as for every other risk: a scale of a Helm-rendered Deployment is `medium`, not `low`. | [6.4](#64-risk_tier-risks-and-reversible) |
+| Access is API keys only (`x-api-key`). No signed request tokens (`Authorization: Bearer` is not accepted) and no signed approvals: a confirmation is `confirm_pending_action {"id"}`, used once; an `approval_token` in it is ignored. `action_result` has no `approval` field, artifacts have no `metadata.digest`, and the card has no `bearerAuth` scheme and no signed-approvals extension. Builds of 0.2.0 on test before 2026-12-15 had these; they were never released past test. | [2.2](#22-headers), [3](#3-authentication-and-confirmation) |
 
 **Reading a status a caller does not know.** Every `action_result.status`, known or not, means the change was or may
 have been sent to the API server, wholly or in part ([section 7.4](#74-status-values)); a confirmed change refused before
@@ -2346,4 +2355,4 @@ anything was sent ends the task `TASK_STATE_FAILED` instead. So an unknown statu
 possibly sent); outcome: <status>", with the status message as the words for people. It is not safe to report it as
 "not applied". Future versions add statuses on the same rule.
 
-**0.1.0**: the contract before 0.2.0 (Deployment changes, `expand_pvc` and `set_startup_probe`; bare confirmations).
+**0.1.0**: the contract before 0.2.0 (Deployment changes, `expand_pvc` and `set_startup_probe`; confirmations by id, as now).

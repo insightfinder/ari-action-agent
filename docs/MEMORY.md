@@ -8887,3 +8887,65 @@ API key only; key pairs removed (2026-12-15):
   2612151320-test; API env has no signing variables; public agent card lists only apiKeyAuth; no key gives 401.
   Live: auth, scale, gate_wrong_id, gate_replay, double_approve passed (5/5). The test-branch image with the
   removed-settings refusal was not built yet at that time.
+
+
+## 2026-12-15 - Interface doc review and a third doc-only caller: mcp-service integration on API keys only (II-25901)
+
+**Doc review.** An independent review of docs/K8S_AGENT_INTERFACE.md against the code after the API-key-only change
+found leftovers, all checked against the code and fixed: example 10.3 still said a digest covered the sealed fields; the
+reserved `verified_approval` key (nothing strips it any more); callers were told to keep sealed fields byte for byte
+(a confirmation sends only the id); section 12 did not record that 0.2.0 dropped signed requests and approvals (row
+added; version stays 0.2.0, it never left test); the same-moment duplicate guarantee holds per API process only;
+malformed confirmations (an empty object or null is no confirmation; a non-string id shows as ''); the card has no
+`capabilities.extensions` field (absent, not empty); the API also refuses to start with a removed signing setting; the
+DEVELOPER_GUIDE link text. Stale comments fixed in k8s_agent/meta.py and tools/sealing.py.
+
+**Old mcp-service companion branch deleted.** II-25901-k8s-agent-signed-requests-and-approvals (local only, never
+pushed, uncommitted changes for request JWTs and signed approvals) was deleted at the user's request. New companion
+branch II-25901-k8s-agent-integration from mcp-service origin/main f266ecc, uncommitted, for integration tests only.
+
+**Doc-only caller, full matrix.** A fresh session that read only the interface doc updated mcp-service (A2A client
+proposal display and 0.2.0 statuses, refused-confirmation handling in on-call resume, agent card version check that
+only warns, arik8s.yaml capability description and timeouts; mcp-service policy unchanged) and ran 162 live scenarios
+on test with that image swapped in (mcp-service image *-k8sint, 06:38-07:07 UTC, then restored to 2612072333-test and
+HelmRelease insightfinder resumed): chat through mcp-service (every read, 58 proposals; namespaced ones approved on
+ari-k8s-e2e fixtures and restored, cluster-scoped ones declined), the on-call path, and direct calls (auth/HTTP errors,
+every confirmation path). 144 PASS, 8 FAIL, 10 SKIP (writes switch, lockout, key rotation, push notifications, per-caller
+scope, real uncordon/CSR proposals, forced timeouts). No secret canary appeared in any reply. mcp-service unit tests:
+765 passed, 13 failed, the same 13 failing on origin/main.
+
+Doc fixes from its findings: confirming one of two proposals on a task ends the task, so the other can no longer be
+confirmed (2.10; the review's earlier "each stays confirmable" sentence was wrong live); the "already confirmed once"
+refusal is reachable only by two confirmations racing in one API process (3.5); example 10.4 now shows a wrong-id
+refusal (verified live 2026-12-11) instead of an unreachable case; a plain "approve" reply can say there was nothing to
+approve (2.10); 4.1 says reworded requests can lose the typed action (live examples).
+
+**Known gaps (agent behaviour, not fixed here):**
+- 4.2 candidates: "Scale the web deployment in namespace ari-k8s-e2e to 2 replicas" did not refuse with candidates
+  e2e-web / e2e-web-gateway as documented; directly the model targeted a Deployment "web" (dry run 404), through chat
+  the agent said no Deployment "web" exists. Either the singling-out check does not run when the model picks a name
+  absent from the cluster, or the doc example is wrong; not investigated.
+- set_subject: "Add the user e2e-alice as a subject of rolebinding e2e-readers" was refused ("does not ask for a
+  subject to be added"); "Add the user e2e-alice to rolebinding e2e-readers" worked.
+- create_rolebinding refused a subject written as "ari-k8s-e2e:e2e-int-sa" (kubectl form; plain wording passed).
+- For mcp-service's team (their policy, not changed): arik8s.yaml still says it never changes a ScaledObject or HPA
+  and refuses set_autoscaler_bounds; the on-call deny list does not cover the new 0.2.0 actions.
+Evidence: scenario matrix and raw replies in the session scratchpad (integration/matrix.md), not kept in the repo.
+Not verified: the doc edits of this entry were not re-run live by a caller.
+
+Follow-up fixes (2026-12-15, same day):
+- find_workload: when the model names a workload the cluster lacks ("web"), the workloads the request's words fit
+  become candidates (one fit is the match); a namespace the request names is not read as part of a name; a
+  Deployment named like that namespace is dropped from the candidates (also when the model picked it); and when the
+  model settles on the namespace or nothing, a word written beside a workload kind ("the web deployment") that fits
+  several workloads gives those as candidates. kube_operations refuses with the candidates an operation that names a
+  workload by part of a candidate's name.
+- set_subject: "add X as a subject of rolebinding Y" counts as an add.
+- Verified: each new unit test fails without its fix; full suite on 3.12: 4094 passed, 3 skipped. Live on test with
+  worker image 2612151635-test (set by kubectl set image on ari-k8s-worker; test-fluxcd still pins 2612151320-test):
+  "Scale the web deployment in namespace ari-k8s-e2e to 2 replicas" refused with candidates e2e-web and
+  e2e-web-gateway 4/4 (before: 1/4 on the previous image, the others guessed "web" or gave no candidates); "the web
+  deployment" without a namespace refused with candidates 3/3; "Add the user e2e-alice as a subject of rolebinding
+  e2e-readers" proposed set_subject 3/3 (cancelled); live scenarios ambiguous, health, health_default_namespace,
+  health_missing, real_namespace_overview, real_find_namespace, scale, rolebinding_subject: 8/8 PASS.
+- Not verified: the full e2e matrix on the new image; mcp-service chat path for these wordings.

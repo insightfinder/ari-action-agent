@@ -222,6 +222,25 @@ def _guessed(prompt: str, targets: list, candidates: list) -> bool:
     return False
 
 
+def _partial(operations: list, candidates: list) -> bool:
+    """Whether an operation that is not a create names a workload by part of a candidate's name ("web" for e2e-web and
+    e2e-web-gateway): the request did not say which one, so no guess is written out."""
+    for op in operations:
+        if not isinstance(op, dict) or op.get("verb") == "create":
+            continue
+        name = str(op.get("name") or "").lower()
+        if not name:
+            continue
+        for label in candidates:
+            where, _, _ = str(label).partition(" (")
+            namespace, _, candidate = where.rpartition("/")
+            if op.get("namespace") and namespace and op.get("namespace") != namespace:
+                continue
+            if name != candidate.lower() and re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", candidate.lower()):
+                return True
+    return False
+
+
 def _nothing(candidates: list) -> dict:
     if candidates:
         return refusal("Which workload to change is not clear; candidates: " + ", ".join(str(c) for c in candidates), candidates=candidates)
@@ -351,6 +370,8 @@ def dry_run_notes(checked: dict, why_skipped: str) -> list[str]:
 async def propose(ctx: StepContext, target: dict, candidates: list) -> dict:
     asked = await _ask(ctx, target, candidates)
     if not asked:
+        return _nothing(candidates)
+    if candidates and _partial(asked, candidates):
         return _nothing(candidates)
     if not sealing.available():
         return sealing_missing(" The typed changes (scale, resources, restart, ...) do not need it.")

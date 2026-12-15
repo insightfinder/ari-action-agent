@@ -187,6 +187,34 @@ async def test_find_workload_discards_a_deployment_that_does_not_exist(cluster):
 
 
 @pytest.mark.asyncio
+async def test_find_workload_a_name_the_cluster_lacks_gives_the_workloads_the_words_fit(cluster):
+    cluster.objects["Deployment"] += [fx.deployment("e2e-api", namespace="shop"), fx.deployment("e2e-api-gateway", namespace="shop")]
+    prompt = "Scale the api deployment in namespace shop to 2 replicas"
+    llm = ScriptedLLM('RESOLUTION_JSON: {"scope": "deployment", "namespace": "shop", "name": "api", "quote": "api deployment", "confident": true}')
+    result = await find_workload.run(_ctx("find_workload", prompt, llm=llm))
+    assert result["resolution"] is None and result["candidates"] == ["shop/e2e-api", "shop/e2e-api-gateway"]
+    # The namespace the request names, quoted with the words, is not read as a workload named like it, nor is a
+    # Deployment named like that namespace a candidate, whether the model is sure of it or not.
+    cluster.objects["Deployment"] += [fx.deployment("shop", namespace="shop")]
+    # The model settles on the namespace: the word beside "deployment" still gives the candidates.
+    llm = ScriptedLLM('RESOLUTION_JSON: {"scope": "namespace", "namespace": "shop", "name": null, "confident": true}')
+    result = await find_workload.run(_ctx("find_workload", prompt, llm=llm))
+    assert result["resolution"]["scope"] == "namespace" and result["candidates"] == ["shop/e2e-api", "shop/e2e-api-gateway"]
+    for sure in ("true", "false"):
+        llm = ScriptedLLM('RESOLUTION_JSON: {"scope": "deployment", "namespace": "shop", "name": "shop", "quote": "api deployment", "confident": ' + sure + '}')
+        result = await find_workload.run(_ctx("find_workload", prompt, llm=llm))
+        assert result["candidates"] == ["shop/e2e-api", "shop/e2e-api-gateway"], (sure, result)
+    llm = ScriptedLLM('RESOLUTION_JSON: {"scope": "deployment", "namespace": "shop", "name": "api", "quote": "the api deployment in namespace shop", "confident": true}')
+    result = await find_workload.run(_ctx("find_workload", prompt, llm=llm))
+    assert result["resolution"] is None and result["candidates"] == ["shop/e2e-api", "shop/e2e-api-gateway"]
+    # One workload the words fit is the match, singled out by the request.
+    llm = ScriptedLLM('RESOLUTION_JSON: {"scope": "deployment", "namespace": "shop", "name": "gateway", "quote": null, "confident": true}')
+    result = await find_workload.run(_ctx("find_workload", "Scale the api gateway in namespace shop to 2 replicas", llm=llm))
+    assert result["resolution"] == {"scope": "deployment", "namespace": "shop", "name": "e2e-api-gateway"}
+    assert result["unique_in_request"] is True
+
+
+@pytest.mark.asyncio
 async def test_find_workload_cluster_scope(cluster):
     llm = ScriptedLLM('RESOLUTION_JSON: {"scope": "cluster"}')
     result = await find_workload.run(_ctx("find_workload", "is the cluster healthy?", llm=llm))

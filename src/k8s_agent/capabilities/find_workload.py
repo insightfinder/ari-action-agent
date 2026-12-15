@@ -92,12 +92,12 @@ _FILLER = frozenset(
 )
 
 
-def quote_fits(quote, prompt: str, workloads: list[dict]) -> list[dict] | None:
+def quote_fits(quote, prompt: str, workloads: list[dict], ignore: set | frozenset = frozenset()) -> list[dict] | None:
     """The workloads the words the model quoted from the request fit: every word of the quote, filler aside, is part
     of the workload's name or namespace. None when the quote is not in the request or has no word of its own."""
     if not isinstance(quote, str) or not quote.strip() or quote.strip().lower() not in prompt.lower():
         return None
-    words = [w for w in re.findall(r"[a-z0-9][a-z0-9-]*", quote.lower()) if w not in _FILLER]
+    words = [w for w in re.findall(r"[a-z0-9][a-z0-9-]*", quote.lower()) if w not in _FILLER and w not in ignore]
     if not words:
         return None
     # A word that is a workload's whole name names that workload ("e2e-slowstart", not also "e2e-slowstart-liveness").
@@ -108,6 +108,35 @@ def quote_fits(quote, prompt: str, workloads: list[dict]) -> list[dict] | None:
         w for w in workloads
         if all(x in (w.get("name") or "").lower() or x in (w.get("namespace") or "").lower() for x in words)
     ]
+
+
+def _fitting(quote, name, prompt: str, workloads: list[dict], namespaces: set, default_ns: str | None) -> list[dict]:
+    """The workloads a name the model gave, which the cluster does not have, could stand for: those the words it quoted
+    (else that name, when the request says it) fit, in the namespace the request names, if any."""
+    # A namespace the request names as such is where to look, not part of the workload's name.
+    stated = _stated_namespaces(prompt, namespaces)
+    fitting = quote_fits(quote, prompt, workloads, stated)
+    if fitting is None:
+        fitting = quote_fits(name, prompt, workloads, stated)
+    if not fitting:
+        return []
+    return _prefer_namespace([w for w in fitting if not stated or w["namespace"] in stated], prompt, default_ns)
+
+
+_KIND_WORD = r"(?:deployment|statefulset|daemonset|cronjob)s?"
+_BESIDE_KIND = re.compile(rf"(?i)\b([a-z0-9][a-z0-9-]*)\s+{_KIND_WORD}\b|\b{_KIND_WORD}\s+([a-z0-9][a-z0-9-]*)\b")
+
+
+def _kind_word_fits(prompt: str, workloads: list[dict], namespaces: set, default_ns: str | None) -> list[dict]:
+    """The workloads a word written beside a workload kind ("the web deployment", "deployment web") fits, when no
+    workload has that word as its whole name."""
+    hits: list[dict] = []
+    for m in _BESIDE_KIND.finditer(prompt):
+        word = (m.group(1) or m.group(2) or "").lower()
+        if not word or word in _FILLER or any(w["name"].lower() == word for w in workloads):
+            continue
+        hits += [w for w in _fitting(word, None, prompt, workloads, namespaces, default_ns) if w not in hits]
+    return hits
 
 
 def _only_as_namespace(prompt: str, name: str, namespaces: set) -> bool:
@@ -497,6 +526,17 @@ async def run(ctx: StepContext) -> dict:
     kind = parsed.get("kind") if parsed.get("kind") in ("StatefulSet", "DaemonSet", "CronJob") and scope == "workload" else "Deployment"
     chosen = by_label.get(_label({"kind": kind, "namespace": namespace, "name": name})) if namespace and name else None
     candidates = [c for c in parsed.get("candidates") or [] if isinstance(c, str) and c in by_label]
+    quote = parsed.get("quote")
+    if scope in ("deployment", "workload") and chosen is None and isinstance(name, str) and name.strip():
+        # The model named a workload the cluster does not have ("web" beside e2e-web and e2e-web-gateway): the
+        # workloads the request's words fit are what it could mean. One is the match; several are candidates.
+        guess = _fitting(quote, name, ctx.prompt, workloads, namespaces, default_ns)
+        if len(guess) == 1:
+            chosen = guess[0]
+            if quote_fits(quote, ctx.prompt, workloads) is None:
+                quote = name
+        elif guess and not candidates:
+            candidates = [_label(w) for w in guess]
 
     resolution = None
     if scope in ("deployment", "workload") and chosen and parsed.get("confident", True):
@@ -507,6 +547,18 @@ async def run(ctx: StepContext) -> dict:
         resolution = {"scope": "cluster", "namespace": None, "name": None}
     elif scope in ("deployment", "workload") and chosen:
         candidates = candidates or [_label(chosen)]
+    # A workload named like the namespace the request names only as a namespace is not what it could mean ("the web
+    # deployment in namespace shop" beside a Deployment shop): the workloads the request's words fit are.
+    if candidates and any(_only_as_namespace(ctx.prompt, by_label[c]["name"], namespaces) for c in candidates):
+        candidates = [c for c in candidates if not _only_as_namespace(ctx.prompt, by_label[c]["name"], namespaces)] or [
+            _label(w) for w in _fitting(quote, None, ctx.prompt, workloads, namespaces, default_ns)
+        ]
+    # The model settled on no workload, but the request names one by a word that fits several ("the web deployment"
+    # beside e2e-web and e2e-web-gateway): those are the candidates, so a change is not guessed.
+    if not candidates and (resolution is None or resolution.get("scope") in ("namespace", "cluster")):
+        guess = _kind_word_fits(ctx.prompt, workloads, namespaces, default_ns)
+        if len(guess) > 1:
+            candidates = [_label(w) for w in guess]
     if node and ((resolution is None and not candidates) or (resolution or {}).get("scope") == "cluster"):
         # No workload found: the node the request names is what it is about ("check node ip-10-1-21-112").
         return _node_resolution(node, "no workload matched; the node's name appears verbatim in the request")
@@ -522,8 +574,10 @@ async def run(ctx: StepContext) -> dict:
     # The model picked a workload named like a namespace the request names as such ("pod x in namespace shop" and a
     # Deployment shop): the request is about that namespace, not about that workload.
     namespace_named = bool(resolution and chosen and _only_as_namespace(ctx.prompt, chosen["name"], namespaces))
+    if namespace_named and not candidates:
+        candidates = [_label(w) for w in _fitting(quote, None, ctx.prompt, workloads, namespaces, default_ns) if w is not chosen]
     if resolution and resolution.get("name") and not namespace_named:
-        fitting = quote_fits(parsed.get("quote"), ctx.prompt, workloads)
+        fitting = quote_fits(quote, ctx.prompt, workloads)
         if fitting is not None:
             stated = _stated_namespaces(ctx.prompt, namespaces)
             fitting = [w for w in fitting if not stated or w["namespace"] in stated]
