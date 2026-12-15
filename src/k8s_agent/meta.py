@@ -237,6 +237,9 @@ confirmation path that bypasses planning; a planned one refuses to run.
     confirm_capability=_MUTATING,
     # No run_skill here, and skill scripts have no place on a worker with cluster-wide patch rights.
     planner_skills=False,
+    # A model answer that is not a plan (seen live: a stray tool-call tag instead of JSON) is asked again once: the
+    # fallback steps read health, which never answers a change request.
+    planner_retries=1,
     # Ciphertext and its digest: of no use to the response model, and not its to repeat.
     prompt_redacted_fields=("sealed_operations", "operations_digest", "sealed_action", "action_digest"),
     # A proposal shows its operations whole, up to hundreds of kilobytes; the response model gets a bounded copy.

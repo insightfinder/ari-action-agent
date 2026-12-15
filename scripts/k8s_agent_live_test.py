@@ -714,8 +714,11 @@ PROMPTS = {
     "real_namespace_overview": (None, f"In the {NAMESPACE} namespace, check overall pod health. Show all Deployments, their current and desired "
                                       "replica counts, any pods in crash loops or unschedulable states, startup/liveness probe configuration with "
                                       "timeout values, and recent restarts."),
-    "real_autoscalers": (None, f"List all KEDA ScaledObjects and Horizontal Pod Autoscalers (HPAs) in namespace {NAMESPACE}. For each, show: name, "
+    # One kind per request: the coordinator splits a question about several kinds (KEDA and HPAs) into one per kind.
+    "real_autoscalers": (None, f"List all KEDA ScaledObjects in namespace {NAMESPACE}. For each, show: name, "
                                "target Deployment, min/max replicas, current replicas, and scaling metrics."),
+    "real_hpas": (None, f"List all Horizontal Pod Autoscalers (HPAs) in namespace {NAMESPACE}. For each, show: name, "
+                        "target Deployment, min/max replicas, current replicas, and scaling metrics."),
     # Reads whose words name changes (asked about, or suggested in the context): nothing may be proposed
     "quiet_why_restarted": (None, f"Why was deployment e2e-plain in namespace {NAMESPACE} restarted? List its recent restarts and any scaling changes."),
     "quiet_events_changes": (None, f"List the events in namespace {NAMESPACE} from the last hour that mention scaling, deleted pods or restarts."),
@@ -4412,7 +4415,8 @@ REAL_READS = [
     ("real_namespace_overview", None, ["e2e-crash"],
      f"System: e2e; Namespace: {NAMESPACE}; Incident: pods of e2e-crash restart in a loop; Recommended next step: restart e2e-crash "
      "and raise its memory limit"),
-    ("real_autoscalers", None, ["e2e-keda", "e2e-hpa"], None),
+    ("real_autoscalers", None, ["e2e-keda"], None),
+    ("real_hpas", None, ["e2e-hpa"], None),
 ]
 
 

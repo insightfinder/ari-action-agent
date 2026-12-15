@@ -56,7 +56,8 @@ _WORKLOAD_POD_OWNERS = ("ReplicaSet", "StatefulSet", "DaemonSet")
 
 
 def _stated_word(word: str, prompt: str) -> bool:
-    return re.search(rf"(?i)(?<![\w.-]){re.escape(word)}(?![\w-])", prompt or "") is not None
+    """`word` is written in the prompt, as it is or as its plural: a model that reads "ConfigMaps" can write ConfigMap."""
+    return re.search(rf"(?i)(?<![\w.-]){re.escape(word)}(?:e?s)?(?![\w-])", prompt or "") is not None
 
 
 def _ref(kind: str, obj: dict) -> str:

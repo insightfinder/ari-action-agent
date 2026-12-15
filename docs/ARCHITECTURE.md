@@ -149,6 +149,8 @@ whatever it actually is). In the order you'd naturally hit them:
   - `planner_description`, `planner_domain_guidance`,
     `planner_fallback_steps` — steer the shared planner
     (`common/planner.py`) without it knowing anything about this kind.
+    `planner_retries` (default 0) asks the model again that many times
+    when its answer is not a plan, before the fallback steps run.
   - `respond_domain_note` — one clause slotted into the shared `respond`
     capability's system prompt.
   - `artifacts` — `{"artifact_name": "capability.result_key"}` — which

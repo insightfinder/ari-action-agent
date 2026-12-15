@@ -57,10 +57,13 @@ async def create_plan(prompt: str, config: dict, history: list[dict] | None = No
         request["available_skills"] = available
     user_prompt = json.dumps(request)
 
-    raw = await complete(config["llm"], system_prompt, user_prompt)
-    plan = _parse(raw)
-    if plan is not None:
-        return plan
+    for attempt in range(1 + getattr(meta, "planner_retries", 0)):
+        if attempt:
+            logger.warning("planner_output_unusable_retrying", attempt=attempt, raw=raw[:4000])
+        raw = await complete(config["llm"], system_prompt, user_prompt)
+        plan = _parse(raw)
+        if plan is not None:
+            return plan
 
     # Fall back to this agent kind's own default pipeline rather than
     # failing the request outright — an unusable planner response

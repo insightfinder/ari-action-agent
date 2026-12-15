@@ -357,6 +357,12 @@ async def test_a_selector_delete_names_each_object_and_a_large_one_is_a_collecti
 
 
 @pytest.mark.asyncio
+async def test_a_kind_written_in_the_plural_is_stated_when_the_model_gives_its_singular(cluster):
+    pa, _ = await _pending("delete all ConfigMaps labelled app=x in namespace shop", "delete", kind="ConfigMap", label_selector="app=x", namespace="shop")
+    assert [t["name"] for t in pa["targets"]] == ["flags-1", "flags-2"] and pa["verbs"] == ["delete"]
+
+
+@pytest.mark.asyncio
 async def test_propagation_and_grace_period_come_from_the_request_in_the_body(cluster):
     prompt = "delete configmap app-config in namespace shop with propagation orphan and a grace period of 5 seconds"
     pa, _ = await _pending(prompt, "delete", kind="configmap", names=["app-config"], namespace="shop", propagation="Orphan",

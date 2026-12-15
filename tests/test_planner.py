@@ -101,6 +101,31 @@ class TestTheFallback:
         assert len(fake.logger().warning.call_args[1]["raw"]) == 4000
 
     @pytest.mark.asyncio
+    async def test_a_kind_with_a_retry_asks_again_before_the_fallback(self, fake, monkeypatch):
+        planner.get_agent_meta().planner_retries = 1
+        answers = AsyncMock(side_effect=["<parameter__rationale>\nplaceholder\n</parameter__rationale>", '{"steps": [{"capability": "propose_action"}]}'])
+        monkeypatch.setattr(planner, "complete", answers)
+        plan = await planner.create_plan("do the thing", {"llm": {"provider": "openai"}})
+        assert [s.capability for s in plan.steps] == ["propose_action"] and answers.await_count == 2
+        assert fake.logger().warning.call_args[0][0] == "planner_output_unusable_retrying"
+
+    @pytest.mark.asyncio
+    async def test_a_kind_with_a_retry_falls_back_when_the_second_answer_is_unusable_too(self, fake, monkeypatch):
+        planner.get_agent_meta().planner_retries = 1
+        answers = AsyncMock(side_effect=["nope", "still nope"])
+        monkeypatch.setattr(planner, "complete", answers)
+        plan = await planner.create_plan("do the thing", {"llm": {"provider": "openai"}})
+        assert [s.capability for s in plan.steps] == ["resolve_target"] and answers.await_count == 2
+        assert "still nope" in fake.logger().warning.call_args[1]["raw"]
+
+    @pytest.mark.asyncio
+    async def test_a_kind_without_a_retry_asks_once(self, fake, monkeypatch):
+        answers = AsyncMock(return_value="nope")
+        monkeypatch.setattr(planner, "complete", answers)
+        await planner.create_plan("do the thing", {"llm": {"provider": "openai"}})
+        assert answers.await_count == 1
+
+    @pytest.mark.asyncio
     async def test_the_rationale_says_the_plan_is_not_the_models(self, fake):
         plan = await fake.call("nope")
         assert "default pipeline" in plan.rationale
