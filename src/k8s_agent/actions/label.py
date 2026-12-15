@@ -21,7 +21,9 @@ _REMOVE_WORDS = re.compile(r"(?i)\b(?:remove|delete|drop|unset|clear|take\s+off|
 _LABEL_WORDS = (
     re.compile(
         r"(?i)(?P<verb>\bkubectl\s+label\b|(?:^|[.;,!?]\s*|\b(?:please|can\s+you|could\s+you|to|and|then)\s+)(?:re|un)?label\b"
-        r"|\b(?:add|set|put|apply|attach|remove|delete|drop|change|update|overwrite)\s+(?:the\s+|a\s+|an\s+|its\s+)?labels?\b)"
+        r"|\b(?:add|set|put|apply|attach|remove|delete|drop|change|update|overwrite)\s+(?:the\s+|a\s+|an\s+|its\s+)?labels?\b"
+        # "tag deployment web with the label team=a"
+        r"|\btag\b(?=[^\n]{0,80}\bwith\s+(?:the\s+|a\s+)?labels?\b))"
     ),
     re.compile(r"(?P<verb>(?:打|加|添加|增加|设置|修改|删除|去掉|移除)(?:一个|个)?标签)"),
 )

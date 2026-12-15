@@ -502,8 +502,11 @@ async def normalize(kube, raw, index: int, earlier: list[dict]) -> dict:
     if verb == "deletecollection":
         name = None
     elif verb == "create" and not subresource:
-        # A kind served for create only (a TokenReview, a SubjectAccessReview) is answered, not stored: it has no name.
-        if not name and not body_meta.get("generateName") and not (checked and set(kind.verbs) == {"create"}):
+        # A kind served for create only (a TokenReview, a SubjectAccessReview) is answered, not stored: it has no name,
+        # and a name the model gives one is dropped.
+        if checked and set(kind.verbs) == {"create"}:
+            name = None
+        elif not name and not body_meta.get("generateName"):
             no("a created object needs metadata.name (or metadata.generateName)")
     elif not isinstance(name, str) or not name:
         no(f"{verb} needs the object's name")
@@ -528,6 +531,10 @@ async def normalize(kube, raw, index: int, earlier: list[dict]) -> dict:
                 raise ValueError(f"{verb} needs a body (the object)")
             if not subresource:
                 body = _own_object(kind, body, namespace, name)
+                if verb == "create" and checked and set(kind.verbs) == {"create"}:
+                    body["metadata"].pop("name", None)
+            if verb == "create" and kind.group == "authorization.k8s.io" and kind.name.endswith("SubjectAccessReview"):
+                body = _access_review_body(kind.name, body, namespace)
         elif verb == "patch":
             patch_type = patch_type or "merge"
             if patch_type not in PATCH_TYPES:
@@ -626,6 +633,30 @@ async def normalize(kube, raw, index: int, earlier: list[dict]) -> dict:
 
 
 _COPY_FIELDS = ("verb", "kind", "apiVersion", "namespace", "name", "container", "direction", "path", "content", "options")
+
+
+# What a SubjectAccessReview's spec.resourceAttributes / spec.nonResourceAttributes hold. A model writes them
+# straight into spec ("spec": {"resource": "pods", "verb": "list", "user": "alice"}; claude-haiku-4-5 every time on
+# test, 2026-12-14), which the API server refuses with a 422 only once the review is approved and sent.
+_RESOURCE_ATTRIBUTES = ("namespace", "verb", "group", "version", "resource", "subresource", "name", "fieldSelector", "labelSelector")
+_NON_RESOURCE_ATTRIBUTES = ("path", "verb")
+
+
+def _access_review_body(kind: str, body: dict, namespace: str | None) -> dict:
+    """`body` with the attributes a model wrote straight into spec moved to where the API server reads them."""
+    spec = body.get("spec")
+    if not isinstance(spec, dict) or "resourceAttributes" in spec or "nonResourceAttributes" in spec:
+        return body
+    if any(k in spec for k in _RESOURCE_ATTRIBUTES) or "path" in spec:
+        attributes, keys = ("nonResourceAttributes", _NON_RESOURCE_ATTRIBUTES) if "path" in spec else ("resourceAttributes", _RESOURCE_ATTRIBUTES)
+        # Each attribute is a string (the selectors are objects); "group": [] beside them is the user's groups, not an
+        # API group, and is left where it is.
+        moved = {k: spec[k] for k in keys if isinstance(spec.get(k), dict if k.endswith("Selector") else str)}
+        spec = {**{k: v for k, v in spec.items() if k not in moved}, attributes: moved}
+        if attributes == "resourceAttributes" and kind == "LocalSubjectAccessReview" and namespace:
+            moved.setdefault("namespace", namespace)
+        body = {**body, "spec": spec}
+    return body
 
 
 def _copy_as_exec(raw: dict) -> tuple[dict, dict]:

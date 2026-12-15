@@ -210,10 +210,22 @@ async def test_a_request_that_asks_for_a_delete_reaches_the_typed_spec(cluster):
     "remove label app from pod checkout-1 in namespace shop",
     "remove env var FOO from deployment web",
     "remove the taint dedicated from node node-a",
+    "Remove the dedicated taint from node node-a.",
+    "remove the team label from deployment web in namespace shop",
     "remove user alice from rolebinding viewers in shop",
 ])
 def test_a_removal_inside_an_object_is_not_a_delete(prompt):
     assert "delete" not in [s.name for s in request_level.offered(prompt)]
+
+
+@pytest.mark.parametrize("prompt", [
+    "delete the pods with label app=web in namespace shop",
+    "delete all configmaps labelled team=old in namespace shop",
+    "remove node node-a from the cluster",
+    "delete the configmap taint-settings in namespace shop",
+])
+def test_a_delete_that_mentions_a_label_or_a_node_is_still_a_delete(prompt):
+    assert "delete" in [s.name for s in request_level.offered(prompt)]
 
 
 @pytest.mark.parametrize("prompt", [

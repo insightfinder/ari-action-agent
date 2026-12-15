@@ -22,7 +22,7 @@ _REMOVE_WORD = r"(?:\b(?:remove|delete|drop|untaint|clear|take\s+off|lift)\b|删
 _TAINT_WORDS = (
     re.compile(
         r"(?i)(?P<verb>\bkubectl\s+taint\b|(?:^|[.;,!?]\s*|\b(?:please|can\s+you|could\s+you|to|and|then)\s+)(?:un)?taint\b"
-        r"|\b(?:add|set|put|apply|remove|delete|drop|change|update|clear|lift)\s+(?:the\s+|a\s+|an?\s+|its\s+)?taints?\b)"
+        r"|\b(?:add|set|put|apply|remove|delete|drop|change|update|clear|lift)\s+(?:the\s+|a\s+|an?\s+|its\s+)?(?:[\w./:=-]+\s+){0,2}taints?\b)"
     ),
     re.compile(r"(?P<verb>(?:加|添加|增加|设置|修改|删除|去掉|移除)(?:一个|个)?污点|打污点)"),
 )

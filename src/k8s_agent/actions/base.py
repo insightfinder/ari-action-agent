@@ -12,6 +12,7 @@ them; it shares the registry (so a confirmed proposal's `action` is looked up in
 planning hooks below.
 """
 
+import re
 from dataclasses import dataclass
 
 from ..tools import governance
@@ -110,6 +111,9 @@ class ActionSpec:
 
     # Said when `accepts` is False and there is no fallback: the request does not itself ask for this change.
     not_asked: str = ""
+    # Words that state more than this action sets (a startup probe's timeoutSeconds): a request they match is
+    # written out the generic way instead, so no stated value is dropped.
+    beyond: re.Pattern | None = None
 
     # Guardrail metadata, the same fields a generic proposal carries: the API verbs the change sends and
     # whether another change can put back what it did (a patch can; a delete, an eviction or a run that started

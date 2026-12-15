@@ -798,8 +798,8 @@ shows up in the other artifacts (`health_report.scope`, `pending_action.target`,
   `e2e-web-gateway` is refused with `refusal.candidates` listing both, whatever the model would pick; "scale the web
   gateway" goes on for `e2e-web-gateway`. A generic proposal that would act on one of the candidates (or a pod of one)
   the request does not name verbatim is refused the same way. A workload the model picks that only shares its name with
-  a namespace the request names as a namespace ("port-forward to pod x in namespace shop" with a Deployment `shop`) is
-  not the target: the change is planned as one about that namespace (generic path). A health check or a read may still
+  a namespace the request names only as a namespace ("port-forward to pod x in namespace shop" with a Deployment `shop`,
+  also when a context section names it again as "Namespace: shop") is not the target: the change is planned as one about that namespace (generic path). A health check or a read may still
   use the model's match.
 - Optional param: `namespace` (the planner fills it from the request). `options.namespace` is the default.
 
@@ -936,7 +936,8 @@ Ask: "show the yaml of deployment checkout in namespace shop", "show secret db-c
 container app, previous run", "describe pod web-1 in shop", "explain spec.replicas of a Deployment", "wait until the
 rollout of checkout finishes", "what would this patch change", "top pods in shop by memory", "rollout history of
 checkout", "are you allowed to delete pods in shop", "does this cluster support in-place pod resize". Read-only, no approval. A
-request names at most 5 reads. A request for kubectl's top ("top pods ...", "top 5 nodes ...", "kubectl top ...") is
+request names at most 5 reads. A request for kubectl's top ("top pods ...", "top 5 nodes ...", "kubectl top ...", "which nodes are using the most
+memory", "the busiest nodes") is
 always answered here with a `top` read (pods or nodes, the namespace it names, `sortBy` from "cpu" or "memory"), not
 as a `query_resources` table, whatever the planner or the model would choose.
 
@@ -1193,7 +1194,9 @@ the live object when the write is built and is never carried in the proposal (an
 the proposal has `copy_check_from` (`livenessProbe`) and `check_digest` (a keyed fingerprint), and a check that changed
 since the proposal is not copied. A container with no liveness probe is refused (nothing restarts it while it starts,
 so a startup probe gives it no more time); the refusal points to a generic operation for a probe the request spells
-out. Fields: `container`, `failure_threshold`, `period_seconds`, `copy_check_from`, `check_digest`, `timeout_seconds`;
+out. A request that also states initialDelaySeconds, timeoutSeconds or successThreshold ("set the startup probe of
+container app to initialDelaySeconds 0, timeoutSeconds 10, periodSeconds 10, failureThreshold 30") is not this action:
+it is written out as generic operations, so every stated value is set. Fields: `container`, `failure_threshold`, `period_seconds`, `copy_check_from`, `check_digest`, `timeout_seconds`;
 `before`/`after` `{"startupProbe": "<text>"}`. Risks: less time than the container gets today, or more than 3600 s
 (`high`); a time beyond the Deployment's progressDeadlineSeconds (`medium`). Tier `medium` (`high` under Recreate).
 Liveness and readiness probes are changed with a generic operation.
@@ -1287,7 +1290,9 @@ Other CronJob changes (schedule, concurrencyPolicy, ...) are `kube_operations` p
 
 `target.namespace` is null. Each write is bound to the node's uid (a node replaced under the same name is refused).
 
-- **`cordon` / `uncordon`**: `spec.unschedulable`. Fields: `node`, `node_uid`, `unschedulable`. Cordon `medium`, `critical` when no
+- **`cordon` / `uncordon`**: asked as "cordon node x", "mark node x unschedulable" (dots inside a node name such as
+  `ip-10-1-20-84.us-west-1.compute.internal` do not end the sentence) or "stop scheduling on node x"; uncordon as
+  "uncordon", "mark node x schedulable", "allow scheduling on". `spec.unschedulable`. Fields: `node`, `node_uid`, `unschedulable`. Cordon `medium`, `critical` when no
   other ready node takes new pods; uncordon of a node carrying a going-away taint (Cluster Autoscaler, a termination
   handler, Karpenter) `high`. Statuses: `succeeded` (held), `reverted`, `node_gone`, `verification_unavailable`.
 - **`drain`**: cordon, then evict the node's pods through the Eviction API (with each pod's uid as a precondition), by
@@ -1388,15 +1393,15 @@ resolved. Otherwise, each action whose words appear in the request is offered (n
 
 | Action | Words that offer it (examples) |
 |---|---|
-| `label` | `kubectl label pod web-1 tier=web`, "label node node-a pool=batch", "add the label team=a to ...", "remove label app from ..." |
+| `label` | `kubectl label pod web-1 tier=web`, "label node node-a pool=batch", "add the label team=a to ...", "tag deployment web with the label team=a", "remove label app from ..." |
 | `annotate` | `kubectl annotate ...`, "annotate deployment web owner=team-a", "add/remove the annotation ..." |
-| `taint` | `kubectl taint nodes node-a dedicated=gpu:NoSchedule`, "taint node node-a ...", "remove the taint ... from ..." |
-| `set_env` | `kubectl set env deploy/web LOG_LEVEL=debug`, "set env DB_URL from secret db key url on ...", "remove env var FOO from ...", "copy the value of secret S key K into env NAME of ..." ("set env" alone, with no NAME=value, NAME-, Secret or ConfigMap, is not one) |
+| `taint` | `kubectl taint nodes node-a dedicated=gpu:NoSchedule`, "taint node node-a ...", "remove the taint ... from ...", "remove the dedicated taint from node node-a", "add the taint dedicated=gpu:NoSchedule to ..." |
+| `set_env` | `kubectl set env deploy/web LOG_LEVEL=debug`, "set env DB_URL from secret db key url on ...", "remove env var FOO from ...", "copy the value of secret S key K into env NAME of ...", "set the environment variable LOG_LEVEL to debug on ...", "set LOG_LEVEL to debug on ..." (an upper-case name with an underscore) ("set env" alone, with no NAME=value, NAME-, Secret or ConfigMap, is not one) |
 | `set_service_account` | `kubectl set serviceaccount deploy/web reader`, "change the service account of ..." |
 | `set_selector` | `kubectl set selector service web app=web`, "set the selector of service web to app=web" |
 | `set_subject` | `kubectl set subject rolebinding viewers --user=alice`, "add user alice to rolebinding viewers in shop", "remove group devs from clusterrolebinding admins" |
-| `autoscale` | `kubectl autoscale deployment web --min=2 --max=10 --cpu-percent=70`, "add an HPA to web with max 5" |
-| `expose` | `kubectl expose deployment web --port=80 --target-port=8080`, "create a service for deployment web" |
+| `autoscale` | `kubectl autoscale deployment web --min=2 --max=10 --cpu-percent=70`, "add an HPA to web with max 5", "put an HPA on deployment web: min 1, max 3" |
+| `expose` | `kubectl expose deployment web --port=80 --target-port=8080`, "create a service for deployment web", "make deployment web reachable inside the cluster as the service web-svc on port 80" |
 | `run` | `kubectl run tmp -n shop --image=busybox:1.36 -- sleep 3600`, "run a pod named tmp with image busybox:1.36" (an image must be named) |
 | `debug` | `kubectl debug pod web-1 -it --image=busybox:1.36 --target=app`, "debug node node-a with image busybox:1.36", `kubectl debug pod web-1 --copy-to=web-1-debug`, "add an ephemeral container to pod ..." |
 | `scale` | "scale replicaset solo to 2 in namespace shop", `--replicas=2` |
@@ -1455,7 +1460,8 @@ What each decides, and what its check after the write reads:
   (another generation) is drift.
 - **`set_service_account`**: an account that does not exist is `high` (no new pod can start until it does). The pods roll.
   Refused on a paused Deployment or under `OnDelete`, as `set_env` ("... would not roll out a ServiceAccount change.").
-- **`set_selector`** (a Service only): the pods matched before and after are in `before`/`after`. None after (`high`), none of
+- **`set_selector`** (a Service only; when the request writes "service" and not the kind the model gave, the Service of that
+  name is the target): the pods matched before and after are in `before`/`after`. None after (`high`), none of
   the same pods (`high`), a Service that had no selector (`high`), otherwise `medium`. Check: a ready endpoint in its
   EndpointSlices (`verification.check.ready_endpoints`); none when the check ends is `applied_unverified`.
 - **`set_subject`**: adding grants the subjects what the role allows (`high`, the risk "It grants ... everything <role>
@@ -1479,8 +1485,8 @@ What each decides, and what its check after the write reads:
   autoscaler of ...: 'cpu 80%' is about another field."). Check: the HPA's `AbleToScale` and `ScalingActive` conditions
   (`verification.check.conditions`); `succeeded` when both are True, `applied_unverified` otherwise.
 - **`expose`**: the selector is the workload's `matchLabels` (refused with `matchExpressions`), a pod's labels or a Service's
-  selector; ports from the request, else every container port. Type ClusterIP unless written; LoadBalancer and NodePort
-  `high`. Refused: a Service of that name exists, no port, ports that are not a list of objects, a port the request gives as the target port or the reverse
+  selector; ports from the request, else every container port. Type ClusterIP unless written (ClusterIP need not be
+  written; LoadBalancer and NodePort must be); LoadBalancer and NodePort `high`. Refused: a Service of that name exists, no port, ports that are not a list of objects, a port the request gives as the target port or the reverse
   ("The request gives 8080 as the target port, not the Service's port."). Check: a ready endpoint, as `set_selector`.
 - **`run`**: labelled `run=<name>`, restart policy `Always` unless written. A bare pod is `medium`; an image without a fixed tag
   is noted. `reversible` false (the pod runs its command; deleting it does not undo what it did). Refused: a pod of that
@@ -1542,7 +1548,8 @@ verb ("delete", "remove", "destroy", "purge"), "create" or "generate" followed b
 token", or "approve" / "deny" next to "csr" / "certificate signing request" / "certificate". A negated or reported verb
 does not count, and neither does taking a part out of a named object ("remove container sidecar from deployment
 checkout", "delete the volume data from statefulset db": "from <kind> <name>"; "from namespace shop", "from the cluster" and
-"from node x" still say where the object to delete is). The model is then asked once which matching action it is; "none" sends it the generic way. A request
+"from node x" still say where the object to delete is), nor taking a named label, annotation or taint off an object
+("remove the dedicated taint from node node-a" is a `taint`). The model is then asked once which matching action it is; "none" sends it the generic way. A request
 for several changes at once goes the generic way. A pod a Deployment, StatefulSet or DaemonSet owns is planned as
 `delete_pod`; "create job --from=cronjob/X" is `create_job_from_cronjob`.
 
@@ -1733,7 +1740,10 @@ written anyway. The worker needs its sealing key; without it a generic proposal 
 
 The review kinds (SubjectAccessReview, LocalSubjectAccessReview, SelfSubjectAccessReview, SelfSubjectRulesReview,
 SelfSubjectReview, TokenReview) are created without a name (`{"verb": "create", "kind": <review kind>, "body": {"spec":
-...}}`); the answer is in `result.status`. A TokenReview takes its token by `$secretRef`.
+...}}`; a name the model writes is dropped); the answer is in `result.status`. A TokenReview takes its token by `$secretRef`.
+A SubjectAccessReview-kind spec whose attributes were written straight into `spec` (`{"resource": "pods", "verb": "list",
+"user": "alice"}`) has its string attributes moved into `resourceAttributes` (into `nonResourceAttributes` when it has a
+`path`; a LocalSubjectAccessReview's namespace filled in) before it is proposed, so the approver sees what is sent.
 
 **Checks before anything is proposed:**
 

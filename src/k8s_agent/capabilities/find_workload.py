@@ -111,9 +111,10 @@ def quote_fits(quote, prompt: str, workloads: list[dict]) -> list[dict] | None:
 
 
 def _only_as_namespace(prompt: str, name: str, namespaces: set) -> bool:
-    """Whether `name` is a namespace that the request says once, as a namespace ("in namespace shop")."""
-    said = re.findall(rf"(?<![\w-]){re.escape(name.lower())}(?![\w-])", prompt.lower())
-    return name in namespaces and len(said) == 1 and _names_namespace(prompt, name)
+    """Whether `name` is a namespace that the request says only as a namespace ("in namespace shop", and again in
+    the coordinator's context section as "Namespace: shop")."""
+    said = {m.start() for m in re.finditer(rf"(?<![\w-]){re.escape(name.lower())}(?![\w-])", prompt.lower())}
+    return name in namespaces and bool(said) and said == _namespace_mentions(prompt, name)
 
 
 def _label(w: dict) -> str:
@@ -151,18 +152,24 @@ def _prefer_namespace(hits: list[dict], prompt: str, default_ns: str | None) -> 
     return hits
 
 
-def _names_namespace(prompt: str, name: str) -> bool:
-    """Whether the prompt calls `name` a namespace ("the cert-manager namespace", "namespace cert-manager",
-    "-n cert-manager"), so a Deployment of the same name is not necessarily what it is about."""
+def _namespace_mentions(prompt: str, name: str) -> set[int]:
+    """Where the prompt calls `name` a namespace ("the cert-manager namespace", "namespace cert-manager",
+    "Namespace: cert-manager", "-n cert-manager"): the offsets of those mentions of the name."""
     n = re.escape(name.lower())
     word = r"(?:(?<![\w-])(?:namespace|ns)\b|命名空间)"
     patterns = (
-        rf"(?<![\w-]){n}(?![\w-])\s*{word}",
-        rf"{word}\s*[:=]?\s*{n}(?![\w-])",
-        rf"(?<![\w-])-n\s+{n}(?![\w-])",
+        rf"(?<![\w-])(?P<name>{n})(?![\w-])\s*{word}",
+        rf"{word}\s*[:=]?\s*(?P<name>{n})(?![\w-])",
+        rf"(?<![\w-])-n\s+(?P<name>{n})(?![\w-])",
     )
     text = prompt.lower()
-    return any(re.search(p, text) for p in patterns)
+    return {m.start("name") for p in patterns for m in re.finditer(p, text)}
+
+
+def _names_namespace(prompt: str, name: str) -> bool:
+    """Whether the prompt calls `name` a namespace, so a Deployment of the same name is not necessarily what it is
+    about."""
+    return bool(_namespace_mentions(prompt, name))
 
 
 # Words that stand next to "namespace" without being one: "in the namespace", "namespace is", "every namespace".
@@ -431,8 +438,9 @@ async def run(ctx: StepContext) -> dict:
     # the namespace's name is mentioned only as that namespace.
     if pods and all(h["name"] in namespaces and _names_namespace(ctx.prompt, h["name"]) for h in named):
         named = []
-    # A workload named like a namespace the request names as a namespace, its name said only that once ("deployment
-    # e2e-plain in namespace ari-k8s-e2e" beside a Deployment ari-k8s-e2e), is not one of the workloads it names.
+    # A workload named like a namespace the request names as a namespace, its name said only as that namespace
+    # ("deployment e2e-plain in namespace ari-k8s-e2e" beside a Deployment ari-k8s-e2e, and again "Namespace:
+    # ari-k8s-e2e" in a context section), is not one of the workloads it names.
     if len(named) > 1:
         named = [h for h in named if not _only_as_namespace(ctx.prompt, h["name"], namespaces)] or named
     hits = _prefer_namespace(named or pods, ctx.prompt, default_ns)

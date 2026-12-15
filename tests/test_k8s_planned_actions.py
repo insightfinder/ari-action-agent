@@ -398,6 +398,9 @@ async def test_kubectl_slash_and_flag_forms_name_the_object(cluster):
     ("remove label app from pod checkout-1 in namespace shop", "label"),
     ("remove env var FOO from deployment web", "set_env"),
     ("remove the taint dedicated from node node-a", "taint"),
+    ("Remove the dedicated taint from node node-a.", "taint"),
+    ("Please remove the dedicated=gpu:NoSchedule taint from node node-a", "taint"),
+    ("Add the taint dedicated=gpu:NoSchedule to node node-a.", "taint"),
     ("remove user alice from rolebinding viewers in shop", "set_subject"),
 ])
 def test_a_removal_inside_an_object_offers_only_its_action(prompt, name):
@@ -416,6 +419,54 @@ def test_a_removal_inside_an_object_offers_only_its_action(prompt, name):
 ])
 def test_label_and_annotate_are_offered_only_when_the_request_asks(prompt, label, annotate):
     assert actions.REGISTRY["label"].accepts(prompt) is label and actions.REGISTRY["annotate"].accepts(prompt) is annotate
+
+
+@pytest.mark.parametrize("name,prompt,asked", [
+    # Plain wordings a caller uses for these changes.
+    ("label", "Tag deployment web in namespace shop with the label team=a.", True),
+    ("set_env", "Set E2E_MODE to debug on deployment web in namespace shop.", True),
+    ("set_env", "Set the environment variable LOG_LEVEL to debug on deployment web.", True),
+    ("autoscale", "Put an HPA on deployment web in namespace shop: min 1, max 3.", True),
+    ("expose", "Make deployment web in namespace shop reachable inside the cluster as the service web-svc on port 80.", True),
+    # The same words that ask for nothing.
+    ("label", "Which tag does deployment web run, and does it have the label team=a?", False),
+    ("label", "Don't tag deployment web with the label team=a.", False),
+    ("set_env", "Set the replicas of deployment web to 3.", False),
+    ("set_env", "Set CPU to 2 on deployment web.", False),
+    ("set_env", "Why was E2E_MODE set to debug on deployment web?", False),
+    ("autoscale", "Is there an HPA on deployment web?", False),
+    ("expose", "Is deployment web reachable inside the cluster through a service?", False),
+    ("expose", "Make sure deployment web has 3 replicas.", False),
+])
+def test_plain_wordings_of_a_change_pass_its_gate(name, prompt, asked):
+    assert actions.REGISTRY[name].accepts(prompt) is asked
+
+
+@pytest.mark.parametrize("prompt,top", [
+    ("Which nodes are using the most memory right now?", True),
+    ("show the top 5 pods by cpu in namespace shop", True),
+    ("Which are the busiest nodes?", True),
+    ("Which nodes have the label pool=batch?", False),
+    ("list all nodes with their allocatable memory", False),
+])
+def test_ranking_nodes_by_usage_is_a_top_read(prompt, top):
+    from k8s_agent.tools import policy
+
+    assert policy.asks_top(prompt) is top
+
+
+@pytest.mark.parametrize("prompt,cordon,uncordon", [
+    ("Mark node node-a unschedulable.", True, False),
+    # A node named as EKS names them: the dots inside the name do not end the sentence.
+    ("Mark node ip-10-1-20-84.us-west-1.compute.internal unschedulable.", True, False),
+    ("Mark node ip-10-1-20-84.us-west-1.compute.internal schedulable again.", False, True),
+    ("Why is node ip-10-1-20-84.us-west-1.compute.internal marked unschedulable?", False, False),
+    ("Mark the deploy as done. The node is unschedulable.", False, False),
+])
+def test_marking_a_node_unschedulable_is_a_cordon(prompt, cordon, uncordon):
+    from k8s_agent.tools import policy
+
+    assert policy.asks_cordon(prompt) is cordon and policy.asks_uncordon(prompt) is uncordon
 
 
 # ---------------------------------------------------------------- taint
@@ -478,6 +529,10 @@ async def test_removing_a_taint_and_the_refusals(cluster):
     ):
         result, _ = await _propose(prompt, _answer("taint", kind="node", name="node-a", taints=taints))
         _refused(result, *words)
+    # A taint named before the word "taint", removed in words.
+    _obj(cluster, "Node", "node-a")["spec"]["taints"] = [{"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}]
+    pa = await _proposed("Remove the dedicated taint from node node-a.", _answer("taint", kind="node", name="node-a", taints=[{"key": "dedicated", "remove": True}]))
+    assert pa["action"] == "taint" and pa["after"] == {"taints": []} and pa["targets"][0]["kind"] == "Node"
     result, _ = await _propose("taint pod checkout-1 in shop a=b:NoSchedule", _answer("taint", kind="pod", namespace="shop", name="checkout-1", taints=[{"key": "a", "value": "b", "effect": "NoSchedule"}]))
     _refused(result, "set on nodes")
 
@@ -544,6 +599,13 @@ CHECKOUT = {"find_workload": {"resolution": {"scope": "deployment", "namespace":
 def _env(cluster, name="checkout", namespace="shop"):
     dep = next(o for o in cluster.objects["Deployment"] if o["metadata"]["name"] == name and o["metadata"]["namespace"] == namespace)
     return {e["name"]: e for e in dep["spec"]["template"]["spec"]["containers"][0].get("env") or []}
+
+
+@pytest.mark.asyncio
+async def test_set_env_written_as_a_name_set_to_a_value(cluster):
+    pa = await _proposed("Set LOG_LEVEL to debug on deployment checkout in namespace shop.",
+                         _flat("set_env", env=[{"name": "LOG_LEVEL", "value": "debug"}]), results=CHECKOUT)
+    assert pa["action"] == "set_env" and pa["after"] == {"env": {"app.LOG_LEVEL": "debug"}}
 
 
 @pytest.mark.asyncio
@@ -660,6 +722,31 @@ async def test_set_selector_moves_a_services_traffic_and_checks_its_endpoints(cl
     done = await _apply(pa)
     assert done["status"] == "succeeded" and done["verification"]["check"]["ready_endpoints"] == 1
     assert _obj(cluster, "Service", "checkout")["spec"]["selector"] == {"app": "web"}
+
+
+@pytest.mark.asyncio
+async def test_set_selector_of_a_service_the_model_called_a_deployment(cluster):
+    # Seen live: the model wrote kind Deployment for "service e2e-rollout-svc" (named like a Deployment).
+    pa = await _proposed("set the selector of service checkout in namespace shop to app=web",
+                         _answer("set_selector", kind="Deployment", namespace="shop", name="checkout", selector=[{"key": "app", "value": "web"}]))
+    assert pa["action"] == "set_selector" and pa["target"]["kind"] == "Service"
+    # The same when the target passed in is a resolved Deployment of another name (find_workload matched e2e-rollout
+    # for "service e2e-rollout-svc").
+    from k8s_agent.actions import planned
+
+    ctx = _ctx("propose_change", "set the selector of service checkout in namespace shop to app=web")
+    _, where = await planned.named_object(ctx, {"kind": "Deployment", "namespace": "shop", "name": "web"},
+                                          {"kind": "Deployment", "namespace": "shop", "name": "checkout"}, default_kind="Service")
+    assert where["kind"] == "Service" and where["name"] == "checkout"
+    # Its name is not the Service's: with no name from the model, the resolved Deployment's name is not taken for a
+    # Service the request does not name.
+    ctx = _ctx("propose_change", "set the selector of the service in namespace shop to app=web")
+    with pytest.raises(planned.Refuse, match="does not name the Service 'web' as written|does not name the Service to change"):
+        await planned.named_object(ctx, {"kind": "Deployment", "namespace": "shop", "name": "web"}, {"kind": "Deployment"}, default_kind="Service")
+    # A kind the request writes is kept: a Deployment's selector is refused, not swapped for a Service's.
+    result, _ = await _propose("set the selector of deployment checkout in namespace shop to app=web",
+                               _answer("set_selector", kind="Deployment", namespace="shop", name="checkout", selector=[{"key": "app", "value": "web"}]))
+    assert "pending_action" not in result
 
 
 @pytest.mark.asyncio
@@ -921,6 +1008,15 @@ async def test_expose_a_deployment_with_the_port_the_request_states(cluster):
     assert done["status"] == "succeeded" and done["verification"]["check"]["ready_endpoints"] == 1
     svc = _obj(cluster, "Service", "checkout-web")
     assert svc["spec"] == {"type": "ClusterIP", "selector": {"app": "checkout"}, "ports": [{"port": 80, "protocol": "TCP", "targetPort": 8080}]}
+
+
+@pytest.mark.asyncio
+async def test_expose_inside_the_cluster_is_a_cluster_ip_service_without_the_type_written(cluster):
+    pa = await _proposed("Make deployment checkout in namespace shop reachable inside the cluster as the service checkout-web on port 80, "
+                         "forwarding to container port 8080.",
+                         _answer("expose", kind="deployment", namespace="shop", name="checkout", service_type="ClusterIP",
+                                 service_name="checkout-web", ports=[{"port": 80, "target_port": 8080}]))
+    assert pa["action"] == "expose" and pa["after"]["type"] == "ClusterIP"
 
 
 @pytest.mark.asyncio

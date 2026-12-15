@@ -254,6 +254,12 @@ def _asks(patterns, prompt: str, reported: bool = False) -> bool:
 
 _TOP_WORDS = (
     re.compile(r"(?i)(?P<verb>\bkubectl\s+top\b|\btop\s+(?:\d+\s+)?(?:pods?|nodes?|containers?)\b)"),
+    # "which nodes are using the most memory": a node's usage is the node's own figure, not a sum of a capped
+    # container table.
+    re.compile(
+        r"(?i)(?P<verb>\bnodes?\b)(?=[^.?!\n]{0,40}\b(?:most|highest|heaviest|least|lowest)\s+(?:memory|cpu|ram)\b)"
+        r"|(?P<v2>\b(?:busiest|heaviest)\s+nodes?\b)"
+    ),
 )
 
 
@@ -494,13 +500,13 @@ _TRIGGER_CRONJOB_WORDS = (
 # Nodes. "uncordon" is not "cordon" (no word boundary inside it); "unschedulable" is not "schedulable".
 _CORDON_WORDS = (
     re.compile(
-        r"(?i)(?P<verb>\bcordon\b|\bmark\b(?=[^.\n]{0,40}\bunschedulable\b)|\bstop\b(?=[^.\n]{0,20}\bscheduling\b[^.\n]{0,20}\bon(?:to)?\b)"
+        r"(?i)(?P<verb>\bcordon\b|\bmark\b(?=(?:[^.\n]|\.(?=\S)){0,80}\bunschedulable\b)|\bstop\b(?=[^.\n]{0,20}\bscheduling\b[^.\n]{0,20}\bon(?:to)?\b)"
         rf"|{_ZH_STATE_BEFORE}(?:封锁|禁止调度|停止调度){_ZH_STATE_AFTER})"
     ),
 )
 _UNCORDON_WORDS = (
     re.compile(
-        r"(?i)(?P<verb>\bun-?cordon\b|\bmark\b(?=[^.\n]{0,40}(?<!un)\bschedulable\b)|\ballow\b(?=[^.\n]{0,20}\bscheduling\b)"
+        r"(?i)(?P<verb>\bun-?cordon\b|\bmark\b(?=(?:[^.\n]|\.(?=\S)){0,80}(?<!un)\bschedulable\b)|\ballow\b(?=[^.\n]{0,20}\bscheduling\b)"
         rf"|解除封锁|取消封锁|{_ZH_STATE_BEFORE}(?:恢复调度|允许调度){_ZH_STATE_AFTER})"
     ),
 )

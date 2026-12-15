@@ -37,6 +37,10 @@ _ENV_WORDS = (
         rf"(?i)(?P<verb>\bkubectl\s+set\s+env\b|\b(?:add|set|put|change|update)\s+{_ENV_NOUN})"
         r"(?=[^\n]*(?:[A-Za-z_][A-Za-z0-9_.-]*(?:=|-(?:\s|$))|\bfrom\s+(?:the\s+)?(?:secret|configmap|config\s+map)\b))"
     ),
+    # "set the environment variable LOG_LEVEL to debug", "set E2E_MODE to debug on deployment web": a name and the value
+    # it is set to; without the env noun only an upper-case name with an underscore counts as one.
+    re.compile(rf"(?i)(?P<verb>\b(?:set|change|update)\s+{_ENV_NOUN})\s+[A-Za-z_][A-Za-z0-9_.-]*\s+to\b"),
+    re.compile(r"(?P<verb>\b(?i:set|change|update))\s+[A-Z][A-Z0-9]*_[A-Z0-9_]+\s+to\b"),
     re.compile(rf"(?i)(?P<verb>\b(?:copy|put)\b)(?=[^\n]{{0,80}}\binto\s+(?:the\s+)?{_ENV_NOUN})"),
     re.compile(rf"(?i)(?P<verb>\b(?:remove|delete|drop|unset)\s+{_ENV_NOUN})(?=\s+[A-Za-z_])"),
     re.compile(r"(?P<verb>(?:设置|添加|增加|修改|删除|去掉)(?:一个|个)?环境变量)"),

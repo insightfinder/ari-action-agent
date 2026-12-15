@@ -125,6 +125,34 @@ async def test_an_existing_startup_probe_gets_more_time_and_keeps_its_check(clus
 
 
 @pytest.mark.asyncio
+async def test_probe_fields_this_action_does_not_set_go_the_generic_way(cluster, monkeypatch):
+    """The coordinator's wording on stg: every field of the probe. Only failureThreshold and periodSeconds are this
+    action's, so the request is written out as operations and no stated value (timeoutSeconds 10) is dropped."""
+    from k8s_agent.capabilities import propose_change
+    from k8s_agent.tools import kube_read, sealing
+
+    monkeypatch.setattr(kube_read, "get_client", lambda: cluster)
+    monkeypatch.setenv(sealing.KEY_ENV, "test-sealing-key-0123456789-abcdefghij")  # gitleaks:allow
+    prompt = ("Set the startup probe of container app in deployment checkout in namespace shop to initialDelaySeconds 0, "
+              "timeoutSeconds 10, periodSeconds 10, failureThreshold 30. This extends the startup window to 300 seconds.")
+    probe = {"initialDelaySeconds": 0, "timeoutSeconds": 10, "periodSeconds": 10, "failureThreshold": 30}
+    op = {"verb": "patch", "kind": "Deployment", "namespace": "shop", "name": "checkout", "patch_type": "strategic",
+          "body": {"spec": {"template": {"spec": {"containers": [{"name": "app", "startupProbe": probe}]}}}}}
+    llm = ca.ScriptedLLM(_change(action="set_startup_probe", failure_threshold=30, failure_threshold_quote="failureThreshold 30"),
+                         "OPERATIONS_JSON: " + json.dumps({"operations": [op]}))
+    result = await propose_change.run(ca._ctx("propose_change", prompt, results=ca._resolved("checkout"), llm=llm))
+    pa = result["pending_action"]
+    assert pa["action"] == "kube_operations" and len(llm.prompts) == 2 and "OPERATIONS_JSON" in llm.prompts[1]
+    changes = {c["path"].rsplit(".", 1)[-1]: c["after"] for c in pa["dry_run"][0]["diff"]["changes"]}
+    assert changes == {"failureThreshold": 30, "initialDelaySeconds": 0, "timeoutSeconds": 10}
+    # One field, or a time: still this action.
+    assert policy.asks_startup_change("set the startupProbe failureThreshold of checkout to 30")
+    spec = __import__("k8s_agent.actions", fromlist=["REGISTRY"]).REGISTRY["set_startup_probe"]
+    assert not spec.beyond.search("set the startupProbe failureThreshold of checkout to 30")
+    assert not spec.beyond.search("give checkout 10 minutes to start, its startup timed out")
+
+
+@pytest.mark.asyncio
 async def test_failure_threshold_stated_in_the_request(cluster):
     result = await ca._propose(
         "set the startupProbe failureThreshold of checkout to 30",
