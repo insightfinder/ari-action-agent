@@ -46,12 +46,13 @@ from collections import OrderedDict
 from google.protobuf import json_format
 from google.protobuf.struct_pb2 import Value
 from temporalio.client import WorkflowExecutionStatus
+from temporalio.service import RPCError, RPCStatusCode
 
 from a2a.server.agent_execution import AgentExecutor, RequestContext, SimpleRequestContextBuilder
 from a2a.server.events import EventQueue
 from a2a.server.tasks import TaskStore, TaskUpdater
-from a2a.types import Part, Role, Task, TaskState, TaskStatus
-from a2a.utils.errors import InvalidParamsError
+from a2a.types import Part, Role, SendMessageRequest, Task, TaskState, TaskStatus
+from a2a.utils.errors import InvalidParamsError, UnsupportedOperationError
 
 from common import tracing
 from common.a2a_server.audit import AuditLog
@@ -64,6 +65,7 @@ from common.a2a_server.confirmations import (
     last_confirmed_action_id,
 )
 from common.a2a_server.switch import WritesSwitch
+from common.a2a_server.task_store import TERMINAL_STATES, UNFINISHED_STATES, FileTaskStore
 from common.agent_meta import get_agent_meta
 from common.orchestration.temporal_client import get_temporal_client
 from common.orchestration.workflow import AriAgentWorkflow
@@ -86,7 +88,7 @@ _TERMINAL_STATE_BY_STATUS = {
 }
 
 
-def _extract_config(context: RequestContext) -> dict:
+def _extract_config(context: RequestContext | SendMessageRequest) -> dict:
     """The prompt travels as a plain TextPart (`context.get_user_input()`
     already joins those); this agent's repo/LLM/options config travels
     alongside it as a DataPart on the same Message — see
@@ -109,15 +111,42 @@ NO_DATA_PART = (
 )
 
 
+class AgentRequestContext(RequestContext):
+    """A request whose configuration was taken off its message: `config` is what the data part held, and
+    `message` has no data part any more."""
+
+    def __init__(self, config: dict, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.config = config
+
+
 class ConfigRequiredContextBuilder(SimpleRequestContextBuilder):
-    """Refuses a message without a data part before any task is created or touched: the caller gets an
-    invalid-params error (HTTP 400 on REST), not a failed task. Raised from `execute` it would be an internal error,
-    and on a paused task it would end the task."""
+    """Takes the configuration off the message, before any task is created or touched.
+
+    The configuration holds the caller's LLM key and repository credentials. The SDK adds a request's message to the
+    task's history, which is stored and returned to every caller, whenever the executor's first event is not a Task:
+    on an early return, when a cancel or an exception comes first. A message without the data part has nothing to
+    leak there, whichever way a request ends.
+
+    A message without a data part, or whose data is not a JSON object, is refused: the caller gets an invalid-params
+    error (HTTP 400 on REST), not a failed task. Raised from `execute` it would be an internal error, and on a paused
+    task it would end the task."""
 
     async def build(self, context, params=None, task_id=None, context_id=None, task=None):
-        if params is not None and not any(part.HasField("data") for part in params.message.parts):
+        if params is None:
+            return await super().build(context, params, task_id, context_id, task)
+        if not any(part.HasField("data") for part in params.message.parts):
             raise InvalidParamsError(message=f"No data part on the message: {NO_DATA_PART}.")
-        return await super().build(context, params, task_id, context_id, task)
+        config = _extract_config(params)
+        if not isinstance(config, dict):
+            raise InvalidParamsError(message=f"The data part of the message is not a JSON object: {NO_DATA_PART}.")
+        request = SendMessageRequest()
+        request.CopyFrom(params)
+        request.message.ClearField("parts")
+        request.message.parts.extend(part for part in params.message.parts if not part.HasField("data"))
+        return AgentRequestContext(
+            config, call_context=context, request=request, task_id=task_id, context_id=context_id, task=task
+        )
 
 
 # What a refused confirmation says when the proposal it named is left as it was.
@@ -268,7 +297,8 @@ class AriAgentExecutor(AgentExecutor):
             return True
 
     async def _approval_recorded(self, context: RequestContext, marker: dict) -> bool:
-        """Waits until the task store holds the consumed-confirmation marker. Status updates are
+        """Waits until the task store holds the consumed-confirmation marker, on disk when it is a store that outlives
+        the process: one only in memory would be forgotten by a restart. Status updates are
         applied to the stored task by the SDK's own consumer, some time after they are enqueued
         (measured: not yet when the workflow would start), and a change must not begin before
         its confirmation is on record as spent: a crash in between would leave a paused task whose
@@ -279,7 +309,8 @@ class AriAgentExecutor(AgentExecutor):
         for _ in range(_MARKER_WAIT_STEPS):
             task = await self._task_store.get(context.task_id, context.call_context)
             if task is not None and key in task.metadata:
-                return True
+                store = self._task_store
+                return not isinstance(store, FileTaskStore) or store.on_disk(context.task_id, context.call_context)
             await asyncio.sleep(_MARKER_WAIT_SECONDS)
         return False
 
@@ -324,7 +355,7 @@ class AriAgentExecutor(AgentExecutor):
         task = context.current_task
         if task is not None and task.status.state == TaskState.TASK_STATE_INPUT_REQUIRED:
             # The Task event changes nothing on a task that exists; it is what keeps the SDK from adding this
-            # request's message (its data part holds the caller's LLM key ) to the task's history.
+            # request's message to the task's history.
             await event_queue.enqueue_event(Task(id=context.task_id, context_id=context.context_id, status=TaskStatus(state=TaskState.TASK_STATE_SUBMITTED)))
             await updater.requires_input(message=updater.new_agent_message([Part(text=text + STILL_WAITING)]))
             return
@@ -351,10 +382,24 @@ class AriAgentExecutor(AgentExecutor):
         )
         await updater.start_work()
 
+    @staticmethod
+    async def _leave_as_it_is(task: Task, event_queue: EventQueue) -> None:
+        """Answers a request with the task unchanged. The SDK ignores a Task event for a task that exists, except that
+        it then does not add the request's message to the history; a caller that asked not to wait, or that streams, is
+        answered with this event, so it carries the task's real state."""
+        unchanged = Task()
+        unchanged.CopyFrom(task)
+        await event_queue.enqueue_event(unchanged)
+
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        task = context.current_task
+        if task is not None and task.status.state in TERMINAL_STATES:
+            # The SDK refuses this itself, with these words, unless it still holds the task from a message that came
+            # while the task was running and the reconciler has ended it since.
+            raise UnsupportedOperationError(message=f"Task {task.id} is in terminal state: {TaskState.Name(task.status.state)}")
         prompt = context.get_user_input()
         # A message without a data part never gets here (`ConfigRequiredContextBuilder`).
-        config = _extract_config(context)
+        config = context.config if isinstance(context, AgentRequestContext) else _extract_config(context)
         history = _extract_history(context)
 
         updater = TaskUpdater(event_queue, context.task_id, context.context_id)
@@ -374,20 +419,22 @@ class AriAgentExecutor(AgentExecutor):
             action_id = confirm_request.get("id", "") if isinstance(confirm_request, dict) else ""
             action_id = action_id if isinstance(action_id, str) else ""
             audit_fields["pending_action_id"] = action_id
-            task = context.current_task
-            metadata = json_format.MessageToDict(task.metadata) if task is not None else {}
-            # A confirmation that arrives while the task is running (another API process, or this one before a
-            # restart, started the confirmed change): the first one counts and this one changes nothing. It is not
-            # run again, and the task is not failed, so the result of the run in flight is still published on it.
-            used = bool(action_id) and CONSUMED_PREFIX + action_id in metadata
-            if task is not None and task.status.state in (TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_SUBMITTED):
-                if await self._confirmed_run_lost(task):
-                    self._audit_task(context, "message/send", "confirmation_not_started", **audit_fields)
-                    await self._begin(context, event_queue, updater)
-                    await self._refuse(updater, NOT_STARTED)
-                    return
-                self._audit_task(context, "message/send", "duplicate_confirmation", **audit_fields)
+        if task is not None and task.status.state in UNFINISHED_STATES:
+            # A message that arrives while the task is running (another API process, or this one before a restart,
+            # started the run) changes nothing. For a confirmation, the first one counts. Nothing is run again, and
+            # the task is not failed, so the result of the run in flight is still published on it.
+            if confirm_request and await self._confirmed_run_lost(task):
+                self._audit_task(context, "message/send", "confirmation_not_started", **audit_fields)
+                await self._begin(context, event_queue, updater)
+                await self._refuse(updater, NOT_STARTED)
                 return
+            outcome = "duplicate_confirmation" if confirm_request else "task_running"
+            self._audit_task(context, "message/send", outcome, **audit_fields)
+            await self._leave_as_it_is(task, event_queue)
+            return
+        if confirm_request:
+            metadata = json_format.MessageToDict(task.metadata) if task is not None else {}
+            used = bool(action_id) and CONSUMED_PREFIX + action_id in metadata
             # The operator's switch comes first: with writes off, nothing about the confirmation
             # is even looked at.
             writes_allowed, why_not = self._writes.state()
@@ -467,11 +514,18 @@ class AriAgentExecutor(AgentExecutor):
 
         await _publish_result(updater, result)
 
-    async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+    async def stop_run(self, context: RequestContext) -> None:
+        """Cancels the task's Temporal workflow, whichever process started it. A workflow that has finished (a task
+        paused on a proposal) is no error, nor is one Temporal no longer knows: there is nothing to stop."""
         self._audit_task(context, "tasks/cancel", "accepted")
         client = await get_temporal_client()
-        handle = client.get_workflow_handle(context.task_id)
-        await handle.cancel()
+        try:
+            await client.get_workflow_handle(context.task_id).cancel()
+        except RPCError as exc:
+            if exc.status != RPCStatusCode.NOT_FOUND:
+                raise
 
+    async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+        # Called only for a task this process is following; its workflow is already stopped (request_handler.py).
         updater = TaskUpdater(event_queue, context.task_id, context.context_id)
         await updater.cancel()

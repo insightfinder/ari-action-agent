@@ -19,6 +19,7 @@ Risk tier `high`: the disk cannot be made smaller again and costs more from then
 own status (`rollout.wait_pvc_expanded`): its capacity reaches the approved size.
 """
 
+import math
 import re
 
 from ..stepkit import refusal
@@ -82,6 +83,12 @@ def applier(pvc: dict) -> str | None:
     if pvc.get("applier_managers"):
         return "a tool that applies it (field managers " + ", ".join(pvc["applier_managers"]) + ")"
     return None
+
+
+def rejected(pvc: dict) -> bool:
+    """Whether the last resize of this PVC ended as infeasible: the storage or the node cannot do it, and it stays so
+    until another size is asked for. Kubernetes then takes a smaller size than that one, above the volume's own."""
+    return str(pvc.get("resize_status") or "").endswith("Infeasible")
 
 
 def resizing(pvc: dict) -> str | None:
@@ -153,6 +160,8 @@ class ExpandPvc(ActionSpec):
         "e.g. \"expand pvc {name} in namespace {namespace} to 20Gi\"."
     )
     rbac_rule = 'patch on "persistentvolumeclaims" (core API group; the oncallari chart grants it from 0.3.19)'
+    # A volume is never made smaller.
+    reversible = False
 
     async def load_state(self, ctx, target):
         pvc = await ctx.tool("get_pvc")(target["namespace"], target["name"])
@@ -195,27 +204,43 @@ class ExpandPvc(ActionSpec):
                 + ("does not exist" if sc is None else "does not allow volume expansion")
                 + ", so the volume cannot be grown in place. Nothing was proposed."
             )
-        busy = resizing(pvc)
+        busy = None if rejected(pvc) else resizing(pvc)
         if busy:
             return None, refusal(f"A resize of {ref} is already under way ({busy}); ask again once it has finished.")
         # The PVC's own name is not where a size is read from ("pg-50g").
         words = re.sub(rf"(?i)(?<![\w-]){re.escape(str(pvc.get('name') or ''))}(?![\w-])", " ", ctx.prompt or "") if pvc.get("name") else ctx.prompt
-        asked, problem = policy.requested_storage(words)
+        asked, problem = policy.requested_storage(words, _bytes(pvc.get("capacity")))
         if problem or asked is None:
             return None, refusal(f"{problem} Nothing was proposed for {ref} (now {pvc.get('capacity')}).")
-        amount, capacity = _bytes(asked["value"]), _bytes(pvc.get("capacity"))
-        if amount is None or capacity is None:
+        factor, capacity = asked["factor"], _bytes(pvc.get("capacity"))
+        amount = None if factor else _bytes(asked["value"])
+        if (amount is None and not factor) or capacity is None:
             return None, refusal(f"The size {asked['quote']!r} or the capacity of {ref} could not be read; nothing was proposed.")
-        # An amount to add becomes the size to reach here, from the capacity now; the proposal shows the sum and
-        # the write sets that size, so an approval never adds twice.
-        target = capacity + amount if asked.get("relative") else amount
-        size = _quantity(target) if asked.get("relative") else asked["value"]
+        # An amount to add, or a factor, becomes the size to reach here, from the capacity now; the proposal shows the
+        # sum and the write sets that size, so an approval never adds twice.
+        computed = None
+        if factor:
+            target = math.ceil(capacity * factor / quantities.MI) * quantities.MI
+            computed = f"{pvc.get('capacity')} x {float(factor):g}"
+        elif asked["relative"]:
+            target = max(0, capacity + (amount if asked["up"] else -amount))
+            computed = f"{pvc.get('capacity')} {'+' if asked['up'] else '-'} {asked['value']}"
+        else:
+            target = amount
+        size = _quantity(target) if computed else asked["value"]
         if target < capacity:
             return None, refusal(
                 f"{ref} has {pvc.get('capacity')}; {size} is smaller, and a volume cannot be made smaller. Nothing was proposed."
             )
         if target == capacity:
             return None, refusal(f"{ref} already has {pvc.get('capacity')}; nothing to change.")
+        pending = _bytes(pvc.get("requested"))
+        if rejected(pvc) and pending is not None and target >= pending:
+            return None, refusal(
+                f"The last resize of {ref}, to {pvc.get('requested')}, was rejected as infeasible (resize state {pvc['resize_status']}) and does not "
+                f"finish on its own: the storage or the node cannot give that size. Ask for a size above {pvc.get('capacity')} and below "
+                f"{pvc.get('requested')}, or have the storage side fixed first (the PVC's events say what it answered). Nothing was proposed."
+            )
         owner = state.get("owner")
         action = {
             "action": "expand_pvc",
@@ -225,6 +250,8 @@ class ExpandPvc(ActionSpec):
             "storage": size,
             "workload_kind": "StatefulSet" if owner else None,
             "workload": owner["statefulset"] if owner else None,
+            # The size asked for before, which the storage rejected: this one takes its place.
+            **({"replaces_request": pvc.get("requested")} if rejected(pvc) else {}),
         }
         risks = [
             {
@@ -263,6 +290,10 @@ class ExpandPvc(ActionSpec):
         notes = [
             "Online expansion: pods keep running; the filesystem grows while mounted (or when the volume is next mounted).",
         ]
+        if computed:
+            notes.insert(0, f"The request says \"{asked['quote']}\": worked out from the capacity now, {computed} = {size}.")
+        if rejected(pvc):
+            notes.append(f"The last resize, to {pvc.get('requested')}, was rejected as infeasible ({pvc['resize_status']}); this smaller size replaces it.")
         if owner and owner.get("template_storage"):
             notes.append(
                 f"StatefulSet {owner['statefulset']}'s claim template still asks for {owner['template_storage']}: a "
@@ -273,7 +304,7 @@ class ExpandPvc(ActionSpec):
             "after": {"storage": size},
             "requested": {
                 "storage": asked["quote"],
-                **({"computed": f"{pvc.get('capacity')} + {asked['value']} = {size}"} if asked.get("relative") else {}),
+                **({"computed": f"{computed} = {size}"} if computed else {}),
             },
             "scale_down": False,
             "high_replicas": False,
@@ -337,7 +368,8 @@ class ExpandPvc(ActionSpec):
         }
 
     def patch_action(self, proposal):
-        return {k: proposal.get(k) for k in ("action", "namespace", "pvc", "pvc_uid", "storage", "workload_kind", "workload")}
+        fields = ("action", "namespace", "pvc", "pvc_uid", "storage", "workload_kind", "workload")
+        return {**{k: proposal.get(k) for k in fields}, **({"replaces_request": proposal["replaces_request"]} if proposal.get("replaces_request") else {})}
 
     # ------------------------------------------------------------ approval-time checks
 
@@ -371,7 +403,10 @@ class ExpandPvc(ActionSpec):
     def at_target(self, action, state):
         pvc = state.get("pvc") or {}
         asked, target = _bytes(pvc.get("requested")), _bytes(action.get("storage"))
-        return pvc.get("uid") == action.get("pvc_uid") and asked is not None and target is not None and asked >= target
+        if pvc.get("uid") != action.get("pvc_uid") or asked is None or target is None:
+            return False
+        # A rejected resize asked for more than this one does: only the approved size itself is this change.
+        return asked == target if action.get("replaces_request") else asked >= target
 
     def written_fields(self, action, proposal):
         return {

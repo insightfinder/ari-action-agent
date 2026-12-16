@@ -6,7 +6,7 @@
 - `node`: a pod on the node with the host's PID, IPC and network namespaces and the host's root filesystem mounted
   at /host (kubectl's default node profile). It reaches everything on the node: `critical`.
 - `copy`: a copy of a pod under a new name (`--copy-to`), without its node and labels (so no Service or controller
-  picks it up), with a debugging container added when the request gives an image. It runs with the original's
+  picks it up) and without its probes (so none restarts a container being looked at), with a debugging container added when the request gives an image. It runs with the original's
   ServiceAccount, Secrets and volumes. The copy is made from the pod as the agent reads it, so a pod whose spec holds a
   value the read does not show (a credential in an env value or a command) cannot be copied and is refused.
 
@@ -23,6 +23,7 @@ from . import planned
 from .planned import PlannedAction, Refuse, stated
 
 MODES = ("ephemeral", "node", "copy")
+_PROBES = ("livenessProbe", "readinessProbe", "startupProbe")
 _DEBUG_WORDS = (
     re.compile(
         r"(?i)(?P<verb>\bkubectl\s+debug\b|(?:^|[.;,!?]\s*|\b(?:please|can\s+you|could\s+you|to|and|then|let\s+me)\s+)debug\s+(?:the\s+)?(?:pod|node)\b"
@@ -152,6 +153,8 @@ class Debug(PlannedAction):
         spec = copying.deepcopy(pod.get("spec") or {})
         for field in ("nodeName", "ephemeralContainers"):
             spec.pop(field, None)
+        # As `kubectl debug --copy-to` does: a failing probe would restart the container while it is being looked at.
+        probed = [c.get("name") for c in [*(spec.get("containers") or []), *(spec.get("initContainers") or [])] if [c.pop(probe) for probe in _PROBES if probe in c]]
         if image:
             debugger = {"name": "debugger", "image": image, "stdin": True, "tty": True}
             if command:
@@ -171,7 +174,8 @@ class Debug(PlannedAction):
             "reversible": False,
             "target": {"kind": "Pod", "namespace": where["namespace"], "name": where["name"]},
             "check": {"namespace": where["namespace"], "pod": name},
-            "notes": ["The copy has no labels and no node, so no Service sends it traffic and no controller adopts it. Delete it when done."],
+            "notes": ["The copy has no labels and no node, so no Service sends it traffic and no controller adopts it. Delete it when done.",
+                      *([f"The liveness, readiness and startup probes of container(s) {', '.join(probed)} are left out of the copy, so none restarts it while you look."] if probed else [])],
         }
 
     async def check(self, ctx, sealed: dict, verification: dict, deadline: float) -> dict | None:

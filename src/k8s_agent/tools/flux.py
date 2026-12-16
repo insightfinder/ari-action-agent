@@ -109,7 +109,10 @@ def _revisions(kind: str, raw: dict) -> dict:
         return {"applied": status.get("lastAppliedRevision"), "attempted": status.get("lastAttemptedRevision")}
     if kind == "HelmRelease":
         history = [h for h in status.get("history") or [] if isinstance(h, dict)]
-        return {"applied": history[0].get("chartVersion") if history else None, "attempted": status.get("lastAttemptedRevision")}
+        # The digest of the chart's artifact, recorded for a release that comes from an OCIRepository.
+        digest = history[0].get("ociDigest") if history else None
+        return {"applied": history[0].get("chartVersion") if history else None, "attempted": status.get("lastAttemptedRevision"),
+                **({"applied_digest": digest} if digest else {})}
     return {"artifact": (status.get("artifact") or {}).get("revision")}
 
 

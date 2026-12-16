@@ -23,7 +23,8 @@ merge patch bound to the object's uid.
   itself is `high`; resuming one is `medium` with what is pending, when the status shows it (a newer source
   revision than the one applied, a spec changed since the last reconcile); a Kustomization with prune that
   applies a pending revision is `high` (objects removed from the source are deleted); a forced Helm upgrade is
-  `high`.
+  `high`. Reconciling or resuming a source is rated by what uses it (`_users`): its new revision is applied there at
+  once, so it is `medium`, and `high` when one of them prunes.
 - A retried step proves its own write by the token (no one else can have written it), so reconcile and resume
   leave no field owner to read. Suspend has no token: as for a pod delete, a failure before its write is sent is
   not retried (`retry_before_write`), and a retry after a lost worker counts a suspended object as its own.
@@ -89,6 +90,64 @@ async def _links(ctx, view: dict) -> list[dict]:
     return links
 
 
+def _same_revision(artifact: str, revisions: dict) -> bool:
+    """Whether what was applied (`revisions`) is the source's `artifact` revision. An OCIRepository's is
+    "<tag>@sha256:<digest>"; helm-controller records the chart's own version with the start of that digest after a "+"
+    ("6.5.0+0123456789ab"), and the whole digest beside it."""
+    applied = revisions.get("applied")
+    if artifact == applied:
+        return True
+    digest = artifact.partition("@")[2]
+    if not digest:
+        return False
+    if digest == revisions.get("applied_digest"):
+        return True
+    recorded = str(applied or "").partition("+")[2].rpartition(".")[2]
+    return len(recorded) >= 12 and digest.partition(":")[2].startswith(recorded)
+
+
+async def _users(ctx, view: dict) -> tuple[list[dict], bool]:
+    """`(users, all read)`: the Kustomizations and HelmReleases that apply what this source brings (a HelmRelease also
+    through its HelmChart), each as its view; a suspended one applies nothing and is left out."""
+    read_all = True
+    views: dict[str, list[dict]] = {}
+    for kind in ("Kustomization", "HelmRelease", "HelmChart"):
+        group, plural = fluxtools.FLUX_KINDS[kind]
+        answer = await ctx.tool("list_objects")({"kind": f"{plural}.{group}"})
+        # A kind the cluster does not serve has no objects; one that could not be read may have some.
+        read_all = read_all and not answer.get("incomplete") and ("error" not in answer or "HTTP" not in str(answer["error"]))
+        views[kind] = [fluxtools.flux_view(kind, "", obj) for obj in answer.get("items") or []]
+
+    def uses(user: dict, source: dict) -> bool:
+        ref = user.get("source_ref") or {}
+        return (ref.get("kind"), ref.get("namespace"), ref.get("name")) == (source["kind"], source["namespace"], source["name"])
+
+    sources = [view, *(chart for chart in views["HelmChart"] if uses(chart, view) and not chart["suspend"])]
+    return [u for kind in ("Kustomization", "HelmRelease") for u in views[kind] if not u["suspend"] and any(uses(u, s) for s in sources)], read_all
+
+
+def _source_risks(users: list[dict], read_all: bool) -> tuple[str, bool, list[dict]]:
+    """`(tier, reversible, risks)` of making a source fetch now: its controllers apply a new revision to everything that
+    uses it at once, as a reconcile of each with its source would."""
+    if not read_all:
+        return "medium", True, [{"level": "medium", "message": "What uses this source could not be read in full; a new revision it brings is applied at once by every Kustomization and HelmRelease that does, unseen at approval."}]
+    if not users:
+        return "low", True, []
+    tier, reversible = "medium", True
+    listed = ", ".join(_ref(u) for u in users[:10]) + (f" and {len(users) - 10} more" if len(users) > 10 else "")
+    risks = [{"level": "medium", "message": f"A new revision it brings is applied at once by what uses it, unseen at approval: {listed}."}]
+    pruning = [_ref(u) for u in users if u.get("prune")]
+    if pruning:
+        tier, reversible = "high", False
+        risks.append({"level": "high", "message": f"spec.prune is on for {', '.join(pruning[:10])}: objects that revision removes are deleted from the cluster."})
+    for user in users:
+        own, why = _self_entries(user)
+        if own:
+            tier = "high"
+            risks.append({"level": "high", "message": f"{_ref(user)} manages the agent itself ({why}): a new revision lands on the agent, which can restart or remove the agent mid-step."})
+    return tier, reversible, risks
+
+
 def _pending(view: dict, links: list[dict]) -> tuple[list[str], bool]:
     """What a reconcile would apply that is not applied yet, as far as the status shows it, and whether any of it
     is a new revision."""
@@ -98,7 +157,7 @@ def _pending(view: dict, links: list[dict]) -> tuple[list[str], bool]:
     source = next((link["view"] for link in reversed(links) if link.get("view")), None)
     artifact = ((source or {}).get("revisions") or {}).get("artifact")
     applied = revisions.get("applied")
-    if view["kind"] in ("Kustomization", "HelmRelease") and artifact and artifact != applied:
+    if view["kind"] in ("Kustomization", "HelmRelease") and artifact and not _same_revision(artifact, revisions):
         newer = True
         what = "revision" if view["kind"] == "Kustomization" else "chart version"
         out.append(f"{_ref(source)} has {what} {artifact}; {_ref(view)} last applied {applied or 'nothing yet'}")
@@ -155,6 +214,14 @@ class _FluxAction(ActionSpec):
     async def load_state(self, ctx, target):
         view = await ctx.tool("get_flux_object")(target["kind"], target["namespace"], target["name"])
         return {"flux": view, "workload": view, "chain": await _links(ctx, view) if view else []}
+
+    async def _with_users(self, ctx, target) -> dict:
+        """The state of a reconcile or a resume: for a source, also what applies the revision it fetches."""
+        state = await _FluxAction.load_state(self, ctx, target)
+        view = state["flux"]
+        if view and view["kind"] not in ("Kustomization", "HelmRelease"):
+            state["users"], state["users_read"] = await _users(ctx, view)
+        return state
 
     def target(self, action):
         return {"kind": action.get("flux_kind"), "namespace": action.get("namespace"), "name": action.get("flux_name")}
@@ -331,6 +398,9 @@ class FluxReconcile(_FluxAction):
     def base_tier(self, facts):
         return facts.get("tier") or "low"
 
+    async def load_state(self, ctx, target):
+        return await self._with_users(ctx, target)
+
     def plan(self, ctx, state, change, env):
         view, links = state["flux"], state.get("chain") or []
         ref = _ref(view)
@@ -400,6 +470,10 @@ class FluxReconcile(_FluxAction):
                         "message": "Its source is fetched again first and whatever revision that brings is applied at once, unseen at approval.",
                     }
                 )
+        if "users" in state:
+            found, undone, more = _source_risks(state["users"], state["users_read"])
+            tier, reversible = policy.raise_tier(tier, found), reversible and undone
+            risks += more
         if flags["force"]:
             tier, reversible = "high", False
             risks.append(
@@ -613,6 +687,9 @@ class FluxResume(_SetSuspend):
     def accepts(self, prompt):
         return policy.asks_flux_resume(prompt)
 
+    async def load_state(self, ctx, target):
+        return await self._with_users(ctx, target)
+
     def base_tier(self, facts):
         return facts.get("tier") or "medium"
 
@@ -632,6 +709,10 @@ class FluxResume(_SetSuspend):
         if newer and view.get("prune"):
             tier, reversible = "high", False
             risks.append({"level": "high", "message": "spec.prune is on: objects removed from the source since the last applied revision are deleted from the cluster."})
+        if "users" in state:
+            found, undone, more = _source_risks(state["users"], state["users_read"])
+            tier, reversible = policy.raise_tier(tier, found), reversible and undone
+            risks += more
         self_risk = _applies_to_the_agent(view, applies=bool(pending))
         if self_risk:
             tier = policy.raise_tier(tier, self_risk["level"])

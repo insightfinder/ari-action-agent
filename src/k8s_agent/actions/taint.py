@@ -42,11 +42,12 @@ def _matching(pod: dict, taint: dict) -> list[dict]:
     return out
 
 
-def _key_and_value_in_words(prompt: str, key: str, value: str) -> bool:
-    """A taint said in words: "with key e2e-taint, value yes and effect ..." (the value right after its key)."""
-    return re.search(
-        rf"(?i)\bkey\s+{re.escape(key)}\s*,?\s+(?:and\s+)?(?:with\s+)?(?:the\s+)?value\s+{re.escape(value)}(?![\w.-])", prompt
-    ) is not None
+def _value_written(prompt: str, key: str) -> str | None:
+    """The value the request writes for the taint: "key=value", or "key dedicated and value gpu" in words."""
+    k = re.escape(key)
+    m = (re.search(rf"(?<![\w./-]){k}=([^\s:,;]+)", prompt or "")
+         or re.search(rf"(?i)(?<![\w./-]){k}\s*,?\s+(?:and\s+)?(?:with\s+)?(?:the\s+|a\s+)?value\s+(?:of\s+)?([\w.-]*\w)", prompt or ""))
+    return m.group(1) if m else None
 
 
 def tolerates(pod: dict, taint: dict) -> bool:
@@ -139,10 +140,12 @@ class Taint(PlannedAction):
                 if not planned.label_value(value):
                     raise Refuse(f"{value!r} is not a valid taint value.")
                 # Beside its own key (key=value[:effect], "key value"): a value the request gives another taint is not this one's.
-                if not (policy.labelled(prompt, (key,), value) or _key_and_value_in_words(prompt, key, value)):
+                if not planned.written_beside(prompt, key, value, "taint"):
                     raise Refuse(f"The request does not state the taint {key}={value} as written.")
             elif not (stated(prompt, f"{key}:{effect}") or stated(prompt, key)):
                 raise Refuse(f"The request does not state the taint key {key} as written.")
+            elif _value_written(prompt, key):
+                raise Refuse(f"The request gives the taint {key} the value {_value_written(prompt, key)}, which was not read with it. State it as {key}=value:{effect}.")
             taint = {"key": key, "effect": effect, **({"value": value} if value else {})}
             existing = next((t for t in wanted if _same(t, taint)), None)
             if existing is not None and (existing.get("value") or None) == (taint.get("value") or None):
@@ -153,6 +156,10 @@ class Taint(PlannedAction):
                 wanted.append(taint)
             added.append(taint)
             done.append(_label(taint))
+        # An effect the request writes and no change carries: a removal would take off more than asked, an addition less.
+        left_out = [e for e in EFFECTS if stated_word(prompt, e) and e not in {item.get("effect") for item in asked}]
+        if left_out:
+            raise Refuse(f"The request writes the effect {', '.join(left_out)}, which none of the taint changes read from it has. State each taint as key=value:effect (key:effect- to remove it).")
         if wanted == current:
             if absent:
                 raise Refuse(f"Node {where['name']} has no taint {', '.join(absent)} to remove: there is nothing to change.")

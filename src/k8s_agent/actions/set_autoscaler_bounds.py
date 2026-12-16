@@ -3,8 +3,8 @@ autoscaler and the values; a bound of 0 is a `critical` risk, a negative one is 
 never patched (KEDA would overwrite them)."""
 
 from ..stepkit import refusal
-from ..tools import governance, policy
-from .base import DeploymentAction, Operation, artifact_int, extracted_int as _int
+from ..tools import amounts, governance, policy
+from .base import DeploymentAction, Operation, artifact_int
 
 _FIELDS = {
     "ScaledObject": {"min": "minReplicaCount", "max": "maxReplicaCount"},
@@ -98,17 +98,21 @@ def _plan_autoscaler(ctx, dep, autoscaler, change, threshold):
             f"{dep['namespace']}/{dep['name']} is managed by {autoscaler['kind']} {autoscaler['name']}; its "
             "min/max are changed only on an explicit request that names the autoscaler (KEDA/ScaledObject/HPA) and the values."
         )
-    new = {}
+    wanted = {}
     for bound in ("min", "max"):
-        value = _int(change.get(bound))
-        if value is None:
+        quote = change.get(f"{bound}_quote")
+        if change.get(bound) is None and not quote:
             continue
-        if not policy.quote_in_prompt(change.get(f"{bound}_quote"), ctx.prompt, value):
-            return None, refusal(f"The request does not state the autoscaler {bound} explicitly enough to act on.")
-        other = "max" if bound == "min" else "min"
-        if not policy.quote_binds(change.get(f"{bound}_quote"), policy.BOUND_WORDS[bound], policy.BOUND_WORDS[other], _int(change.get(other)) == value):
-            return None, refusal(f"The request states {value} as the autoscaler {other} ({change.get(f'{bound}_quote')!r}), not its {bound}; nothing was proposed.")
-        new[bound] = value
+        # A change from the value now ("raise the max by 2") is worked out here; the model's number is only a hint.
+        wanted[bound], problem = amounts.asked(ctx.prompt, quote, change.get(bound), autoscaler.get(bound), None, f"the {bound} of {autoscaler['kind']} {autoscaler['name']}")
+        if wanted[bound] is None:
+            return None, refusal(problem or f"The request does not state the autoscaler {bound} explicitly enough to act on.")
+    for bound, value in wanted.items():
+        other, quote = "max" if bound == "min" else "min", change.get(f"{bound}_quote")
+        if not policy.quote_binds(quote, policy.BOUND_WORDS[bound], policy.BOUND_WORDS[other], value.same_as(wanted.get(other))):
+            return None, refusal(f"The request states {value.units} as the autoscaler {other} ({quote!r}), not its {bound}; nothing was proposed.")
+    new = {bound: value.units for bound, value in wanted.items()}
+    relative = {bound: value for bound, value in wanted.items() if value.relative}
     if not new:
         return None, refusal("The request names the autoscaler but no min or max value to set.")
     for bound, value in new.items():
@@ -143,6 +147,7 @@ def _plan_autoscaler(ctx, dep, autoscaler, change, threshold):
     facts = {
         "before": {b: autoscaler.get(b) for b in new},
         "after": dict(new),
+        "requested": {**{b: v.words for b, v in relative.items()}, "computed": "; ".join(f"{b}: {v.computed}" for b, v in relative.items())} if relative else None,
         "scale_down": final_max is not None and final_max < current_replicas,
         "high_replicas": any(v > threshold for v in new.values()),
         "risks": [
@@ -159,7 +164,8 @@ def _plan_autoscaler(ctx, dep, autoscaler, change, threshold):
         "changed_object": {"kind": autoscaler["kind"], "name": autoscaler["name"], "labels": autoscaler.get("labels") or {}, "annotations": autoscaler.get("annotations") or {}},
         "rendered_changes": rendered,
         "action_name": f"Set {label} {autoscaler['name']} replica bounds ({parts})",
-        "notes": (
+        "notes": [v.note for v in relative.values()]
+        + (
             [f"The ScaledObject's current minReplicaCount is {autoscaler.get('min')}; it is left unchanged."]
             if autoscaler["kind"] == "ScaledObject" and autoscaler.get("min") == 0 and "min" not in new
             else []

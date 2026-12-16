@@ -90,6 +90,73 @@ async def test_an_openai_answer_cut_off_at_the_limit_is_an_error_not_an_answer()
             await llm_client.complete({"provider": "openai", "api_key": "k", "model": "m"}, "s", "u")
 
 
+def _anthropic_answer(**fields):
+    create = AsyncMock(return_value=SimpleNamespace(**fields))
+    return patch.object(llm_client, "AsyncAnthropic", return_value=SimpleNamespace(messages=SimpleNamespace(create=create)))
+
+
+def _openai_answer(**fields):
+    create = AsyncMock(return_value=SimpleNamespace(**fields))
+    return patch.object(llm_client, "AsyncOpenAI", return_value=SimpleNamespace(responses=SimpleNamespace(create=create)))
+
+
+def _text(text):
+    return [SimpleNamespace(type="text", text=text)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [[], _text("All pods are")])
+@pytest.mark.parametrize(
+    "stop_reason, error, says",
+    [
+        ("refusal", llm_client.LLMRefused, "m declined to answer this request"),
+        ("model_context_window_exceeded", llm_client.LLMOutputTruncated, "do not fit its context window"),
+    ],
+)
+async def test_an_anthropic_refusal_or_full_context_window_is_an_error_that_says_so(content, stop_reason, error, says):
+    with _anthropic_answer(content=content, stop_reason=stop_reason):
+        with pytest.raises(error, match=says):
+            await llm_client.complete({"provider": "anthropic", "api_key": "k", "model": "m"}, "s", "u")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_reason", ["end_turn", "stop_sequence", None])
+async def test_a_whole_anthropic_answer_is_returned(stop_reason):
+    with _anthropic_answer(content=_text("All pods are healthy"), stop_reason=stop_reason):
+        assert await llm_client.complete({"provider": "anthropic", "api_key": "k", "model": "m"}, "s", "u") == "All pods are healthy"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields, error, says",
+    [
+        ({"status": "incomplete", "incomplete_details": SimpleNamespace(reason="content_filter")}, llm_client.LLMRefused, "content filter"),
+        ({"status": "incomplete", "incomplete_details": SimpleNamespace(reason="max_messages")}, llm_client.LLMIncompleteAnswer, "max_messages"),
+        ({"status": "failed", "error": SimpleNamespace(code="server_error", message="boom")}, llm_client.LLMIncompleteAnswer, "failed: server_error"),
+        ({"status": "cancelled"}, llm_client.LLMIncompleteAnswer, "cancelled"),
+        (
+            {"status": "completed", "output": [
+                SimpleNamespace(type="reasoning", content=None),
+                SimpleNamespace(type="message", content=[SimpleNamespace(type="refusal", refusal="I can't help with that.")]),
+            ]},
+            llm_client.LLMRefused,
+            "m declined to answer",
+        ),
+    ],
+)
+async def test_an_openai_answer_that_is_not_whole_is_an_error(fields, error, says):
+    with _openai_answer(output_text="All pods are", **fields):
+        with pytest.raises(error, match=says):
+            await llm_client.complete({"provider": "openai", "api_key": "k", "model": "m"}, "s", "u")
+
+
+@pytest.mark.asyncio
+async def test_a_whole_openai_answer_is_returned():
+    output = [SimpleNamespace(type="message", content=[SimpleNamespace(type="output_text", text="All pods are healthy")])]
+    with _openai_answer(output_text="All pods are healthy", status="completed", incomplete_details=None, error=None, output=output):
+        assert await llm_client.complete({"provider": "openai", "api_key": "k", "model": "m"}, "s", "u") == "All pods are healthy"
+
+
 @pytest.mark.asyncio
 async def test_unsupported_provider_raises():
     with pytest.raises(ValueError, match="Unsupported llm.provider"):

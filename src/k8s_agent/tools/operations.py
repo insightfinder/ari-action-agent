@@ -109,6 +109,11 @@ _OPTIONS = {
     "portforward": ("timeoutSeconds", "maxBytes"),
     "get": ("maxBytes",),
 }
+# What an operation may carry beside its options. A field outside this list and the options is refused, never dropped: a
+# selector written in the wrong place would otherwise widen a delete to everything of its kind.
+_FIELDS = ("verb", "apiVersion", "kind", "namespace", "name", "subresource", "body", "patch", "patch_type", "patchType", "options", "container",
+           "command", "stdin", "path", "method", "query", "port", "scheme", "payload")
+_OPTION_NAMES = frozenset(name for names in _OPTIONS.values() for name in names)
 _PROPAGATION = ("Foreground", "Background", "Orphan")
 _PROXY_KINDS = ("Pod", "Service", "Node")
 # What a subresource POST sends when the request gives no body.
@@ -194,6 +199,15 @@ HIDDEN_VALUE_REFUSED = (
 _DATA_FIELDS = ("data", "stringData", "binaryData")
 
 
+# What stands for a `$secretRef` in a dry run (`placeholder_refs`). It is the same text whatever the Secret holds, so under
+# a name that reads mask it sets no hidden value.
+_PLACEHOLDER = re.compile(r"<value of Secret [^\s<>]+ key [^\s<>]+>")
+
+
+def _placeholder(value) -> bool:
+    return isinstance(value, str) and _PLACEHOLDER.fullmatch(value) is not None
+
+
 def _pointer_parts(step: dict) -> list[str]:
     return [p.replace("~1", "/").replace("~0", "~") for p in str(step.get("path") or "").split("/")[1:]]
 
@@ -217,6 +231,8 @@ def sets_hidden_values(op: dict) -> bool:
             if secret and (not parts or parts == [""] or parts[0] in ("data", "stringData")):
                 return True
             value = step["value"]
+            if _placeholder(value):
+                continue
             named = next((p for p in reversed(parts) if not p.isdigit() and p != "-"), None)
             if clean_value(value) != value or (named and clean_value({named: value}) != {named: value}):
                 return True
@@ -232,7 +248,7 @@ def sets_hidden_values(op: dict) -> bool:
     raw, shown = {}, {}
     _leaves(body, "", raw)
     _leaves(clean(None if op.get("subresource") else op["kind"], body), "", shown)
-    return any(path in raw and raw[path] != value for path, value in shown.items())
+    return any(path in raw and raw[path] != value and not _placeholder(raw[path]) for path, value in shown.items())
 
 
 def immutable_refusal(op: dict, current: dict | None) -> str | None:
@@ -419,6 +435,50 @@ def _options(verb: str, raw, patch_type: str | None) -> dict:
     return out
 
 
+def _placed(verb: str, raw: dict) -> dict:
+    """`raw` with the options a model wrote beside `options` (a `labelSelector`, as a read takes it) or, for a delete, in
+    its body (a DeleteOptions) moved into `options`, where `_options` checks them against the verb. A field an operation
+    does not have is refused: dropping it would carry out less than was written, or more."""
+    deletes = verb in ("delete", "deletecollection")
+    body = raw.get("body") if deletes else None
+    if body is not None and not isinstance(body, dict):
+        raise ValueError(f"{verb} takes no body but its options (an object)")
+    given = [*((k, v) for k, v in raw.items() if k not in _FIELDS), *((k, v) for k, v in (body or {}).items() if k not in ("kind", "apiVersion"))]
+    given = [(k, v) for k, v in given if v is not None]
+    unknown = sorted({str(k) for k, _ in given if k not in _OPTION_NAMES})
+    if unknown:
+        raise ValueError(f"unknown field(s) for {verb}: {', '.join(unknown)} (known: {', '.join(_FIELDS)}; options: {', '.join(_OPTIONS[verb])})")
+    if not given:
+        return raw
+    options = raw.get("options") if raw.get("options") is not None else {}
+    if not isinstance(options, dict):
+        raise ValueError("options must be an object")
+    options = dict(options)
+    for key, value in given:
+        if options.get(key) is not None and options[key] != value:
+            raise ValueError(f"{key} is given twice, with different values")
+        options[key] = value
+    return {**{k: v for k, v in raw.items() if k in _FIELDS}, "options": options}
+
+
+def kind_name(name: str) -> str:
+    """A kind written as separate words, as discovery knows it: "config map", "role-binding" and "Persistent Volume
+    Claim" are configmap, rolebinding and PersistentVolumeClaim. An API group after the first dot is left as it is."""
+    words, dot, group = str(name or "").strip().partition(".")
+    return re.sub(r"[\s-]+", "", words) + dot + group
+
+
+async def resolve_kind(kube, name: str, api_version: str | None = None) -> catalog.Kind:
+    """`discovery.resolve` for a kind as a request may write it: as it is, then with its words joined (`kind_name`)."""
+    try:
+        return await discovery.resolve(kube, name, api_version)
+    except discovery.UnknownKind:
+        joined = kind_name(name)
+        if joined == str(name or "").strip():
+            raise
+        return await discovery.resolve(kube, joined, api_version)
+
+
 async def normalize(kube, raw, index: int, earlier: list[dict]) -> dict:
     """`raw` (the model's operation) as the exact operation to dry-run, seal and execute, or `OperationRejected`."""
 
@@ -443,6 +503,10 @@ async def normalize(kube, raw, index: int, earlier: list[dict]) -> dict:
         verb = "exec"
     if verb not in VERBS:
         no(f"unknown verb {raw.get('verb')!r} (one of {', '.join(VERBS)})")
+    try:
+        raw = _placed(verb, raw)
+    except ValueError as exc:
+        no(str(exc))
     if verb == "get":
         try:
             return _nonresource_get(raw)
@@ -450,17 +514,17 @@ async def normalize(kube, raw, index: int, earlier: list[dict]) -> dict:
             no(str(exc))
     body = raw.get("body") if raw.get("body") is not None else (raw.get("patch") if verb == "patch" else None)
     body_meta = body.get("metadata") if isinstance(body, dict) and isinstance(body.get("metadata"), dict) else {}
-    kind_name = raw.get("kind") or (body.get("kind") if isinstance(body, dict) and verb in ("create", "update") else None)
-    if not kind_name and verb in ("exec", "attach", "portforward"):
-        kind_name = "Pod"
-    if not isinstance(kind_name, str) or not kind_name.strip():
+    named = raw.get("kind") or (body.get("kind") if isinstance(body, dict) and verb in ("create", "update") else None)
+    if not named and verb in ("exec", "attach", "portforward"):
+        named = "Pod"
+    if not isinstance(named, str) or not named.strip():
         no("names no kind")
     api_version = raw.get("apiVersion") or (body.get("apiVersion") if isinstance(body, dict) and verb in ("create", "update") and not raw.get("subresource") else None)
     checked = True
     try:
-        kind = await discovery.resolve(kube, kind_name, api_version if isinstance(api_version, str) else None)
+        kind = await resolve_kind(kube, named, api_version if isinstance(api_version, str) else None)
     except discovery.UnknownKind as exc:
-        kind = _defined_earlier(kind_name, api_version if isinstance(api_version, str) else None, earlier)
+        kind = _defined_earlier(named, api_version if isinstance(api_version, str) else None, earlier)
         checked = False
         if kind is None:
             no(str(exc))
@@ -1240,9 +1304,67 @@ def rbac_write_risks(op: dict, current: dict | None) -> list[dict] | None:
     return rbac_binding_risks(result.get("roleRef"), result.get("subjects") or [], scope)
 
 
+# A strategic merge patch's directive that takes items out of `metadata.finalizers`.
+_DROP_FINALIZERS = "$deleteFromPrimitiveList/finalizers"
+
+
+def writes_finalizers(op: dict) -> bool:
+    """Whether the write may change the object's finalizers: a `finalize` subresource, an update (which replaces the
+    metadata whole), or a patch that names them."""
+    if op["verb"] not in ("update", "patch"):
+        return False
+    if op.get("subresource"):
+        return op["subresource"] == "finalize"
+    body = op.get("body")
+    if op["verb"] == "update":
+        return isinstance(body, dict)
+    if isinstance(body, list):
+        return any(_pointer_parts(step)[:2] in ([], [""], ["metadata"], ["metadata", "finalizers"]) for step in body if step.get("op") != "test")
+    meta = body.get("metadata") if isinstance(body, dict) else None
+    return isinstance(meta, dict) and ("finalizers" in meta or _DROP_FINALIZERS in meta)
+
+
+def removes_finalizers(op: dict) -> bool:
+    """Whether the write says by itself, whatever the object holds, that finalizers are taken off."""
+    if not writes_finalizers(op):
+        return False
+    body = op.get("body")
+    if op.get("subresource") == "finalize":
+        return True
+    if op["verb"] == "update":
+        return False
+    if isinstance(body, list):
+        return any(_pointer_parts(step)[:2] == ["metadata", "finalizers"] and (step.get("op") == "remove" or step.get("value") in (None, [])) for step in body)
+    meta = body["metadata"]
+    return _DROP_FINALIZERS in meta or not meta["finalizers"]
+
+
+def removed_finalizers(op: dict, current: dict | None) -> list[str]:
+    """The finalizers `current` holds that the write leaves out. A strategic merge and a server-side apply add to the
+    list, so only one that clears it, or takes items out by name, removes any."""
+    def held(obj) -> list[str]:
+        meta = obj.get("metadata") if isinstance(obj, dict) else None
+        return [f for f in (meta.get("finalizers") if isinstance(meta, dict) else None) or [] if isinstance(f, str)]
+
+    have, body = held(current), op.get("body")
+    if not have or op.get("subresource") or not writes_finalizers(op):
+        return []
+    if op["verb"] == "update":
+        left = held(body)
+    elif isinstance(body, list):
+        left = held(apply_json_patch(current, body))
+    elif op.get("patch_type") in ("strategic", "apply"):
+        meta = body["metadata"]
+        left = [] if "finalizers" in meta and meta["finalizers"] is None else [f for f in have if f not in (meta.get(_DROP_FINALIZERS) or [])]
+    else:
+        left = held(_merged(current, body))
+    return [f for f in have if f not in left]
+
+
 def risk(op: dict) -> dict:
     """`{risk_tier, reversible, reasons}` from the verb and the kind alone: a table, not a judgement. What an RBAC
-    write grants needs the object it leaves (`rbac_write_risks`)."""
+    write grants needs the object it leaves (`rbac_write_risks`), and so does which finalizers an update drops
+    (`removed_finalizers`)."""
     verb, kind, sub = op["verb"], op["kind"], op.get("subresource")
     reasons: list[str] = []
     if verb in ("delete", "deletecollection"):
@@ -1306,6 +1428,9 @@ def risk(op: dict) -> dict:
             reasons.append(f"{kind} is a sensitive kind")
         if not reversible:
             reasons.append(f"a change to a {kind} cannot be put back from what this proposal shows")
+        if removes_finalizers(op):
+            tier, reversible = raise_tier(tier, "high"), False
+            reasons.append("it takes off finalizers: the cleanup they wait for is skipped, and an object that is being deleted is gone for good")
     return {"risk_tier": tier, "reversible": reversible, "reasons": reasons}
 
 
@@ -1621,9 +1746,57 @@ _TEMPLATE_WORDS = {
 }
 
 
+def _written_pod_specs(op: dict) -> list[dict]:
+    """The pod specs a write's body carries, whole or in part: where the kind keeps its own (`spec.template.spec` for a
+    kind not listed, which is where a ReplicationController and the custom workloads have it), and anywhere else a
+    mapping holds containers."""
+    body = op.get("body")
+    if not isinstance(body, dict) or _is_core(op, "Secret"):
+        return []
+    spec = body
+    for key in _POD_SPEC_AT.get(op["kind"], ("spec", "template", "spec")):
+        spec = spec.get(key) if isinstance(spec, dict) else None
+    found: list = []
+    _pod_specs(body, "", found)
+    return [*([spec] if isinstance(spec, dict) else []), *(s for _, s in found if s is not spec)]
+
+
+def _patches_a_pod_spec(op: dict) -> bool:
+    """Whether a JSON patch writes into a pod template: one of a kind that has one, or of any other kind with a step that
+    points into one or carries one."""
+    if op["kind"] in _POD_SPEC_AT:
+        return True
+    if _is_core(op, "Secret"):
+        return False
+    found: list = []
+    for step in op["body"]:
+        parts = _pointer_parts(step)
+        if "template" in parts or any(group in parts for group in _CONTAINER_GROUPS):
+            return True
+        _pod_specs(step.get("value"), "", found)
+    return bool(found)
+
+
+def _projects_a_secret(op: dict) -> bool:
+    """Whether a JSON patch adds a Secret to a projected volume: a source `{"secret": {...}}`, which has none of the
+    words (`secretName`, `secretRef`) the other ways to reach one have."""
+    def sources(value) -> bool:
+        if isinstance(value, dict):
+            return any(isinstance(s, dict) and "secret" in s for s in (value.get("sources") if isinstance(value.get("sources"), list) else [])) or any(sources(v) for v in value.values())
+        return isinstance(value, list) and any(sources(v) for v in value)
+
+    for step in op["body"]:
+        parts, value = _pointer_parts(step), step.get("value")
+        if sources({parts[-1]: value} if parts else value):
+            return True
+        if "sources" in parts and step.get("op") != "remove" and ("secret" in parts or (isinstance(value, dict) and "secret" in value)):
+            return True
+    return False
+
+
 def template_facts(op: dict, current: dict | None = None) -> dict:
-    """What a write to a pod template (a Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob) adds to
-    its rating: `{"reasons", "touches_secrets"}`. A privileged container, the node's filesystem, network or
+    """What a write to a pod template (a Pod, a workload's, or that of any other kind that carries one: a
+    ReplicationController, a Rollout) adds to its rating: `{"reasons", "touches_secrets"}`. A privileged container, the node's filesystem, network or
     process namespaces, another ServiceAccount, or a Secret mounted or read into the environment each make it at
     least `high`: whoever gets the pod gets what it can reach. An ephemeral container that targets a container, or
     is added to a pod (`current`, read sanitized) that shares its process namespace, can read the other
@@ -1632,12 +1805,9 @@ def template_facts(op: dict, current: dict | None = None) -> dict:
     reasons: list[str] = []
     secrets = False
     body = op.get("body")
-    if op["verb"] in ("create", "update", "patch") and op["kind"] in _POD_SPEC_AT and op.get("subresource") in (None, "ephemeralcontainers"):
+    if op["verb"] in ("create", "update", "patch") and op.get("subresource") in (None, "ephemeralcontainers"):
         if isinstance(body, dict):
-            spec = body
-            for key in _POD_SPEC_AT[op["kind"]]:
-                spec = spec.get(key) if isinstance(spec, dict) else None
-            if isinstance(spec, dict):
+            for spec in _written_pod_specs(op):
                 containers = [c for group in ("containers", "initContainers", "ephemeralContainers") for c in spec.get(group) or [] if isinstance(c, dict)]
                 if any((c.get("securityContext") or {}).get("privileged") is True for c in containers):
                     reasons.append(_TEMPLATE_WORDS["privileged"])
@@ -1649,11 +1819,16 @@ def template_facts(op: dict, current: dict | None = None) -> dict:
                 if pod_secret_refs(spec) or spec.get("imagePullSecrets"):
                     secrets = True
                     reasons.append("it mounts or reads a Secret")
-        elif isinstance(body, list):  # a JSON patch: judged by the words in its paths and values
+            reasons = list(dict.fromkeys(reasons))
+        elif isinstance(body, list) and _patches_a_pod_spec(op):  # a JSON patch: judged by the words in its paths and values
             text = json.dumps(body)
             found = [word for word in _TEMPLATE_WORDS if word in text and (word != "privileged" or '"privileged": true' in text or "/privileged" in text)]
             reasons += list(dict.fromkeys(_TEMPLATE_WORDS[word] for word in found))
             secrets = any("ecret" in word for word in found)
+            if _projects_a_secret(op):
+                secrets = True
+                reasons.append(_TEMPLATE_WORDS["secretName"])
+                reasons = list(dict.fromkeys(reasons))
     if op["verb"] in ("update", "patch") and _is_pod(op) and op.get("subresource") == "ephemeralcontainers":
         current_spec = (current or {}).get("spec") if isinstance(current, dict) else None
         shared = isinstance(current_spec, dict) and current_spec.get("shareProcessNamespace") is True

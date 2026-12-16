@@ -34,10 +34,11 @@ import time
 from common.capabilities_base import StepContext
 from common.llm_json import extract
 
-from ..stepkit import finish, options, refusal, scrubbed_errors
+from ..stepkit import finish, options, refusal, request_only, request_text, scrubbed_errors
 from ..tools import policy
 from ..tools.client import clean_value, safe_error
-from .find_workload import _stated_namespaces
+from .find_workload import _NOT_A_NAMESPACE, _stated_namespaces
+from .query_resources import _ALL_NAMESPACES
 from ..tools.kube_read import fit
 
 _SENTINEL = "READS_JSON:"
@@ -80,7 +81,7 @@ async def _features(ctx: StepContext, request: dict, limit: int) -> dict:
 
 
 def _top_read(prompt: str, default_ns: str | None) -> dict:
-    """The `top` read a top request asks for, from its words: nodes or pods, the namespace it names, the sort."""
+    """The `top` read a top request asks for, from its words: nodes or pods, the namespace it names, the sort, how many."""
     text = prompt.lower()
     nodes = bool(re.search(r"\btop\s+(?:\d+\s+)?nodes?\b|\bkubectl\s+top\s+nodes?\b", text))
     stated = sorted(_stated_namespaces(prompt))
@@ -90,9 +91,38 @@ def _top_read(prompt: str, default_ns: str | None) -> dict:
         read["namespace"] = stated[0] if len(stated) == 1 else default_ns
         if re.search(r"\bcontainers?\b", text):
             read["containers"] = True
+    count = re.search(r"\btop\s+(\d{1,4})\b|(?<![\w.-])(?<!than )(?<!with )(?<!over )(\d{1,4})\s+(?:[a-z]+\s+){0,2}(?:pods?|nodes?|containers?)\b", text)
+    if count and int(count.group(1) or count.group(2)):
+        read["limit"] = int(count.group(1) or count.group(2))
+        sort = sort or "cpu"  # the first N of an unsorted list are not the top N
     if sort:
         read["sortBy"] = sort
     return read
+
+
+_TOP_PLACE = re.compile(r"(?<![\w-])(?:in|within|from|of|for)\s+(?:the\s+)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?![\w-]|\.\w)")
+# What stands there without being a place: "in terms of memory", "of the cluster", "for each node".
+_NOT_A_PLACE = _NOT_A_NAMESPACE | frozenset(
+    "cluster namespace namespaces ns terms total order descending ascending use usage consumption cpu memory mem ram pod pods node nodes container "
+    "containers workload workloads deployment statefulset daemonset now last past me us resource resources millicores cores mi gi mib gib".split()
+)
+
+
+async def _top_place(ctx: StepContext, read: dict) -> list[str]:
+    """Narrows a `top` read of pods to the namespace the request names without saying "namespace" ("top pods in shop"),
+    once the cluster has one of that name; says what is not one instead of dropping it."""
+    if read["kind"] != "pods" or _stated_namespaces(ctx.prompt):
+        return []
+    if _ALL_NAMESPACES.search(ctx.prompt):
+        read["namespace"] = None  # the caller's default does not narrow it
+        return []
+    places = [p for p in dict.fromkeys(_TOP_PLACE.findall(ctx.prompt.lower())) if p not in _NOT_A_PLACE and not p.isdigit()][:3]
+    found = await asyncio.gather(*(ctx.tool("kube_read")({"verb": "get", "kind": "Namespace", "name": p}) for p in places))
+    known = [p for p, answer in zip(places, found) if not (isinstance(answer, dict) and answer.get("error"))]
+    if len(known) == 1:
+        read["namespace"] = known[0]
+    scope = f"namespace {read['namespace']}" if read.get("namespace") else "every namespace"
+    return [f"{p} could not be read as a namespace, so the usage is not narrowed to it: it covers {scope}" for p in places if p not in known]
 
 
 _ROLLOUT_KINDS = frozenset({"deployment", "deployments", "deploy", "statefulset", "statefulsets", "sts", "daemonset", "daemonsets", "ds"})
@@ -122,6 +152,7 @@ def _rollout_status_read(wanted: list[dict], resolved: dict) -> dict | None:
 
 @scrubbed_errors
 async def run(ctx: StepContext) -> dict:
+    ctx = request_only(ctx)
     default_ns = ctx.params.get("namespace") or options(ctx).get("namespace")
     resolved = ((ctx.results.get("find_workload") or {}).get("resolution") or {}) if isinstance(ctx.results.get("find_workload"), dict) else {}
     known = ""
@@ -129,7 +160,7 @@ async def run(ctx: StepContext) -> dict:
         where = f"{resolved['namespace']}/" if resolved.get("namespace") else ""
         known = f"The request was resolved to {resolved.get('kind') or 'Deployment'} {where}{resolved['name']}, which exists.\n"
     user_prompt = (
-        f"Request:\n{ctx.prompt}\n\n{known}"
+        f"{request_text(ctx)}{known}"
         f"Default namespace when the request names none: {default_ns or 'none'}\n\n"
         f"Which reads answer it (at most {MAX_READS})? End your response with a line reading exactly '{_SENTINEL}' "
         'followed by ONLY a JSON object: {"reads": [<read>, ...]}. A read is one of\n'
@@ -163,11 +194,13 @@ async def run(ctx: StepContext) -> dict:
         parsed = extract(raw, _SENTINEL)
     except RuntimeError:
         parsed = {}
+    gaps: list[str] = []
     wanted = parsed.get("reads") if isinstance(parsed, dict) else None
     wanted = [r for r in wanted if isinstance(r, dict)][:MAX_READS] if isinstance(wanted, list) else []
     if policy.asks_top(ctx.prompt) and not any(str(r.get("verb") or "").strip().lower() == "top" for r in wanted):
         # kubectl's top is the metrics read, whatever the model chose instead (a list of the pods, for one).
         wanted = [_top_read(ctx.prompt, default_ns)]
+        gaps += await _top_place(ctx, wanted[0])
     if policy.asks_rollout_status(ctx.prompt) and not any(_is_rollout_status(r) for r in wanted):
         # kubectl's rollout status, whatever the model chose instead (a get or a describe of the Deployment).
         rollout = _rollout_status_read(wanted, resolved)
@@ -178,7 +211,7 @@ async def run(ctx: StepContext) -> dict:
             "The request does not name something to read from the cluster. Nothing was read. Ask again naming the "
             "kind and, for one object, its name and namespace (for example 'show configmap app-config in namespace shop')."
         )
-    reads, gaps = [], []
+    reads = []
     started = time.monotonic()
     budget = (ctx.step_deadline_seconds or _DEFAULT_STEP_SECONDS) - _STEP_MARGIN_SECONDS
     limit = _TOTAL_CHARS // len(wanted)

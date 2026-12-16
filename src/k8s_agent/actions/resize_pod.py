@@ -46,6 +46,7 @@ from .set_resources import (
     pick_container,
     request_over_limit,
     requested_values,
+    stated_values,
 )
 
 _RESIZE_CONDITIONS = ("PodResizePending", "PodResizeInProgress")
@@ -204,11 +205,13 @@ class ResizePod(ActionSpec):
         name, refused = pick_container(change, (pod.get("resources") or {}).keys())
         if refused:
             return None, refused
-        requested, refused = requested_values(ctx, change)
-        if refused:
-            return None, refused
         resize_policy = (pod.get("resize_policy") or {}).get(name) or {"cpu": "NotRequired", "memory": "NotRequired"}
         current = (pod.get("resources") or {}).get(name) or {}
+        stated, refused = requested_values(ctx, change, current)
+        if refused:
+            return None, refused
+        requested = {field: asked.units for field, asked in stated.items()}
+        requested_fmt, stated_notes = stated_values(stated)
         version_risks, refused = _memory_rules(name, resize_policy, current, requested, support)
         if refused:
             return None, refused
@@ -270,6 +273,7 @@ class ResizePod(ActionSpec):
             "resources": patch_resources,
         }
         notes = [
+            *stated_notes,
             (
                 f"Container {name} restarts in place for this resize (resizePolicy {', '.join(f'{r}: RestartContainer' for r in restart)}); "
                 "the pod keeps its name, uid, IP and node."
@@ -282,7 +286,7 @@ class ResizePod(ActionSpec):
         facts = {
             "before": before,
             "after": applied_fmt,
-            "requested": applied_fmt,
+            "requested": requested_fmt,
             "clamped": [],
             "scale_down": False,
             "high_replicas": False,

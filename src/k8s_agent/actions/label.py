@@ -19,18 +19,25 @@ from .planned import PlannedAction, Refuse, meta, ref, selects, stated
 
 _REMOVE_WORDS = re.compile(r"(?i)\b(?:remove|delete|drop|unset|clear|take\s+off|without)\b|删除|去掉|移除|去除")
 _LABEL_WORDS = (
+    re.compile(r"(?i)(?:^|[.;,!?]\s*|\b(?:please|can\s+you|could\s+you|to|and|then)\s+)(?P<verb>(?:re|un)?label)\b"),
     re.compile(
-        r"(?i)(?P<verb>\bkubectl\s+label\b|(?:^|[.;,!?]\s*|\b(?:please|can\s+you|could\s+you|to|and|then)\s+)(?:re|un)?label\b"
-        r"|\b(?:add|set|put|apply|attach|remove|delete|drop|change|update|overwrite)\s+(?:the\s+|a\s+|an\s+|its\s+)?labels?\b"
+        r"(?i)(?P<verb>\bkubectl\s+label\b"
+        rf"|\b(?:add|set|put|apply|attach|remove|delete|drop|clear|change|update|overwrite|give)\s+{planned.NAMED}labels?\b(?!\s+selectors?\b)"
+        # "give deployment web in namespace shop the label team=a", "make sure it has the label team=a"
+        rf"|\bgive\b(?!\s+(?:me|us)\b)(?={policy._IN}{{0,160}}\s(?:the|an?|these)\s+(?:[\w./:=-]+\s+){{0,2}}?labels?\b)"
+        rf"|\b(?:make\s+sure|ensure)\b(?={policy._IN}{{0,160}}\bha(?:s|ve)\s+(?:the|an?|these)\s+(?:[\w./:=-]+\s+){{0,2}}?labels?\b)"
         # "tag deployment web with the label team=a"
         r"|\btag\b(?=[^\n]{0,80}\bwith\s+(?:the\s+|a\s+)?labels?\b))"
     ),
     re.compile(r"(?P<verb>(?:打|加|添加|增加|设置|修改|删除|去掉|移除)(?:一个|个)?标签)"),
 )
 _ANNOTATE_WORDS = (
+    re.compile(r"(?i)(?:^|[.;,!?]\s*|\b(?:please|can\s+you|could\s+you|to|and|then)\s+)(?P<verb>annotate)\b"),
     re.compile(
-        r"(?i)(?P<verb>\bkubectl\s+annotate\b|(?:^|[.;,!?]\s*|\b(?:please|can\s+you|could\s+you|to|and|then)\s+)annotate\b"
-        r"|\b(?:add|set|put|apply|attach|remove|delete|drop|change|update|overwrite)\s+(?:the\s+|an?\s+|its\s+)?annotations?\b)"
+        r"(?i)(?P<verb>\bkubectl\s+annotate\b"
+        rf"|\b(?:add|set|put|apply|attach|remove|delete|drop|clear|change|update|overwrite|give)\s+{planned.NAMED}annotations?\b"
+        rf"|\bgive\b(?!\s+(?:me|us)\b)(?={policy._IN}{{0,160}}\s(?:the|an?|these)\s+(?:[\w./:=-]+\s+){{0,2}}?annotations?\b)"
+        rf"|\b(?:make\s+sure|ensure)\b(?={policy._IN}{{0,160}}\bha(?:s|ve)\s+(?:the|an?|these)\s+(?:[\w./:=-]+\s+){{0,2}}?annotations?\b))"
     ),
     re.compile(r"(?P<verb>(?:加|添加|增加|设置|修改|删除|去掉|移除)(?:一个|个)?注解)"),
 )
@@ -88,7 +95,7 @@ class _MetadataAction(PlannedAction):
             value = str(value)
             self._check_value(key, value)
             # Beside its own key (key=value, "key value"): a value the request gives another key is not this one's.
-            if not policy.labelled(prompt, (key,), value):
+            if not planned.written_beside(prompt, key, value, self.noun):
                 raise Refuse(f"The request does not state the {self.noun} {key}={planned.shown(value, key)} as written.")
             if current.get(key) == value:
                 continue
@@ -203,20 +210,51 @@ async def _pod_selectors(ctx, pod: dict, where: dict, before: dict, after: dict)
     return risks
 
 
+def _expression_matches(expression: dict, values: dict) -> bool:
+    """One requirement of a node selector term against a node's labels (or its fields)."""
+    key, operator, wanted = expression.get("key"), expression.get("operator"), expression.get("values") or []
+    have = values.get(key)
+    if operator == "In":
+        return have in wanted
+    if operator == "NotIn":
+        return key not in values or have not in wanted
+    if operator == "Exists":
+        return key in values
+    if operator == "DoesNotExist":
+        return key not in values
+    try:
+        return (int(have) > int(wanted[0])) if operator == "Gt" else (int(have) < int(wanted[0])) if operator == "Lt" else False
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
+def _selects_node(pod_spec: dict, node: str, labels: dict) -> bool:
+    """Whether a pod of this spec may be placed on the node by its labels: the nodeSelector and the required node affinity
+    both hold (its terms are alternatives; within one, every requirement must hold)."""
+    if pod_spec.get("nodeSelector") and not selects(pod_spec["nodeSelector"], labels):
+        return False
+    required = planned.nested(pod_spec, ("affinity", "nodeAffinity")).get("requiredDuringSchedulingIgnoredDuringExecution")
+    if not isinstance(required, dict):
+        return True
+    for term in required.get("nodeSelectorTerms") or []:
+        expressions, fields = term.get("matchExpressions") or [], term.get("matchFields") or []
+        if (expressions or fields) and all(_expression_matches(e, labels) for e in expressions) and all(_expression_matches(e, {"metadata.name": node}) for e in fields):
+            return True
+    return False
+
+
 async def _node_selectors(ctx, where: dict, before: dict, after: dict) -> tuple[list[dict], list[str]]:
     risks = []
     for ds in await planned.listing(ctx, "DaemonSet", None, quiet=True):
-        selector = planned.nested(ds, planned.pod_spec_path("DaemonSet")).get("nodeSelector")
-        if not selector:
-            continue
-        was, now = selects(selector, before), selects(selector, after)
+        spec = planned.nested(ds, planned.pod_spec_path("DaemonSet"))
+        was, now = _selects_node(spec, where["name"], before), _selects_node(spec, where["name"], after)
         if was != now:
             name = f"{meta(ds).get('namespace')}/{meta(ds).get('name')}"
             if was:
                 risks.append({"level": "high", "message": f"DaemonSet {name} selects nodes by label: its pod on this node is removed."})
             else:
                 risks.append({"level": "medium", "message": f"DaemonSet {name} selects nodes by label: it starts a pod on this node."})
-    notes = ["Pods already on the node stay: a nodeSelector or required node affinity is checked when a pod is scheduled, not after."]
+    notes = ["Pods already on the node stay, except those of a DaemonSet that no longer selects it: for any other pod a nodeSelector or required node affinity is checked when it is scheduled, not after."]
     return risks, notes
 
 

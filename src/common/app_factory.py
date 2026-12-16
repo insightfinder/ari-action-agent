@@ -5,7 +5,6 @@ import httpx
 import structlog
 from fastapi import FastAPI
 
-from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes.agent_card_routes import create_agent_card_routes
 from a2a.server.routes.fastapi_routes import add_a2a_routes_to_fastapi
 from a2a.server.routes.jsonrpc_routes import create_jsonrpc_routes
@@ -22,6 +21,7 @@ from common.a2a_server.auth import ApiKeyCallContextBuilder, ApiKeyMiddleware, A
 from common.a2a_server.switch import WritesSwitch
 from common.a2a_server.executor import AriAgentExecutor, ConfigRequiredContextBuilder
 from common.a2a_server.reconciler import reconcile_unfinished_tasks
+from common.a2a_server.request_handler import AriRequestHandler
 from common.a2a_server.task_store import build_task_store
 from common.orchestration.temporal_client import data_converter_from_settings
 from common.settings import get_settings
@@ -62,7 +62,7 @@ def create_app() -> FastAPI:
     authenticator = Authenticator(settings, audit)
     writes = WritesSwitch(settings.agent_writes_enabled, settings.agent_writes_switch_file)
 
-    request_handler = DefaultRequestHandler(
+    request_handler = AriRequestHandler(
         agent_executor=AriAgentExecutor(writes=writes, audit=audit, task_store=task_store),
         task_store=task_store,
         agent_card=agent_card,

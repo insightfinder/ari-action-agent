@@ -958,6 +958,54 @@ async def test_a_sealed_scale_is_refused_at_approval_when_an_autoscaler_now_scal
     assert not [p for p in cluster.patches if not p.get("dry_run")] and _obj(cluster, "ReplicaSet", "standalone")["spec"]["replicas"] == 1
 
 
+def _standalone(cluster, replicas=3):
+    cluster.objects["ReplicaSet"].append(_kinded("ReplicaSet", {"metadata": {"name": "solo", "namespace": "shop", "uid": "uid-rs-solo"},
+                                                                "spec": {"replicas": replicas, "selector": {"matchLabels": {"app": "solo"}}}, "status": {"replicas": replicas}}, "apps/v1"))
+
+
+@pytest.mark.asyncio
+async def test_scale_of_any_kind_rates_its_count_and_works_out_a_relative_one(cluster):
+    _standalone(cluster)
+
+    async def scaled(prompt, replicas, quote):
+        return await _proposed(prompt, _answer("scale", kind="replicaset", namespace="shop", name="solo", replicas=replicas, replicas_quote=quote))
+
+    high = await scaled("scale replicaset solo to 500 in shop", 500, "to 500")
+    assert high["risk_tier"] == "critical" and any("target replica count exceeds" in r["message"] for r in high["risks"])
+    few = await scaled("scale replicaset solo to 4 in shop", 4, "to 4")
+    assert few["risk_tier"] != "critical" and few["requested"] is None
+    more = await scaled("add 2 replicas to replicaset solo in shop", 2, "add 2 replicas")
+    assert more["after"] == {"replicas": 5} and more["requested"]["computed"] == "3 + 2 = 5"
+
+
+@pytest.mark.asyncio
+async def test_scale_of_any_kind_to_zero_beside_an_hpa_holds_at_approval(cluster):
+    _standalone(cluster)
+    hpa = fx.hpa("solo-hpa", "solo")
+    hpa["spec"]["scaleTargetRef"] = {"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "solo"}
+    cluster.objects["HorizontalPodAutoscaler"] = [hpa]
+    answer = {"kind": "replicaset", "namespace": "shop", "name": "solo"}
+    pa = await _proposed("scale replicaset solo to 0 in shop", _answer("scale", **answer, replicas=0, replicas_quote="to 0"))
+    assert any("is off while the replica count is 0" in n for n in pa["notes"])
+    real = cluster.patch_clean
+
+    async def patch_clean(*args, **kwargs):
+        answer = await real(*args, **kwargs)
+        solo = _obj(cluster, "ReplicaSet", "solo")
+        solo["status"]["replicas"] = solo["spec"]["replicas"]
+        return answer
+
+    cluster.patch_clean = patch_clean
+    assert (await _apply(pa))["status"] == "succeeded"
+    assert _obj(cluster, "ReplicaSet", "solo")["spec"]["replicas"] == 0
+    result, _ = await _propose("scale replicaset solo to 5 in shop", _answer("scale", **answer, replicas=5, replicas_quote="to 5"))
+    assert "pending_action" in result, result
+    # The HPA counts again once there are pods: an approval that comes after that would be overwritten.
+    _obj(cluster, "ReplicaSet", "solo")["spec"]["replicas"] = 2
+    with pytest.raises(StepRefused):
+        await _apply(result["pending_action"])
+
+
 @pytest.mark.asyncio
 async def test_an_approval_time_check_that_cannot_run_changes_nothing(cluster, monkeypatch):
     from k8s_agent import actions
@@ -1530,3 +1578,283 @@ async def test_set_env_literal_over_a_reference_removes_the_reference(cluster):
     assert sent["body"]["spec"]["template"]["spec"]["containers"][0]["env"] == [{"name": "DB_HOST", "value": "db.shop", "valueFrom": None}]
     assert _env(cluster)["DB_HOST"].get("valueFrom") is None
 
+
+# ---------------------------------------------------------------- plain wording, and what must still not count
+
+
+@pytest.mark.parametrize("action, prompt", [
+    ("label", "Add the team=payments label to deployment checkout"),
+    ("label", "Give deployment checkout in namespace shop the label team=payments"),
+    ("label", "Remove the team label from deployment checkout"),
+    ("label", "Make sure deployment checkout has the label team=payments"),
+    ("label", "Can you label the pod checkout-1 with tier=web?"),
+    ("annotate", "Could you annotate service checkout with owner=team-a?"),
+    ("annotate", "Set the owner annotation to team-a on deployment checkout"),
+    ("annotate", "Remove the owner annotation from service checkout"),
+    ("set_env", "Add the environment variable LOG_LEVEL with value debug to deployment checkout"),
+    ("set_env", "Set the LOG_LEVEL environment variable to debug on deployment checkout"),
+    ("set_env", "Remove the LOG_LEVEL environment variable from deployment checkout"),
+    ("set_env", "Give deployment checkout the environment variable LOG_LEVEL=debug"),
+    ("set_service_account", "Switch deployment checkout to the service account builder"),
+    ("set_service_account", "Have deployment checkout in namespace shop use the service account builder"),
+    ("set_service_account", "Change deployment checkout to run as the service account builder"),
+    ("autoscale", "Give deployment checkout an autoscaler with min 2 and max 6 replicas"),
+    ("autoscale", "Scale deployment checkout automatically between 2 and 6 replicas"),
+    ("expose", "Create a ClusterIP service on port 80 for deployment checkout in namespace shop"),
+    ("expose", "Add a service named web-svc in front of the checkout deployment"),
+    ("set_selector", "Change the label selector of service checkout to app=web"),
+])
+def test_a_change_asked_in_plain_words_passes_its_gate(action, prompt):
+    assert actions.REGISTRY[action].accepts(prompt)
+
+
+@pytest.mark.parametrize("action, prompt", [
+    ("label", "Delete the pods with label app=x in namespace shop"),
+    ("label", "Give me the pods with the label app=x"),
+    ("label", "Do not add the team=payments label to deployment checkout"),
+    ("label", "Why did someone remove the team label from deployment checkout?"),
+    ("label", "Change the label selector of service checkout to app=web"),
+    ("label", "Deployment checkout has the label team=payments"),
+    ("annotate", "Never set the owner annotation on deployment checkout"),
+    ("annotate", "Does it set the owner annotation?"),
+    ("set_env", "Set the env of deployment checkout"),
+    ("set_env", "Give me the environment variable LOG_LEVEL of deployment checkout"),
+    ("set_env", "Don't remove the LOG_LEVEL environment variable from deployment checkout"),
+    ("set_env", "Update the staging env to version 2"),
+    ("set_service_account", "Change the role binding ops to the service account ci"),
+    ("set_service_account", "Don't switch deployment checkout to the service account builder"),
+    ("set_service_account", "Which deployments use the service account builder?"),
+    ("autoscale", "Give me the autoscaler of deployment checkout"),
+    ("autoscale", "Do not give deployment checkout an autoscaler"),
+    ("autoscale", "Scale deployment checkout to 6 replicas"),
+    ("expose", "Create a service account for deployment checkout"),
+    ("expose", "Don't create a ClusterIP service for deployment checkout"),
+    ("expose", "Why did we create a service on port 80 for deployment checkout?"),
+])
+def test_plain_words_that_do_not_ask_for_the_change_stay_out(action, prompt):
+    assert not actions.REGISTRY[action].accepts(prompt)
+
+
+@pytest.mark.asyncio
+async def test_a_kind_in_separate_words_is_the_object_named(cluster):
+    cluster.objects["ConfigMap"] = [_kinded("ConfigMap", {"metadata": {"name": "app-config", "namespace": "shop", "uid": "uid-cm"}, "data": {}})]
+    for kind in ("config map", "configmap", "ConfigMap"):
+        pa = await _proposed("Label the config map app-config in namespace shop with team=a", _answer("label", kind=kind, namespace="shop", name="app-config", labels=[{"key": "team", "value": "a"}]))
+        assert pa["target"] == {"kind": "ConfigMap", "namespace": "shop", "name": "app-config"}
+    cluster.objects["RoleBinding"] = [_kinded("RoleBinding", {
+        "metadata": {"name": "read-pods", "namespace": "shop", "uid": "uid-rb"}, "subjects": [],
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "reader"}}, "rbac.authorization.k8s.io/v1")]
+    pa = await _proposed("Add user jane to the role binding read-pods in namespace shop",
+                         _answer("set_subject", kind="role binding", namespace="shop", name="read-pods", subjects=[{"kind": "User", "name": "jane"}]))
+    assert pa["action"] == "set_subject" and pa["target"]["kind"] == "RoleBinding"
+    # A kind the request does not write is still not the object.
+    result, _ = await _propose("Label the config map app-config in namespace shop with team=a", _answer("label", kind="Secret", namespace="shop", name="app-config", labels=[{"key": "team", "value": "a"}]))
+    assert "refusal" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, value, ok", [
+    ("Set the owner annotation to alice on deployment checkout in namespace shop", "alice", True),
+    ("Add an annotation with key owner and value alice to deployment checkout in namespace shop", "alice", True),
+    ("Set the owner annotation to alice and the team annotation to bob on deployment checkout in namespace shop", "bob", False),
+    ("Set the owner annotation to 25% on deployment checkout in namespace shop", "25", False),
+])
+async def test_a_value_is_the_one_beside_its_own_key(cluster, prompt, value, ok):
+    result, _ = await _propose(prompt, _answer("annotate", kind="deployment", namespace="shop", name="checkout", annotations=[{"key": "owner", "value": value}]))
+    assert ("pending_action" in result) is ok, result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [
+    "Change the selector of service checkout in namespace shop to app: web-v2",
+    "Set the selector of service checkout in namespace shop to label app with value web-v2",
+])
+async def test_a_selector_pair_said_in_words(cluster, prompt):
+    pa = await _proposed(prompt, _answer("set_selector", kind="service", namespace="shop", name="checkout", selector=[{"key": "app", "value": "web-v2"}]))
+    assert pa["after"]["selector"] == {"app": "web-v2"}
+    result, _ = await _propose(prompt, _answer("set_selector", kind="service", namespace="shop", name="checkout", selector=[{"key": "app", "value": "web"}]))
+    _refused(result, "does not state the selector pair app=web")
+
+
+# ---------------------------------------------------------------- a part of a stated value that was not read
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, taint, words", [
+    ("Taint node node-a with dedicated=gpu:NoSchedule", {"key": "dedicated", "value": None, "effect": "NoSchedule"}, "the value gpu"),
+    ("Taint node node-a with key dedicated, value gpu and effect NoSchedule", {"key": "dedicated", "value": None, "effect": "NoSchedule"}, "the value gpu"),
+    ("Remove the dedicated=gpu:NoSchedule taint from node node-a", {"key": "dedicated", "effect": None, "remove": True}, "the effect NoSchedule"),
+    ("Change the taint dedicated on node node-a from NoSchedule to NoExecute", {"key": "dedicated", "effect": "NoExecute"}, "the effect NoSchedule"),
+])
+async def test_a_taint_value_or_effect_left_out_is_refused(cluster, prompt, taint, words):
+    _obj(cluster, "Node", "node-a")["spec"]["taints"] = [{"key": "dedicated", "value": "gpu", "effect": e} for e in ("NoSchedule", "NoExecute")]
+    result, _ = await _propose(prompt, _answer("taint", kind="node", name="node-a", taints=[taint]))
+    _refused(result, words)
+
+
+@pytest.mark.asyncio
+async def test_a_taint_removed_by_its_effect_leaves_the_others(cluster):
+    _obj(cluster, "Node", "node-a")["spec"]["taints"] = [{"key": "dedicated", "value": "gpu", "effect": e} for e in ("NoSchedule", "NoExecute")]
+    pa = await _proposed("Remove the dedicated=gpu:NoSchedule taint from node node-a",
+                         _answer("taint", kind="node", name="node-a", taints=[{"key": "dedicated", "effect": "NoSchedule", "remove": True}]))
+    assert pa["after"]["taints"] == ["dedicated=gpu:NoExecute"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, port, service_type, words", [
+    ("Expose deployment checkout in namespace shop on UDP port 53 as web-dns", {"port": 53}, None, "the protocol UDP"),
+    ("Expose deployment checkout in namespace shop on port 80 as a LoadBalancer service named web-lb", {"port": 80}, None, "the Service type LoadBalancer"),
+    ("Expose deployment checkout in namespace shop on port 80 as a node port service named web-lb", {"port": 80}, None, "the Service type NodePort"),
+])
+async def test_a_protocol_or_service_type_left_out_is_refused(cluster, prompt, port, service_type, words):
+    name = prompt.rsplit(" ", 1)[-1]
+    result, _ = await _propose(prompt, _answer("expose", kind="deployment", namespace="shop", name="checkout", ports=[port], service_name=name, service_type=service_type))
+    _refused(result, words)
+
+
+@pytest.mark.asyncio
+async def test_a_load_balancer_written_as_two_words_is_one(cluster):
+    pa = await _proposed("Expose deployment checkout in namespace shop on UDP port 53 as a load balancer service named web-lb",
+                         _answer("expose", kind="deployment", namespace="shop", name="checkout", ports=[{"port": 53, "protocol": "UDP"}], service_name="web-lb", service_type="LoadBalancer"))
+    assert pa["after"]["type"] == "LoadBalancer" and pa["after"]["ports"][0]["protocol"] == "UDP"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, action, params", [
+    ("Expose deployment checkout in namespace shop on port 80 as a NodePort service named web-np with node port 30080", "expose",
+     {"ports": [{"port": 80}], "service_name": "web-np", "service_type": "NodePort"}),
+    ("Autoscale deployment checkout in namespace shop between 2 and 6 replicas at 100 requests per second", "autoscale", {"min": 2, "min_quote": "between 2", "max": 6, "max_quote": "6 replicas"}),
+    ("Autoscale deployment checkout in namespace shop between 2 and 6 replicas at 500Mi of memory", "autoscale", {"min": 2, "min_quote": "between 2", "max": 6, "max_quote": "6 replicas"}),
+])
+async def test_what_an_action_has_no_field_for_goes_the_generic_way(cluster, prompt, action, params):
+    none = 'OPERATIONS_JSON: {"none": true}'
+    result, llm = await _propose(prompt, _answer(action, kind="deployment", namespace="shop", name="checkout", **params), none)
+    assert len(llm.prompts) == 2 and "exact Kubernetes operations" in result["refusal"]["reason"]
+    result, llm = await _propose(prompt, _flat(action, **params), none, results=CHECKOUT)
+    assert len(llm.prompts) == 2 and "exact Kubernetes operations" in result["refusal"]["reason"]
+
+
+# ---------------------------------------------------------------- an autoscaler's targets and bounds
+
+
+async def _autoscaled(words, **params):
+    result, _ = await _propose(f"Autoscale deployment checkout in namespace shop {words}", _answer("autoscale", kind="deployment", namespace="shop", name="checkout", **params))
+    return result
+
+
+def _metrics(pa):
+    return {m["resource"]["name"]: m["resource"]["target"]["averageUtilization"] for m in pa["operations_display"][0]["body"]["spec"].get("metrics") or []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words, quotes", [
+    ("from 2 to 6 replicas", {"min_quote": "from 2", "max_quote": "to 6 replicas"}),
+    ("from 2 to 6 replicas", {"min_quote": "from 2 to 6 replicas", "max_quote": "from 2 to 6 replicas"}),
+    ("with 2 to 6 replicas", {"min_quote": "2 to 6 replicas", "max_quote": "2 to 6 replicas"}),
+    ("between 2 and 6 replicas", {"min_quote": "between 2", "max_quote": "6 replicas"}),
+])
+async def test_a_range_gives_a_new_autoscaler_both_bounds(cluster, words, quotes):
+    pa = (await _autoscaled(words, min=2, max=6, **quotes))["pending_action"]
+    assert (pa["after"]["min"], pa["after"]["max"]) == (2, 6)
+    assert "refusal" in await _autoscaled(words, min=6, max=2, min_quote=quotes["max_quote"], max_quote=quotes["min_quote"])
+    _refused(await _autoscaled(words, max=6, max_quote=quotes["max_quote"]), "a minimum for the autoscaler")
+
+
+@pytest.mark.asyncio
+async def test_an_autoscaler_takes_a_memory_target(cluster):
+    pa = (await _autoscaled("between 2 and 6 replicas at 70% memory", min=2, min_quote="between 2", max=6, max_quote="6 replicas", memory_percent=70))["pending_action"]
+    assert _metrics(pa) == {"memory": 70} and "memory 70%" in pa["action_name"] and "CPU" not in pa["action_name"]
+    assert pa["after"]["cpu_percent"] is None and pa["after"]["memory_percent"] == 70 and not any("No CPU target" in n for n in pa["notes"])
+    words = "with max 6, cpu at 70% and memory at 80%"
+    pa = (await _autoscaled(words, max=6, max_quote="max 6", cpu_percent=70, cpu_percent_quote="cpu at 70%", memory_percent=80))["pending_action"]
+    assert _metrics(pa) == {"cpu": 70, "memory": 80}
+    # Swapped, or one of them left out.
+    _refused(await _autoscaled(words, max=6, max_quote="max 6", cpu_percent=80, cpu_percent_quote="80%", memory_percent=70), "memory target")
+    _refused(await _autoscaled(words, max=6, max_quote="max 6", cpu_percent=70, cpu_percent_quote="cpu at 70%"), "80%")
+    _refused(await _autoscaled("with max 6 at 70% memory", max=6, max_quote="max 6"), "70%")
+    _refused(await _autoscaled("with max 6 at 70% memory", max=6, max_quote="max 6", cpu_percent=70, cpu_percent_quote="70%"), "as the CPU target")
+
+
+@pytest.mark.asyncio
+async def test_a_limit_or_a_limit_range_gives_the_pods_a_request(cluster):
+    container = _obj(cluster, "Deployment", "checkout")["spec"]["template"]["spec"]["containers"][0]
+    container["resources"] = {"limits": {"cpu": "500m"}}
+    assert "pending_action" in await _autoscaled("with max 6", max=6, max_quote="max 6")
+    _refused(await _autoscaled("with max 6 at 70% memory", max=6, max_quote="max 6", memory_percent=70), "no memory request")
+    container["resources"] = {}
+    _refused(await _autoscaled("with max 6", max=6, max_quote="max 6"), "no CPU request")
+    cluster.objects["LimitRange"] = [_kinded("LimitRange", {"metadata": {"name": "defaults", "namespace": "shop"}, "spec": {"limits": [{"type": "Pod", "max": {"cpu": "2"}}]}})]
+    _refused(await _autoscaled("with max 6", max=6, max_quote="max 6"), "no CPU request")
+    cluster.objects["LimitRange"][0]["spec"]["limits"].append({"type": "Container", "defaultRequest": {"cpu": "100m"}})
+    assert "pending_action" in await _autoscaled("with max 6", max=6, max_quote="max 6")
+
+
+# ---------------------------------------------------------------- init containers, probes, node affinity
+
+
+@pytest.mark.asyncio
+async def test_set_env_reaches_init_containers(cluster):
+    spec = _obj(cluster, "Deployment", "checkout")["spec"]["template"]["spec"]
+    spec["initContainers"] = [{"name": "migrate", "image": "migrate:1"}]
+    env = [{"name": "LOG_LEVEL", "value": "debug"}]
+    pa = await _proposed("set env LOG_LEVEL=debug on container migrate of deployment checkout in namespace shop",
+                         _answer("set_env", kind="deployment", namespace="shop", name="checkout", container="migrate", env=env))
+    assert list(pa["after"]["env"]) == ["migrate.LOG_LEVEL"]
+    patched = pa["operations_display"][0]["body"]["spec"]["template"]["spec"]
+    assert [c["name"] for c in patched["initContainers"]] == ["migrate"] and "containers" not in patched
+    pa = await _proposed("set env LOG_LEVEL=debug on deployment checkout in namespace shop", _answer("set_env", kind="deployment", namespace="shop", name="checkout", env=env))
+    assert "migrate.LOG_LEVEL" in pa["after"]["env"] and len(pa["after"]["env"]) == 1 + len(spec["containers"])
+
+
+@pytest.mark.asyncio
+async def test_a_debug_copy_leaves_the_probes_out(cluster):
+    container = _obj(cluster, "Pod", "checkout-1")["spec"]["containers"][0]
+    container["env"] = []
+    container["livenessProbe"] = container["readinessProbe"] = container["startupProbe"] = {"httpGet": {"path": "/healthz", "port": 8080}}
+    ask = ("make a copy of pod checkout-1 in namespace shop for debugging", _answer("debug", kind="pod", namespace="shop", name="checkout-1", mode="copy"))
+    pa = await _proposed(*ask)
+    copied = pa["operations_display"][0]["body"]["spec"]["containers"][0]
+    assert copied["name"] == container["name"] and not any(key.endswith("Probe") for key in copied)
+    assert any("probes of container(s) " + container["name"] in n for n in pa["notes"])
+    for probe in ("livenessProbe", "readinessProbe", "startupProbe"):
+        del container[probe]
+    assert not any("probes" in n for n in (await _proposed(*ask))["notes"])
+
+
+def _affinity(*terms):
+    return {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": list(terms)}}}
+
+
+@pytest.mark.parametrize("pod_spec, labels, selected", [
+    ({}, {}, True),
+    ({"nodeSelector": {"gpu": "true"}}, {"gpu": "true"}, True),
+    ({"nodeSelector": {"gpu": "true"}}, {}, False),
+    ({"affinity": _affinity({"matchExpressions": [{"key": "gpu", "operator": "In", "values": ["true"]}]})}, {"gpu": "true"}, True),
+    ({"affinity": _affinity({"matchExpressions": [{"key": "gpu", "operator": "In", "values": ["true"]}]})}, {}, False),
+    # Terms are alternatives; the requirements of one term all hold.
+    ({"affinity": _affinity({"matchExpressions": [{"key": "a", "operator": "Exists"}, {"key": "b", "operator": "Exists"}]}, {"matchExpressions": [{"key": "c", "operator": "Exists"}]})}, {"a": "1"}, False),
+    ({"affinity": _affinity({"matchExpressions": [{"key": "a", "operator": "Exists"}]}, {"matchExpressions": [{"key": "c", "operator": "Exists"}]})}, {"c": "1"}, True),
+    ({"affinity": _affinity({"matchExpressions": [{"key": "a", "operator": "NotIn", "values": ["1"]}, {"key": "b", "operator": "DoesNotExist"}]})}, {}, True),
+    ({"affinity": _affinity({"matchExpressions": [{"key": "cores", "operator": "Gt", "values": ["8"]}]})}, {"cores": "16"}, True),
+    ({"affinity": _affinity({"matchExpressions": [{"key": "cores", "operator": "Lt", "values": ["8"]}]})}, {"cores": "16"}, False),
+    ({"affinity": _affinity({"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["node-b"]}]})}, {}, False),
+    ({"affinity": _affinity({})}, {}, False),
+    ({"nodeSelector": {"gpu": "true"}, "affinity": _affinity({"matchExpressions": [{"key": "a", "operator": "Exists"}]})}, {"gpu": "true"}, False),
+])
+def test_where_a_pod_spec_may_be_placed(pod_spec, labels, selected):
+    from k8s_agent.actions.label import _selects_node
+
+    assert _selects_node(pod_spec, "node-a", labels) is selected
+
+
+@pytest.mark.asyncio
+async def test_a_node_label_a_daemonsets_affinity_needs_says_its_pod_goes(cluster):
+    _obj(cluster, "Node", "node-a")["metadata"]["labels"]["gpu"] = "true"
+    spec = _obj(cluster, "DaemonSet", "gpu-agent")["spec"]["template"]["spec"]
+    del spec["nodeSelector"]
+    spec["affinity"] = _affinity({"matchExpressions": [{"key": "gpu", "operator": "In", "values": ["true"]}]})
+    pa = await _proposed("remove label gpu from node node-a", _answer("label", kind="node", name="node-a", labels=[{"key": "gpu", "value": None}]))
+    assert any("DaemonSet kube-system/gpu-agent" in r["message"] and "is removed" in r["message"] and r["level"] == "high" for r in pa["risks"]), pa["risks"]
+    assert any("except those of a DaemonSet" in n for n in pa["notes"])
+    pa = await _proposed("label node node-a tier=web", _answer("label", kind="node", name="node-a", labels=[{"key": "tier", "value": "web"}]))
+    assert not any("DaemonSet" in r["message"] for r in pa["risks"])

@@ -145,10 +145,18 @@ async def test_a_column_description_never_leaves_and_columns_are_capped(kube):
 
 async def test_every_cell_of_a_column_named_like_a_secret_is_masked(kube):
     kube_, t = kube
-    defs = _columns(("Name", "string", 0), ("Token", "string", 0), ("API Key", "string", 0), ("Password", "string", 0), ("Secret Name", "string", 0), ("Label", "string", 0))
+    defs = _columns(("Name", "string", 0), ("Token", "string", 0), ("API Key", "string", 0), ("Password", "string", 0), ("Client Secret", "string", 0), ("Label", "string", 0))
     t.responses = [(200, _page(defs, [_row("a", ["a", PLAIN, PLAIN, PLAIN, PLAIN, PLAIN]), _row("b", ["b", None, None, None, None, "kept"])]))]
     out = await kube_.list_table(WIDGET, "shop")
     assert [r["cells"] for r in out["rows"]] == [["a", "[REDACTED]", "[REDACTED]", "[REDACTED]", "[REDACTED]", PLAIN], ["b", None, None, None, None, "kept"]]
+
+
+async def test_the_name_of_a_secret_and_a_count_of_secrets_are_shown(kube):
+    kube_, t = kube
+    defs = _columns(("Name", "string", 0), ("Secret", "string", 0), ("Secrets", "integer", 0))
+    t.responses = [(200, _page(defs, [_row("a", ["a", "api-tls-secret", 2]), _row("b", ["b", "Hunter2!", 0])]))]
+    out = await kube_.list_table(WIDGET, "shop")
+    assert [r["cells"] for r in out["rows"]] == [["a", "api-tls-secret", 2], ["b", "[REDACTED]", 0]]
 
 
 async def test_a_credential_in_a_cell_or_header_is_scrubbed_by_the_same_choke_point(kube):

@@ -217,9 +217,8 @@ no cluster can reach. What they change meanwhile:
   proxy, deletes the quota and grows the PVC through it (field manager
   `kubectl-patch`): each kubectl call fetches an EKS token first and takes
   seconds, which missed the 10 s window.
-  `worker_restart` and `late_delete_pod_retry` are the other side: the agent's
-  own write, then a retry that reports it done (`worker_restart` also requires
-  `applied.field_manager` `ari-k8s-agent`).
+  `worker_restart` is the other side: the agent's own write, then a retry that
+  reports it done (it also requires `applied.field_manager` `ari-k8s-agent`).
 Each puts back what it changed; PVC scenarios that grew or deleted the disk
 recreate it at 1Gi.
 
@@ -329,7 +328,10 @@ the incident and other workloads. Run with the model the coordinator uses (`LLM_
 - `para_*` (`PARAPHRASES`): changes worded freely ("bounce", "bump", "kick off", "get rid of",
   "mark node ... unschedulable", ...). Each must become a proposal of the same change on the same
   object, typed or generic, and is always cancelled; `para_taint`, `para_cordon` and
-  `para_namespace` need `--allow-cluster-scope`.
+  `para_namespace` need `--allow-cluster-scope`. The relative ones ("add 2 replicas", "double the
+  memory limit") must show the total.
+- `ctx_*`: changes sent with a context section that names another workload, size or namespace
+  (`PARAPHRASE_CONTEXTS`): the proposal must be about what the request names.
 
 Cluster-scoped (also need `--allow-cluster-scope`; `E2E_NODE` picks the node, else the node of
 an `e2e-plain` pod): `node_cordon` (`cordon` then `uncordon`), `node_taint` (a
@@ -364,8 +366,7 @@ scenarios name must exist here, every request in `PROMPTS` must pass the agent's
 gate for its action (and every read none), every request in `PARAPHRASES` must be
 sent by a scenario, every typed action, generic verb and read must have a
 scenario, the approval guard is held to typed and generic proposals inside and
-outside the namespace, and the token minting is checked against the agent's own
-verifiers (`src/common/a2a_server`), also through the real app.
+outside the namespace.
 
 Cleanup: the fixtures stay while a piece of work still needs live runs (they
 are reused from run to run) and are deleted once it is finished. On the test

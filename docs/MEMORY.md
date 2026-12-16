@@ -7689,7 +7689,7 @@ INPUT_REQUIRED with the text ending "The proposal is unchanged and still waiting
 Not verified live: the card extension with approval keys configured (unit test only).
 Swap recipe note from that session: env vars added with kubectl set env during a swap survive the HelmRelease resume
 (Helm's three-way merge keeps fields the chart does not own); remove them with kubectl set env VAR- before or after
-reconciling. Left on test by that run: Secret insightfinder/mcp-service-k8s-approval-key (user-created).
+reconciling. Left on test by that run: Secret insightfinder/mcp-service-k8s-approval-key (user-created; deleted 2026-12-16, unused since signing was removed).
 
 
 ## 2026-12-14 - Interface doc checked by a second doc-only caller: reads, generic operations, request tokens (II-25901)
@@ -8150,4 +8150,58 @@ toward that cap, so a long answer could come back partial or empty and be used a
   secret_rotate_and_delete). That image carried this branch's client.py, without the Kimi (moonshotai) support that only
   `test` has, so Kimi requests to the k8s agent on test failed from about 02:33 to 03:13 UTC. Replaced by 2612160306-test,
   built from the merged tree: real_instance_health, read_rollout_status and delete_by_label passed on each model.
+  Jenkins then built 2612160321-test from the pushed `test` (b3b2ef3), now running for worker and API: the same three
+  scenarios passed on each model.
   The Kimi call on `test` still has its own 4096 default and no cut-off check. Not run: the full e2e on this image, a cut-off answer inside a deployed task, oncall live.
+
+## 2026-12-16 - Full review of the k8s agent and its fixes (II-25901)
+
+A review of the k8s agent's code, tests and docs found errors that the suite did not cover. All findings rated P1 or P2
+and the documentation errors are fixed on the feature branch, each with a regression test. What changed, and why:
+
+- Request and background are separate (stepkit.py: `split_request`, `request_only`). The coordinator appends "## Context
+  from previous steps" and "## Current time"; an object, size or action named only there could become the target of the
+  change. Gates and stated values now read the request alone. Tests: tests/test_k8s_request_context.py.
+- Relative amounts (tools/amounts.py): "add 2 replicas", "by 512Mi", "double" are worked out from the value now, with
+  words and sum in `requested`. "by N" could be taken as the total, which turned an increase into a decrease.
+- Generic operations: a selector written outside `options` is no longer dropped (it widened a delete to every object);
+  taking finalizers off is not reversible; a delete that narrows its objects ("failed", "except x") never becomes every
+  object; a request for two changes to one workload is planned whole. Typed actions that cannot hold a stated value hand
+  over to the generic path instead of dropping it.
+- Generic path, model answers: JSON that does not parse is asked for once more (claude-haiku-4-5 leaves out a closing
+  brace of a nested patch; the refusal used to blame the request). A selector that wants one key to have two values is
+  answered with an error instead of an empty list. When every read finds nothing, the refusal says what was looked for.
+- Wording gates: many ordinary phrasings are accepted. A verb inside a name is not a request: "set the image to
+  registry.k8s.io/pause:3.9" was read as a second change, a rollout pause.
+- Redaction: more secret names (`*_PASS`, `*_KEY`, `*_AUTH`), name/value pairs inside text, and every annotation of a
+  Secret that copies its manifest. Useful values that are not secret (booleans, counts, Secret names) are shown.
+- Reads: table filters are compared as the request words them (tools/table_filters.py), and one that cannot be compared
+  is reported instead of matching nothing. Pod status as kubectl prints it, event series times, node events, init
+  containers and sidecars, StatefulSets and DaemonSets in health reports.
+- Verification: StatefulSet partitions and OrderedReady, init container failures, paused and 0-replica workloads, HPAs at
+  0 replicas. `expand_pvc` is `reversible: false`.
+- common/ (every agent kind): the request's keys are taken off the message before a task is stored; a cancel always
+  reaches the workflow, also after an API restart; a finished task does not change state again; the single-use record
+  counts only once it is on disk; a plain message on a running task returns it unchanged; finished tasks leave the API's
+  memory; a refused or cut-off model answer is an error.
+- Docs: docs/K8S_AGENT_INTERFACE.md is updated for all of the above (section 12 lists the added fields; the contract stays
+  0.2.0). The removed signing settings are gone from README.md and .env.example.
+- Correction to the entry above on the LLM output limit: the k8s kind does honour `llm.max_tokens`. The request's config is
+  passed on unvalidated, so the field is not dropped.
+
+Existing tests whose expectation changed, because the behaviour did: the audit test now sees the cancel as accepted; the
+.env.example test leaves out five settings that exist only to be refused; the masked-column test uses the header "Client
+Secret"; `test_scale_refuses_negative_and_unquoted_numbers` uses "to a few". The fake cluster now honours `status.phase`.
+
+Verified on the final code (Python 3.12): unit suite 4972 passed, 3 skipped. tests/integration/kind 60 passed on a local
+three-node kind cluster (Kubernetes 1.37, Flux CRDs). tests/integration/fullstack 45 passed (API, Temporal, worker pod).
+Real models against the fake cluster, 42 requests three times each on claude-haiku-5-5 and claude-haiku-4-5: no wrong
+target or amount proposed. After that run only the generic path's answer handling changed; three requests were run again
+eight times each on claude-haiku-4-5.
+Not verified: nothing is deployed, so the live e2e on test has not run, including the new scenarios of
+scripts/k8s_agent_live_test.py (para_scale_by, para_memory_by, para_undo, ctx_restart, ctx_scale, ctx_pvc and others).
+The review's P3 findings are not fixed.
+
+Known and left: task files written before this fix can hold a key until the 7-day prune. "Evict pod X" is not read as a
+pod delete, and "half a core" is not understood. A value such as `DATABASE_URL=hunter2pw`, with nothing that marks it as a
+credential, is not masked. claude-haiku-4-5 sometimes invents an object in "all except x" deletes; the dry run refuses it.

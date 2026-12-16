@@ -136,12 +136,17 @@ class Index:
         return catalog.custom(r["group"], r["version"], r["plural"], r["kind"], r["namespaced"], tuple(r["verbs"]), r["subresources"])
 
     def table(self) -> list[dict]:
-        """One row per resource in its preferred version, as `kubectl api-resources` lists them."""
+        """One row per resource, as `kubectl api-resources` lists them: in its group's preferred version, or in the first
+        version that serves it when the preferred one does not (Gateway API's ReferenceGrant)."""
+        shown: dict = {}
+        for r in self.resources:
+            at = (r["group"], r["plural"])
+            if at not in shown or (r["preferred"] and not shown[at]["preferred"]):
+                shown[at] = r
         rows = [
             {"kind": r["kind"], "apiVersion": _api_version(r), "name": r["plural"], "shortNames": r["short_names"],
              "namespaced": r["namespaced"], "verbs": r["verbs"], "subresources": sorted(r["subresources"])}
-            for r in self.resources
-            if r["preferred"]
+            for r in shown.values()
         ]
         return sorted(rows, key=lambda row: (row["apiVersion"], row["name"]))
 

@@ -300,3 +300,101 @@ async def test_a_json_patch_that_writes_approved_into_a_condition_field_counts_a
     assert not operations.approves_certificate(op([{"op": "add", "path": "/status/conditions/-", "value": {"type": "Denied", "status": "True", "reason": "x"}}]))
     assert not operations.approves_certificate(op([{"op": "replace", "path": "/status", "value": {"conditions": [{"type": "Denied", "status": "True"}]}}]))
     assert not operations.approves_certificate(op([{"op": "test", "path": "/metadata/uid", "value": "u"}]))
+
+
+# ---------------------------------------------------------------- finalizers
+
+
+def _held(cluster, *finalizers, deleting=False):
+    obj = {"kind": "ConfigMap", "metadata": {"name": "held", "namespace": P, "uid": "uid-held", "finalizers": list(finalizers)}, "data": {"a": "1"}}
+    if deleting:
+        obj["metadata"]["deletionTimestamp"] = fx.iso(5)
+    cluster.objects.setdefault("ConfigMap", []).append(obj)
+
+
+def _held_op(verb="patch", **fields):
+    return {"verb": verb, "kind": "ConfigMap", "namespace": P, "name": "held", **fields}
+
+
+@pytest.mark.parametrize("op", [
+    _held_op(patch_type="merge", body={"metadata": {"finalizers": None}}),
+    _held_op(patch_type="merge", body={"metadata": {"finalizers": []}}),
+    _held_op(patch_type="merge", body={"metadata": {"finalizers": ["b.io/two"]}}),
+    _held_op(patch_type="strategic", body={"metadata": {"$deleteFromPrimitiveList/finalizers": ["a.io/one"]}}),
+    _held_op(patch_type="json", body=[{"op": "remove", "path": "/metadata/finalizers"}]),
+    _held_op(patch_type="json", body=[{"op": "remove", "path": "/metadata/finalizers/0"}]),
+    _held_op(patch_type="json", body=[{"op": "replace", "path": "/metadata/finalizers", "value": ["b.io/two"]}]),
+    _held_op("update", body={"metadata": {"name": "held", "namespace": P}, "data": {"a": "1"}}),
+])
+@pytest.mark.parametrize("deleting", [False, True])
+async def test_taking_finalizers_off_is_high_and_not_reversible(cluster, op, deleting):
+    _held(cluster, "a.io/one", "b.io/two", deleting=deleting)
+    pa = await _pa(op)
+    assert pa["risk_tier"] == "high" and pa["reversible"] is False
+    assert pa["operations_display"][0]["risk_tier"] == "high" and pa["operations_display"][0]["reversible"] is False
+    assert any("a.io/one" in r["message"] for r in pa["risks"])
+    assert any("already being deleted" in r["message"] for r in pa["risks"]) is deleting
+
+
+@pytest.mark.parametrize("op", [
+    _held_op(patch_type="merge", body={"data": {"a": "2"}}),
+    _held_op(patch_type="merge", body={"metadata": {"labels": {"x": "y"}}}),
+    _held_op(patch_type="merge", body={"metadata": {"finalizers": ["a.io/one", "c.io/three"]}}),
+    _held_op(patch_type="strategic", body={"metadata": {"finalizers": ["c.io/three"]}}),
+    _held_op(patch_type="json", body=[{"op": "add", "path": "/metadata/finalizers/-", "value": "c.io/three"}]),
+    _held_op("update", body={"metadata": {"name": "held", "namespace": P, "finalizers": ["a.io/one"]}, "data": {"a": "2"}}),
+])
+async def test_a_write_that_keeps_the_finalizers_is_rated_as_before(cluster, op):
+    _held(cluster, "a.io/one")
+    pa = await _pa(op)
+    assert not any("finalizer" in r["message"] for r in pa["risks"]) and pa["reversible"] is True
+
+
+async def test_finalizing_a_namespace_is_not_reversible(cluster):
+    pa = await _pa({"verb": "update", "kind": "Namespace", "name": P, "subresource": "finalize", "body": {"metadata": {"name": P}, "spec": {"finalizers": []}}})
+    assert pa["risk_tier"] in ("high", "critical") and pa["reversible"] is False and any("finalizers" in r["message"] for r in pa["risks"])
+
+
+# ---------------------------------------------------------------- a pod template in any kind
+
+
+def _op_of(kind, group, body, patch_type=None, verb="create"):
+    return {"verb": verb, "kind": kind, "name": "x", "namespace": P, "resource": {"group": group}, "body": body, "patch_type": patch_type}
+
+
+_TEMPLATE = {"spec": {"hostNetwork": True, "serviceAccountName": "builder", "containers": [
+    {"name": "a", "image": "a:1", "securityContext": {"privileged": True}, "env": [{"name": "X", "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}}]}]}}
+
+
+@pytest.mark.parametrize("kind, group, body", [
+    ("ReplicationController", "", {"spec": {"template": _TEMPLATE}}),
+    ("Rollout", "argoproj.io", {"spec": {"template": _TEMPLATE}}),
+    ("PodTemplate", "", {"template": _TEMPLATE}),
+    ("ScaledJob", "keda.sh", {"spec": {"jobTargetRef": {"template": _TEMPLATE}}}),
+])
+async def test_a_pod_template_of_any_kind_is_rated(kind, group, body):
+    facts = operations.template_facts(_op_of(kind, group, body))
+    assert facts["touches_secrets"] is True and len(facts["reasons"]) == 4 == len(set(facts["reasons"])), facts
+    plain = {"spec": {"template": {"spec": {"containers": [{"name": "a", "image": "a:1"}]}}}}
+    assert operations.template_facts(_op_of(kind, group, plain)) == {"reasons": [], "touches_secrets": False}
+
+
+async def test_a_partial_template_of_another_kind_is_rated():
+    facts = operations.template_facts(_op_of("Rollout", "argoproj.io", {"spec": {"template": {"spec": {"hostPID": True}}}}, "merge", "patch"))
+    assert facts["reasons"]
+    step = {"op": "replace", "path": "/spec/template/spec/containers/0/securityContext", "value": {"privileged": True}}
+    assert operations.template_facts(_op_of("Rollout", "argoproj.io", [step], "json", "patch"))["reasons"]
+    # The same words outside a pod template say nothing about a pod.
+    assert not operations.template_facts(_op_of("ConfigMap", "", [{"op": "add", "path": "/data/note", "value": "hostNetwork secretName"}], "json", "patch"))["reasons"]
+
+
+@pytest.mark.parametrize("step, secret", [
+    ({"op": "add", "path": "/spec/template/spec/volumes/-", "value": {"name": "v", "projected": {"sources": [{"secret": {"name": "db"}}]}}}, True),
+    ({"op": "add", "path": "/spec/template/spec/volumes/0/projected/sources/-", "value": {"secret": {"name": "db"}}}, True),
+    ({"op": "replace", "path": "/spec/template/spec/volumes/0/projected/sources", "value": [{"secret": {"name": "db"}}]}, True),
+    ({"op": "replace", "path": "/spec/template/spec/volumes/0/projected/sources/0/secret/name", "value": "db"}, True),
+    ({"op": "add", "path": "/spec/template/spec/volumes/-", "value": {"name": "v", "projected": {"sources": [{"configMap": {"name": "c"}}]}}}, False),
+    ({"op": "remove", "path": "/spec/template/spec/volumes/0/projected/sources/0"}, False),
+])
+async def test_a_json_patch_that_projects_a_secret_touches_secrets(step, secret):
+    assert operations.template_facts(_op_of("Deployment", "apps", [step], "json", "patch"))["touches_secrets"] is secret

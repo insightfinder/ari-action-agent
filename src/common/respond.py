@@ -192,4 +192,7 @@ async def run(ctx: StepContext) -> dict:
     )
 
     message = await llm_complete(ctx.config["llm"], system_prompt, user_prompt)
+    if not message.strip():
+        # As an error the step is tried again, and after that the caller gets the workflow's fixed text, not a blank reply.
+        raise RuntimeError("the model wrote an empty reply")
     return {"message": message}

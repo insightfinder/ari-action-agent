@@ -22,7 +22,7 @@ from common.models.plan import Plan, Step  # noqa: E402
 from test_k8s_capabilities import ScriptedLLM, _change, _ctx, _resolved  # noqa: E402
 
 from k8s_agent import actions, meta as k8s_meta, stepkit  # noqa: E402
-from k8s_agent.actions import request_level  # noqa: E402
+from k8s_agent.actions import kube_operations, request_level  # noqa: E402
 from k8s_agent.capabilities import apply_approved_change, propose_change, read_resources  # noqa: E402
 from k8s_agent.tools import catalog, client, discovery, kube_read, operations, read, rollout, sealing, typed_objects, write  # noqa: E402
 
@@ -567,6 +567,45 @@ async def test_no_operations_means_no_proposal(cluster):
     assert "Which workload to change is not clear" in result["refusal"]["reason"] and result["refusal"]["candidates"] == unclear["find_workload"]["candidates"]
     result, _ = await _propose("hello", "no json here")
     assert "does not ask for a change" in result["refusal"]["reason"] and not cluster.creates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selector, reason", [
+    ("status.phase=Succeeded", "Found none: pods in namespace shop matching status.phase=Succeeded."),
+    (None, "does not ask for a change"),  # the read found pods: why the model wrote nothing is not known
+])
+async def test_a_request_about_objects_that_do_not_exist_says_so(cluster, selector, reason):
+    look = {"verb": "list", "kind": "pods", "namespace": "shop", **({"fieldSelector": selector} if selector else {})}
+    result, _ = await _propose("get rid of all completed pods in namespace shop", _reads(look), "OPERATIONS_JSON: " + json.dumps({"none": True}))
+    assert reason in result["refusal"]["reason"] and not cluster.deletes
+
+
+@pytest.mark.asyncio
+async def test_an_answer_with_a_brace_left_out_is_asked_for_again(cluster):
+    """A model drops a closing brace of a nested patch now and then; the request is not what is wrong with that."""
+    whole = _ops({"verb": "patch", "kind": "ConfigMap", "namespace": "shop", "name": "app-config", "body": {"data": {"mode": "b"}}})
+    broken = whole.replace('"b"}}}', '"b"}}')
+    assert broken != whole
+    prompt = "change mode of configmap app-config in namespace shop to b"
+    result, llm = await _propose(prompt, broken, whole)
+    assert result["pending_action"]["categories"] == ["patch:ConfigMap"] and "could not be read as JSON" in llm.prompts[-1]
+    result, llm = await _propose(prompt, broken, broken)
+    assert "send it again" in result["refusal"]["reason"] and "does not ask" not in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field, selector", [("fieldSelector", "status.phase=Succeeded,status.phase=Failed"), ("labelSelector", "app=a, app==b")])
+async def test_a_selector_no_object_can_meet_is_not_read_as_none(cluster, field, selector):
+    """ "Completed" written as both phases at once matches nothing on any cluster: the model is told, and gets to ask again."""
+    look = {"verb": "list", "kind": "pods", "namespace": "shop", field: selector}
+    prompt = "get rid of all completed pods in namespace shop"
+    result, llm = await _propose(prompt, _reads(look), "OPERATIONS_JSON: " + json.dumps({"none": True}))
+    assert "make one read" in llm.prompts[-1] and "Found none" not in result["refusal"]["reason"]
+
+
+@pytest.mark.parametrize("selector", ["status.phase=Failed,spec.nodeName=a", "status.phase!=Running,status.phase!=Pending", "app in (a,b),tier=x", "app=a,app=a", ""])
+def test_a_selector_that_can_be_met_is_read(selector):
+    assert kube_operations._impossible({"fieldSelector": selector, "labelSelector": selector}) is None
 
 
 @pytest.mark.asyncio
@@ -1763,3 +1802,90 @@ async def test_the_generic_verify_window_leaves_out_the_time_spent_executing(mon
     start = clock["t"]
     await kube_operations.apply(ctx, proposal, lambda c, p: None)
     assert clock["t"] - start <= ctx.step_deadline_seconds - kube_operations._VERIFY_MARGIN_SECONDS
+
+
+# ---------------------------------------------------------------- fields in the wrong place
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op, options", [
+    ({"verb": "deletecollection", "kind": "Pod", "namespace": "shop", "labelSelector": "app=x"}, {"labelSelector": "app=x"}),
+    ({"verb": "deletecollection", "kind": "Pod", "namespace": "shop", "fieldSelector": "status.phase=Failed", "options": {"gracePeriodSeconds": 0}},
+     {"fieldSelector": "status.phase=Failed", "gracePeriodSeconds": 0}),
+    ({"verb": "delete", "kind": "Pod", "namespace": "shop", "name": "checkout-1", "gracePeriodSeconds": 5}, {"gracePeriodSeconds": 5}),
+    ({"verb": "delete", "kind": "Pod", "namespace": "shop", "name": "checkout-1", "body": {"kind": "DeleteOptions", "apiVersion": "v1", "propagationPolicy": "Orphan"}}, {"propagationPolicy": "Orphan"}),
+    ({"verb": "delete", "kind": "Pod", "namespace": "shop", "name": "checkout-1", "labelSelector": None, "container": None}, {}),
+])
+async def test_an_option_written_beside_the_options_is_one(cluster, op, options):
+    got = (await _normalized(cluster, op)).get("options") or {}
+    assert {k: got.get(k) for k in options} == options and not set(got) - set(options) - {"propagationPolicy"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op, words", [
+    ({"verb": "deletecollection", "kind": "Pod", "namespace": "shop", "selector": "app=x"}, ["unknown field(s)", "selector", "labelSelector"]),
+    ({"verb": "deletecollection", "kind": "Pod", "namespace": "shop", "names": ["checkout-1"]}, ["unknown field(s)", "names"]),
+    ({"verb": "deletecollection", "kind": "Pod", "namespace": "shop", "labelSelector": "app=x", "options": {"labelSelector": "app=y"}}, ["given twice"]),
+    ({"verb": "delete", "kind": "Pod", "namespace": "shop", "name": "checkout-1", "labelSelector": "app=x"}, ["labelSelector"]),
+    ({"verb": "delete", "kind": "Pod", "namespace": "shop", "name": "checkout-1", "body": {"dryRun": ["All"]}}, ["dryRun"]),
+    ({"verb": "patch", "kind": "Deployment", "namespace": "shop", "name": "checkout", "body": {"spec": {"replicas": 2}}, "replicas": 3}, ["unknown field(s)", "replicas"]),
+])
+async def test_a_field_an_operation_does_not_have_is_refused(cluster, op, words):
+    with pytest.raises(operations.OperationRejected) as caught:
+        await _normalized(cluster, op)
+    assert all(word in str(caught.value) for word in words), str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_the_refusal_of_an_unknown_field_names_it(cluster):
+    result, _ = await _propose("evict the pods of app x in namespace shop", _ops({"verb": "deletecollection", "kind": "Pod", "namespace": "shop", "selector": "app=x"}))
+    assert "unknown field(s) for deletecollection: selector" in result["refusal"]["reason"] and not cluster.collection_deletes
+
+
+@pytest.mark.asyncio
+async def test_a_kind_in_separate_words_resolves(cluster):
+    for kind in ("config map", "config-map", "Config Maps"):
+        assert (await _normalized(cluster, {"verb": "delete", "kind": kind, "namespace": "shop", "name": "app-config"}))["kind"] == "ConfigMap"
+    assert operations.kind_name("widgets.my-group.io") == "widgets.my-group.io"
+    with pytest.raises(operations.OperationRejected):
+        await _normalized(cluster, {"verb": "delete", "kind": "no such kind", "namespace": "shop", "name": "x"})
+
+
+@pytest.mark.asyncio
+async def test_a_secret_reference_under_a_name_reads_mask_is_still_dry_run(cluster):
+    op = {"verb": "create", "kind": "ConfigMap", "namespace": "shop", "name": "copied", "body": {"data": {"password": {"$secretRef": {"name": "db-creds", "key": "password"}}}}}
+    pa = await _proposed("copy the password of secret db-creds into a new configmap copied", op)
+    assert pa["dry_run"]["status"] == "ok" if isinstance(pa["dry_run"], dict) and "status" in pa["dry_run"] else pa["dry_run"]
+    exact = await _normalized(cluster, op)
+    assert not operations.sets_hidden_values(operations.placeholder_refs(exact))
+    # A literal under that name is still one whose dry run could test a guess.
+    literal = await _normalized(cluster, {"verb": "patch", "kind": "Secret", "namespace": "shop", "name": "db-creds", "body": {"stringData": {"password": "guess"}}})
+    assert operations.sets_hidden_values(literal)
+    assert operations.sets_hidden_values({**exact, "body": {"data": {"password": "<value of Secret shop/db-creds key password> and a guess"}}})
+
+
+# ---------------------------------------------------------------- what is checked after the last operation
+
+
+@pytest.mark.asyncio
+async def test_an_operation_a_later_one_wrote_over_is_not_reported_unconfirmed(cluster):
+    base = {"kind": "ConfigMap", "namespace": "shop", "name": "app-config"}
+    pa = await _proposed("set mode to b, then to c, in configmap app-config", {**base, "verb": "patch", "body": {"data": {"mode": "b"}}}, {**base, "verb": "patch", "body": {"data": {"mode": "c"}}})
+    done = (await _apply(pa))["action_result"]
+    assert done["status"] == "succeeded", done
+    first, second = (o["verification"] for o in done["operations"])
+    assert first == {"ok": True, "checked": False, "superseded_by": 1} and second["ok"] is True and "superseded_by" not in second
+
+
+@pytest.mark.parametrize("spec, updated, done", [
+    ({"replicas": 4, "updateStrategy": {"type": "RollingUpdate", "rollingUpdate": {"partition": 3}}}, 1, True),
+    ({"replicas": 4, "updateStrategy": {"type": "RollingUpdate", "rollingUpdate": {"partition": 3}}}, 0, False),
+    ({"replicas": 4, "updateStrategy": {"type": "RollingUpdate", "rollingUpdate": {"partition": 9}}}, 0, True),
+    ({"replicas": 4, "updateStrategy": {"type": "RollingUpdate"}}, 1, False),
+    ({"replicas": 4}, 4, True),
+])
+def test_a_partitioned_statefulset_is_settled_without_the_pods_below_the_partition(spec, updated, done):
+    from k8s_agent.actions import kube_operations
+
+    obj = {"kind": "StatefulSet", "metadata": {"generation": 2}, "spec": spec, "status": {"observedGeneration": 2, "replicas": 4, "readyReplicas": 4, "updatedReplicas": updated}}
+    assert kube_operations._settled(obj)[0] is done

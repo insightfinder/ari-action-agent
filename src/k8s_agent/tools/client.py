@@ -72,7 +72,7 @@ from kubernetes.stream import portforward as _k8s_portforward
 from ..stepkit import untrusted_block
 from . import catalog, discovery, sealing
 from .catalog import Kind
-from .redact import REDACTED, bounded, names_secret_column, redact_obj, redact_text
+from .redact import REDACTED, bounded, is_secret_value, names_secret_column, redact_obj, redact_text, shown_in_secret_column
 
 FIELD_MANAGER = "ari-k8s-agent"
 logger = structlog.get_logger()
@@ -110,6 +110,9 @@ MAX_TEXT_BYTES = 64_000
 MAX_LOG_LINES = 2000
 
 _LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration"
+# Other appliers' copies of the manifest they applied (kapp, Rancher, banzaicloud's objectmatcher), compressed or not.
+_APPLIED_COPIES = frozenset({"kapp.k14s.io/original", "objectset.rio.cattle.io/applied", "banzaicloud.com/last-applied"})
+WITHHELD_COPY = f"{REDACTED} (a copy of the applied manifest is not shown)"
 _AGGREGATED_ACCEPT = (
     "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,"
     "application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,application/json"
@@ -222,25 +225,21 @@ def mask_values(values, encoded: bool):
     return out
 
 
-def _names_a_secret(name) -> bool:
-    """Whether `name` (an env var, a flag) is one `redact_obj` treats as naming a secret."""
-    return isinstance(name, str) and bool(name) and redact_obj({name: "x"})[name] == REDACTED
-
-
 def _scrub_pairs(obj):
     """What `redact_obj` cannot see because the name and the value are siblings, not a key and its value:
-    `{"name": "DB_PASSWORD", "value": ...}` (a container's env, a Helm parameter) and `["--token", ...]`
-    (args, a command)."""
+    `{"name": "DB_PASSWORD", "value": ...}` (a container's env, a Helm parameter; `key` in place of `name` too) and
+    `["--token", ...]` (args, a command)."""
     if isinstance(obj, dict):
         out = {key: _scrub_pairs(value) for key, value in obj.items()}
-        if isinstance(out.get("value"), (str, int, float)) and not isinstance(out.get("value"), bool) and _names_a_secret(out.get("name")):
-            out["value"] = REDACTED
+        for value in ("value", "stringValue"):
+            if any(is_secret_value(out.get(name), out.get(value)) for name in ("name", "key")):
+                out[value] = REDACTED
         return out
     if isinstance(obj, list):
         out = [_scrub_pairs(item) for item in obj]
         for i in range(1, len(out)):
             flag = out[i - 1]
-            if isinstance(out[i], str) and isinstance(flag, str) and flag.startswith("-") and "=" not in flag and _names_a_secret(flag.lstrip("-")):
+            if isinstance(out[i], str) and isinstance(flag, str) and flag.startswith("-") and is_secret_value(flag.lstrip("-"), out[i]):
                 out[i] = REDACTED
         return out
     return obj
@@ -320,19 +319,71 @@ def _keep_masks(original, scrubbed):
     return scrubbed
 
 
+_ENCODED = re.compile(r"[A-Za-z0-9+/=_\s-]{32,}")
+
+
+def _compressed(text: str) -> bool:
+    """Whether `text` is base64 of something compressed (gzip, zlib, zstd, zip)."""
+    if not _ENCODED.fullmatch(text):
+        return False
+    try:
+        data = base64.b64decode(text.strip()[:8].replace("-", "+").replace("_", "/"), validate=True)
+    except ValueError:
+        return False
+    return data.startswith((b"\x1f\x8b", b"x\x9c", b"x\x01", b"x\xda", b"\x28\xb5\x2f\xfd", b"PK\x03\x04"))
+
+
+_SECRET_MANIFEST = re.compile(r"\bkind\\*[\"']?\s*:\s*\\*[\"']?Secret\b|\b(?:stringData|data)\\*[\"']?\s*:\s*\{")
+
+
+def _shown_annotations(annotations: dict, secret: bool) -> dict:
+    """An object's annotations without the copies of its manifest that appliers keep in them: what a manifest holds
+    (a Secret's data, a container's env) is shown sanitized from the object itself, and a compressed or encoded copy
+    could not be scrubbed. In a Secret's, anything that looks like a manifest of one counts as a copy, whoever wrote it."""
+    def copy(key, value) -> bool:
+        return key in _APPLIED_COPIES or (isinstance(value, str) and (_compressed(value) or (secret and bool(_SECRET_MANIFEST.search(value)))))
+
+    return {k: WITHHELD_COPY if copy(k, v) else v for k, v in annotations.items() if k != _LAST_APPLIED}
+
+
+def _without_own_values(annotations: dict, secret: dict) -> dict:
+    """A Secret's annotations (or labels) with that Secret's own values (as text, base64 or escaped) replaced. In a dry run's answer
+    (`without_fingerprints`) every one is `[SET ...]` instead: one that the request set would otherwise tell, by
+    being replaced or not, whether it equals a value of the Secret."""
+    values = []
+    for key, encoded in (("data", True), ("stringData", False)):
+        for value in (secret.get(key) or {}).values() if isinstance(secret.get(key), dict) else ():
+            if not isinstance(value, str) or not value:
+                continue
+            values += [value, value.rstrip("=")] if encoded else [value, value.strip()]
+            if encoded:
+                with contextlib.suppress(ValueError):  # not base64, or binary: only its encoded form can be recognised
+                    text = base64.b64decode(value, validate=True).decode("utf-8")
+                    values += [text, text.strip()]
+    if not values:
+        return annotations
+    if _no_fingerprints.get():
+        return {k: mask(v) for k, v in annotations.items()}
+    longest = max((len(str(v)) for v in annotations.values()), default=0)
+    return _replace_literals(annotations, scrub_literals(v for v in values if _MIN_SCRUBBED_CHARS <= len(v) <= longest))
+
+
 def _clean_object(name: str | None, obj: dict) -> dict:
     out = dict(obj)
     kind = out.get("kind") if isinstance(out.get("kind"), str) else None
+    # Keyed on what was asked for as well as on what came back: the items of a SecretList and the objects of
+    # watch events carry no `kind` of their own. A Status (the answer to a delete) has no data to mask.
+    secret = (name == "Secret" or kind == "Secret") and kind != "Status"
     meta = out.get("metadata")
     if isinstance(meta, dict):
         meta = {k: v for k, v in meta.items() if k != "managedFields"}
         if isinstance(meta.get("annotations"), dict):
-            meta["annotations"] = {k: v for k, v in meta["annotations"].items() if k != _LAST_APPLIED}
+            meta["annotations"] = _shown_annotations(meta["annotations"], secret)
+        if secret:
+            meta.update({k: _without_own_values(meta[k], out) for k in ("annotations", "labels") if isinstance(meta.get(k), dict)})
         out["metadata"] = meta
     held = {}
-    # Keyed on what was asked for as well as on what came back: the items of a SecretList and the objects of
-    # watch events carry no `kind` of their own. A Status (the answer to a delete) has no data to mask.
-    if (name == "Secret" or kind == "Secret") and kind != "Status":
+    if secret:
         for key, encoded in (("data", True), ("stringData", False)):
             if key in out:
                 held[key] = mask_values(out.pop(key), encoded)
@@ -387,20 +438,22 @@ def clean_table(kind, raw: dict, scrub: tuple = ()) -> dict:
     - a column's description (text the cluster wrote, long, never needed) is dropped, its name and the cells'
       count are bounded;
     - every cell of a column whose header names a secret (`Password`, `Token`) is masked: cells are positional,
-      so no pattern of `clean` can tell what a cell is the value of.
+      so no pattern of `clean` can tell what a cell is the value of. Not a flag, a count or, under a plain `Secret`,
+      the name of the Secret (`shown_in_secret_column`).
 
     Then `clean` scrubs every cell and header like any other text."""
     if raw.get("columns") is None:
         return {"columns": None, "rows": [], "items": clean(kind, raw.get("items") or Listing(), scrub), "incomplete": raw.get("incomplete", False)}
     definitions = [d for d in raw["columns"][:MAX_TABLE_COLUMNS] if isinstance(d, dict)]
     # "API Key" is a header, not a key of an object: it is judged as the name it would be written as (`API_Key`).
-    secret = [names_secret_column(str(d.get("name") or "")) for d in definitions]
+    headers = [str(d.get("name") or "") for d in definitions]
+    secret = [names_secret_column(h) for h in headers]
     rows = []
     for row in raw.get("rows") or []:
         if not isinstance(row, dict):
             continue
         cells = row.get("cells") if isinstance(row.get("cells"), list) else []
-        cells = [REDACTED if secret[i] and cell is not None else cell for i, cell in enumerate(cells[: len(definitions)])]
+        cells = [REDACTED if secret[i] and not shown_in_secret_column(headers[i], cell) else cell for i, cell in enumerate(cells[: len(definitions)])]
         meta = ((row.get("object") or {}).get("metadata") if isinstance(row.get("object"), dict) else None) or {}
         rows.append({**{out: meta.get(src) if isinstance(meta.get(src), str) else None for src, out in _ROW_METADATA}, "cells": cells})
     columns = [{key: d.get(key) for key in _TABLE_COLUMN_FIELDS} for d in definitions]

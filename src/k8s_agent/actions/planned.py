@@ -25,7 +25,7 @@ import time
 from common.capabilities_base import StepContext
 
 from ..stepkit import cluster_message, finish, options, refusal
-from ..tools import operations, persistence, rollout, sealing
+from ..tools import operations, persistence, policy, rollout, sealing
 from ..tools.client import clean_value
 from ..tools.redact import bounded
 from . import kube_operations
@@ -35,6 +35,11 @@ from .base import ActionSpec
 class Refuse(Exception):
     """Raised while planning: nothing is proposed, and the message says why ("Nothing was proposed." is added unless
     it says so already)."""
+
+
+class NotCovered(Exception):
+    """Raised while planning a request-level action: the request states something the action has no field for, so it goes
+    the generic way, which can write it. The message says what, for the log of a test or a debugger."""
 
 
 def default_namespace(ctx: StepContext) -> str | None:
@@ -47,7 +52,7 @@ def stated(prompt: str | None, text) -> bool:
     if not isinstance(text, (str, int)) or isinstance(text, bool) or not str(text).strip():
         return False
     # kubectl forms count: "pod/web-1", "--name=web", "--serviceaccount=shop:reader".
-    return re.search(rf"(?<![\w.@-]){re.escape(str(text).strip())}(?![\w/@-]|\.\w)", prompt or "") is not None
+    return re.search(rf"(?<![\w.@-]){re.escape(str(text).strip())}(?![\w/@%-]|\.\w)", prompt or "") is not None
 
 
 def extraction_fields(fragments: list[str], known: str = "") -> str:
@@ -80,6 +85,28 @@ def stated_word(prompt: str | None, text) -> bool:
     if not isinstance(text, str) or not text.strip():
         return False
     return re.search(rf"(?i)(?<![\w-]){re.escape(text.strip())}(?![\w-])", prompt or "") is not None
+
+
+def written_beside(prompt: str | None, key: str, value, noun: str = "") -> bool:
+    """Whether the request writes `value` as the value of `key`: `policy.labelled` ("key=value", "key to value"), also
+    with the word for what the key is after it ("the owner annotation to alice"; `noun`, a pattern), or "key team and
+    value payments". A value written beside another key is not this one's."""
+    text, k = prompt or "", re.escape(str(key))
+    if noun:
+        text = re.sub(rf"(?i)(?<![\w./-])({k})\s+(?:{noun})\b", r"\1", text)
+    if policy.labelled(text, (key,), value):
+        return True
+    if value is None or not str(value).strip():
+        return False
+    v = re.escape(str(value).strip())
+    return re.search(rf"(?i)(?<![\w./-]){k}\s*,?\s+(?:and\s+)?(?:with\s+)?(?:the\s+|a\s+|its\s+)?value\s+(?:of\s+|to\s+|is\s+)?(?-i:{v})(?![\w/@%-]|\.\w)", text) is not None
+
+
+# Words that may stand between a change verb and what it changes ("add the team=a label", "set the owner annotation"): up
+# to three, none of which starts another part of the sentence ("delete the pods with label app=x" is not about a label).
+NAMED = (
+    r"(?:(?!(?:with|by|whose|having|that|which|where|matching|for|in|from|of|on|to|and|or|me|us)\b)[\w./:=@-]+\s+){0,3}?"
+)
 
 
 _DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
@@ -170,6 +197,23 @@ _SHORT_NAMES = {"Deployment": ("deploy",), "StatefulSet": ("sts",), "DaemonSet":
                 "ServiceAccount": ("sa",), "CronJob": ("cj",), "HorizontalPodAutoscaler": ("hpa",), "Ingress": ("ing",)}
 
 
+def writes_kind(text: str | None, kind: str | None, plural_only: bool = False) -> bool:
+    """Whether `text` writes the kind `kind`, as it is or as its plural (`plural_only`: as its plural), in any case, as
+    one word or as several: "config map", "config-map" and "ConfigMaps" all write ConfigMap, whichever of them the model
+    copied out."""
+    word = operations.kind_name(kind or "")
+    if not word:
+        return False
+    if len(word) > 3 and re.search(r"(?i)[^s]s$", word):
+        # A kind given as its plural ("pods", "networkpolicies") is that kind; "sts" and "ns" are short names.
+        word = re.sub(r"(?i)ie$", "y", word[:-1])
+    stem, plural = (word[:-1], "ies" if plural_only else "(?:y|ies)") if word.lower().endswith("y") else (word, "e?s" if plural_only else "(?:e?s)?")
+    letters = r"[\s-]?".join(re.escape(c) for c in stem)
+    # "cluster role x" names a ClusterRole, not a Role.
+    not_after = r"(?<!cluster[\s-])" if re.match(r"(?i)role|issuer", word) else ""
+    return re.search(rf"(?i)(?<![\w.-]){not_after}{letters}{plural}(?![\w-])", text or "") is not None
+
+
 def kind_words(kind: str | None) -> tuple[str, ...]:
     """How a request may write a kind: its name, its plural, kubectl's short name."""
     if not kind:
@@ -185,8 +229,8 @@ async def named_object(ctx: StepContext, target: dict, params: dict, default_kin
     prompt = ctx.prompt
     resolved = bool(target.get("kind") and target.get("name"))
     kind = params.get("kind") or (target.get("kind") if resolved else None) or default_kind
-    if (default_kind and kind != default_kind and not any(stated_word(prompt, w) for w in kind_words(kind))
-            and any(stated_word(prompt, w) for w in kind_words(default_kind))):
+    if (default_kind and kind != default_kind and not any(writes_kind(prompt, w) for w in kind_words(kind))
+            and any(writes_kind(prompt, w) for w in kind_words(default_kind))):
         # "set the selector of service web-svc": the request writes the one kind this action takes and not the kind the
         # model wrote or the workload it was resolved to (Deployment web). The resolved workload is then not the object, so
         # its name is not taken without the request writing it.
@@ -205,6 +249,10 @@ async def named_object(ctx: StepContext, target: dict, params: dict, default_kin
     api_version = params.get("api_version") if isinstance(params.get("api_version"), str) and stated(prompt, params["api_version"]) else None
     request = {"verb": "get", "kind": kind, "namespace": namespace, "name": name, **({"apiVersion": api_version} if api_version else {})}
     answer = await ctx.tool("kube_read")(request)
+    joined = operations.kind_name(kind)
+    if "error" in answer and "HTTP" not in str(answer["error"]) and joined != kind.strip():
+        # A kind written as separate words ("config map"), as the API server names it.
+        answer = await ctx.tool("kube_read")({**request, "kind": joined})
     if "error" in answer:
         error = str(answer["error"])
         if "HTTP 404" in error:
@@ -214,7 +262,7 @@ async def named_object(ctx: StepContext, target: dict, params: dict, default_kin
         raise Refuse(f"{kind} {name} could not be read: {error}")
     obj = answer.get("object") or {}
     asked = params.get("kind")
-    if (isinstance(asked, str) and asked.strip() and not stated_word(prompt, asked) and not any(stated_word(prompt, w) for w in kind_words(obj.get("kind")))
+    if (isinstance(asked, str) and asked.strip() and not writes_kind(prompt, asked) and not any(writes_kind(prompt, w) for w in kind_words(obj.get("kind")))
             and not (resolved and (obj.get("kind") or asked) == target.get("kind"))):
         # A kind the model wrote that the request does not: only the resolved object itself may be named so.
         raise Refuse(f"The request does not name a {asked}: it does not write that kind, and {ref(obj.get('kind') or asked, namespace, name)} is not the object it was resolved to.")
@@ -384,7 +432,7 @@ def _target_ref(op: dict) -> dict:
     return {"kind": op["kind"], "namespace": op.get("namespace"), "name": name}
 
 
-async def propose(ctx: StepContext, spec, target: dict, params: dict) -> dict:
+async def propose(ctx: StepContext, spec, target: dict, params: dict) -> dict | None:
     """Plan, dry-run and seal one planned action. The plan is a dict:
 
     - `operations`: the generic operations (`tools/operations.py` shape), computed in code;
@@ -403,12 +451,15 @@ async def propose(ctx: StepContext, spec, target: dict, params: dict) -> dict:
       `drift_notice` and `persistence`.
 
     A plan of `{"result": ...}` is a finished proposal or refusal from elsewhere (a workload's pod goes to
-    `delete_pod`), returned as it is."""
+    `delete_pod`), returned as it is; None, there or for a plan that raises `NotCovered`, sends the request the generic
+    way."""
     try:
         plan = await spec.plan_request(ctx, target or {}, params or {})
     except Refuse as exc:
         text = str(exc)
         return refusal(text if "othing was proposed" in text else f"{text} Nothing was proposed.", asked_for=spec.name)
+    except NotCovered:
+        return None
     if "result" in plan:
         return plan["result"]
     foreign = sorted({op["verb"] for op in plan["operations"]} - set(spec.verbs))

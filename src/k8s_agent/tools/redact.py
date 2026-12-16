@@ -24,6 +24,7 @@ are possessive, and the two private-key rules that would otherwise walk the same
 are plain loops.
 """
 
+import functools
 import math
 import re
 from collections import Counter
@@ -84,21 +85,37 @@ _PREFIXED_TOKENS = [
 ]
 # Header and payload of a JWT (or a JWE) and its signature; an unsigned token (alg "none") ends at the dot.
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{5,}+\.[A-Za-z0-9_-]{5,}+\.[A-Za-z0-9_-]*+")
-# A key name that holds a secret word, entered at its first character only.
-_SECRET_KEY = rf"(?<![\w.-])[\"']?(?=[\w.-]*?{_SECRET_WORD})[\w.-]++[\"']?"
-# `password=x`, `"apiKey": "x"`, `DB_PASSWORD: x`, `aws_secret_access_key = x`
-_KEY_VALUE = re.compile(rf"(?i)({_SECRET_KEY}\s*+[:=]\s*+[\"']?+)(?!\[REDACTED\])([^\s\"',;&}}\]]++)")
-# A value that held a marker (a token shape taken out of its middle) stops at the marker's "]", and `_KEY_VALUE`
-# leaves `password=[REDACTED]]-rest-of-the-value`: the rest goes too.
-_VALUE_TAIL = r"\[REDACTED\]\]((?:\[REDACTED\]|[^\s\"',;&}\]])++)"
-_KEY_VALUE_TAIL = re.compile(rf"(?i)({_SECRET_KEY}\s*+[:=]\s*+[\"']?+){_VALUE_TAIL}")
-# A value up to the next blank, quote or separator, a marker in it included; not one that is only the marker.
-_VALUE = r"(?!\[REDACTED\](?:[\s\"',;&}\]]|$))((?:\[REDACTED\]|[^\s\"',;&}\]])++)"
-# `"password": "correct horse battery"` — a quoted value is taken whole, spaces included.
-_KEY_QUOTED_VALUE = re.compile(rf"(?i)({_SECRET_KEY}\s*+[:=]\s*+)([\"'])(?!\[REDACTED\])([^\"'\n]*+)\2")
-# A Docker config's `"auth": "dXNlcjpwYXNz"` (base64 of user:password). Only the exact key: "auth" inside
-# another word (author, oauth, authMode) names no secret.
-_AUTH_KEY_VALUE = re.compile(rf"(?i)((?<![\w.-])[\"']?auth[\"']?\s*+[:=]\s*+[\"']?+){_VALUE}")
+# A key and its separator, up to where its value starts: `password=`, `"apiKey": `, `DB_PASSWORD: `, `\"token\": ` (JSON inside a JSON
+# string), `secret := `. Entered at the first character of the key's run only (after a `\n` written out, at the letter after
+# it), and only for a run that can name a secret; `names_secret` decides.
+_KEY_AND_SEPARATOR = re.compile(
+    rf"(?i)(?<![\w.-])(?:(?<=\\)[nrt])?(?P<key>(?=[\w.-]*?(?:{_SECRET_WORD}|pass|pw|auth|key))[\w.-]++)(?:\\*+[\"'])?+\s*+(?::=|=>|==|[:=])\s*+"
+)
+# The same for a name and its value written as siblings: `- name: DB_PASSWORD` with `value: ...` on the next line, or
+# `{"name": "DB_PASSWORD", "value": ...}` (a container's env, a Helm or Argo CD parameter) inside a text.
+_NAME_AND_VALUE = re.compile(
+    r"(?i)(?<![\w.-])(?:(?<=\\)[nrt])?(?:name|key)(?:\\*+[\"'])?+\s*+[:=]\s*+(?:\\*+[\"'])?+(?P<key>[\w.-]++)(?:\\*+[\"'])?+"
+    r"(?P<gap>(?:[\s,]|\\[nrt])++)(?:\\*+[\"'])?+(?:string)?value(?:\\*+[\"'])?+\s*+[:=]\s*+"
+)
+# A flag and the argument after it: `--password hunter2`, `['--password', 'hunter2']`, and one list item per line in YAML.
+_FLAG_AND_ARGUMENT = re.compile(
+    r"(?<![\w-])--?(?P<key>[A-Za-z][\w.-]*+)(?:\\*+[\"'])?+(?P<gap>\s*+,\s*+|[ \t]*+\r?\n\s*+-[ \t]++|[ \t]++)"
+)
+# What follows a flag in a sentence about it ("--token is required") rather than in a command line.
+_PROSE_AFTER_FLAG = frozenset(
+    "is are was were has have must can cannot should may will to and or in for of on with from when if not flag flags option options argument".split()
+)
+_NEXT_FLAG = re.compile(r"--?[a-z][a-z-]*+(?![\w.+/$!@#%^&*])")
+_QUOTE = re.compile(r"(\\*+)([\"'])")
+# A value up to the next blank, quote or separator, a marker in it included.
+_RUN = re.compile(r"(?:\[REDACTED\]|[^\s\"',;&}\]])++")
+_LINE = re.compile(r"[^\n]++")
+# An object, a list or a template starts here, not a value.
+_STRUCTURE = re.compile(r"\{\{[^{}\n]{0,200}\}\}|[{\[](?=[\s\"'}\]\\]|$)")
+# A YAML key or list item on the next line: the key before it holds a mapping or a list, not a value.
+_NESTED = re.compile(r"-[ \t]|[\"']?[\w./-]++[\"']?[ \t]*+:(?=\s|$)")
+_NEXT_ENTRY = re.compile(r"(?:export[ \t]++)?[\w.-]++[ \t]*+(?:=|:(?=\s|$))|\[[\w. -]++\]|#")  # the next line of an env or ini file
+_BLOCK_SCALAR = re.compile(r"[|>][-+0-9]{0,2}[ \t]*+\n")
 # The 40-character secret of an AWS key pair near its name, also where the name and the value are siblings
 # (`name: AWS_SECRET_ACCESS_KEY` with `value: ...` on the next line of a manifest, or in the same JSON object).
 _AWS_SECRET_NEAR_NAME = re.compile(
@@ -110,9 +127,121 @@ _NEAR_SECRET_WORD = re.compile(
     rf"(?i)({_SECRET_WORD}[^\n]{{0,24}}?)(?<![A-Za-z0-9+/=_-])((?=[A-Za-z+/=_-]*+[0-9])(?=[0-9+/=_-]*+[A-Za-z])[A-Za-z0-9+/=_-]{{16,}}+)"
 )
 _LOWER_HEX = re.compile(r"[0-9a-f-]++")
-_SECRET_KEY_NAME = re.compile(rf"(?i)(?=[\w.-]*?{_SECRET_WORD})[\w.-]*+$")
-# Keys that name a secret although they hold no secret word (a Docker config's `auth`).
-_SECRET_KEY_NAMES = frozenset({"auth"})
+
+# ---------------------------------------------------------------- names that name a secret
+
+_HOLDS_SECRET_WORD = re.compile(rf"(?i)(?=[\w.-]*?{_SECRET_WORD})")
+_NAME = re.compile(r"[\w.-]++")
+_NAME_WORDS = re.compile(r"[A-Z]++(?![a-z])|[A-Z]?[a-z]++|[A-Z]+(?=[A-Z][a-z])|[0-9]++")
+_MAX_NAME_CHARS = 256
+# Words that name a secret only as a whole word of a name (`DB_PASS`, `smtpPass`, `ROOT_PW`; not bypass, compass), and what
+# makes them something else next to them (nginx's `proxy_pass`, `pass-through`, `pass_count`).
+_PASS_WORDS = frozenset({"pass", "pw"})
+_NOT_SECRET_BEFORE_PASS = frozenset({"proxy", "fastcgi", "uwsgi", "scgi", "grpc", "memcached", "low", "high", "band"})
+_NOT_SECRET_AFTER_PASS = frozenset({"through", "thru", "count", "rate", "ratio", "percent", "threshold"})
+# The word before "key" that makes it a secret one, in any spelling (`ENCRYPTION_KEY`, `signing-key`, `masterKey`, `jwtkey`),
+# and the last word of a name that is about a key and does not hold it (`SIGNING_KEY_ID`, `encryptionKeySize`).
+_SECRET_KEY_QUALIFIERS = frozenset(
+    "api private access client account secret encryption encrypt decryption decrypt signing sign signature master jwt jwk app application "
+    "hmac aes rsa dsa ecdsa ed25519 ssh gpg pgp tls ssl auth session cookie license licence admin root server shared preshared deploy "
+    "webhook security cipher crypto fernet unseal recovery bearer csrf".split()
+)
+_ABOUT_A_KEY = frozenset(
+    "id ids name names path file dir size length bits type types kind alias algorithm usage usages count url uri arn prefix rotation ref "
+    "selector format field column version store".split()
+)
+# The word before "key" that makes it an ordinary one. Judged for a table's column header ("Key", "SSH Key", "Signing Key")
+# and for an environment variable's spelling (`STRIPE_KEY`), where any other key is a secret. In any other spelling `key` is
+# everywhere in Kubernetes (tolerations, `topologyKey`, `secretKeyRef.key`) and names a secret only with a word of the list above.
+# The cost of the trade-off: a column such as "Label Key" outside this list is masked too.
+_NOT_SECRET_KEY_QUALIFIERS = frozenset(
+    "public publishable site label selector taint toleration annotation sort partition range routing cache lookup index primary foreign "
+    "composite unique object config configmap field map group idempotency dedup deduplication shard tenant topic message metric queue lock "
+    "header param query context trace translation metadata".split()
+)
+_ENV_STYLE = re.compile(r"[A-Z][A-Z0-9]*+(?:_[A-Z0-9]++)++")
+
+
+@functools.lru_cache(maxsize=4096)
+def _words(name: str) -> tuple:
+    """The words of a name, lower case, whatever separates them (`DB_PASS`, `db-pass`, `dbPass`); a number at its end is left out."""
+    words = [w.lower() for w in _NAME_WORDS.findall(name)]
+    while words and words[-1].isdigit():
+        words.pop()
+    return tuple(words)
+
+
+def names_secret(name) -> bool:
+    """Whether a key, an environment variable or a flag called `name` holds a secret."""
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        return False
+    if _HOLDS_SECRET_WORD.match(name):
+        return True
+    if len(name) > _MAX_NAME_CHARS:
+        return False
+    words = _words(name)
+    if words and words[-1] == "auth":  # a Docker config's `auth`, `REDIS_AUTH`; not `AUTH_URL` or `authMode`
+        return True
+    for i, word in enumerate(words):
+        before, after = words[i - 1] if i else "", words[i + 1] if i + 1 < len(words) else ""
+        if word in _PASS_WORDS and before not in _NOT_SECRET_BEFORE_PASS and after not in _NOT_SECRET_AFTER_PASS:
+            return True
+        if not word.endswith("key") or (after and words[-1] in _ABOUT_A_KEY):
+            continue
+        if (word[:-3] or before) in _SECRET_KEY_QUALIFIERS:
+            return True
+        if word == "key" and before and not after and before not in _NOT_SECRET_KEY_QUALIFIERS and _ENV_STYLE.fullmatch(name):
+            return True
+    return False
+
+
+# Values that say nothing secret whatever the name they stand under.
+_FLAG_VALUES = frozenset({"true", "false", "null", "none", "~", "yes", "no", "on", "off", "enabled", "disabled"})
+_AUTH_METHODS = frozenset(
+    "basic digest plain login ldap oidc oauth oauth2 saml iam jwt token kerberos md5 cram-md5 scram-sha-256 trust password anonymous".split()
+)
+# The last word of a name that measures something (`tokenExpirationSeconds`, `PASSWORD_MIN_LENGTH`, `TOKEN_TTL`), and the amounts.
+_MEASURES = frozenset(
+    "seconds minutes hours days millis ms ttl expiration expiry lifetime duration timeout interval age period count size length limit max "
+    "min maximum minimum bytes retries version".split()
+)
+_AMOUNT = re.compile(r"(?i)\d{1,10}(?:\.\d{1,6})?(?:[kmgt]i?b?)?|(?:\d{1,10}(?:\.\d{1,6})?(?:ms|us|ns|s|m|h|d|w))+")
+_COUNT = re.compile(r"\d{1,6}")
+_FILE_PATH = re.compile(r"/(?:etc|var|run|opt|usr|home|root|tmp|mnt|srv|app|data|secrets?|certs?)(?:/[A-Za-z0-9._-]+)+")
+_OBJECT_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+
+
+def _object_name(value) -> bool:
+    """Whether `value` is the name of an object and not a credential that happens to be spelled like one: no part of it
+    is a run of 16 or more characters with a letter and a digit (a hex key, a bootstrap token)."""
+    if not isinstance(value, str) or not _OBJECT_NAME.fullmatch(value):
+        return False
+    return not any(len(p) >= 16 and p.isalnum() and not p.isalpha() and not p.isdigit() for p in re.split(r"[.-]", value))
+
+
+def _says_nothing_secret(name: str, value) -> bool:
+    """Whether `value`, under a name that names a secret, is plainly not it: a flag, a count or a duration where the name
+    measures something, a ResourceQuota's number of Secrets, the name of a Secret under a name that says so (`credentialName`,
+    `existingSecret`), a file's path."""
+    text = str(value).strip()
+    if text.lower() in _FLAG_VALUES or (len(text) <= 253 and _FILE_PATH.fullmatch(text) and _object_name(re.sub(r"[/_]", "-", text.strip("/")).lower())):
+        return True
+    words = _words(name)
+    last, before = words[-1] if words else "", words[-2] if len(words) > 1 else ""
+    if last in _MEASURES:
+        return bool(_AMOUNT.fullmatch(text))
+    if last in ("secrets", "tokens"):
+        return bool(_COUNT.fullmatch(text))
+    if last == "auth":
+        return text.lower() in _AUTH_METHODS
+    reference = (last == "name" and before in ("secret", "credential", "credentials")) or (last == "secret" and before in ("existing", "pull"))
+    return reference and _object_name(text)
+
+
+def is_secret_value(name, value) -> bool:
+    """Whether `value` (a scalar) is the secret its `name` names: a key and its value, an env entry, a flag and its argument."""
+    return isinstance(value, (str, int, float)) and not isinstance(value, bool) and names_secret(name) and not _says_nothing_secret(name, value)
+
 
 # Next to a secret word, a run counts as a credential when it is at least 16 characters (enforced by the
 # pattern), holds a letter and a digit (pattern), and either has an upper-case letter or one of + / = _ (base64,
@@ -171,6 +300,97 @@ def _scrub_pem(text: str) -> str:
     return "".join(out) + text[pos:]
 
 
+@functools.lru_cache(maxsize=64)
+def _closing(escapes: int, quote: str) -> re.Pattern:
+    """The end of a value opened by `quote` behind `escapes` backslashes: the same again, on the same line."""
+    return re.compile(rf"(?<!\\)\\{{{escapes}}}{quote}|\n")
+
+
+def _value_at(text: str, pos: int, whole_line: bool = False) -> tuple | None:
+    """`(start, end)` of the value that starts at `pos`, without its quotes; None when there is none, or only a marker. A
+    quoted value is taken whole, blanks included; another one to the next blank, quote or separator, or (`whole_line`) to
+    the end of its line, as YAML reads it."""
+    quote = _QUOTE.match(text, pos)
+    if quote and len(quote.group(1)) <= 16:
+        end = _closing(len(quote.group(1)), quote.group(2)).search(text, quote.end())
+        if end is not None and end.group() != "\n":
+            span = (quote.end(), end.start())
+            return None if text[span[0] : span[1]] == REDACTED else span
+        pos = quote.end()
+    if _STRUCTURE.match(text, pos):
+        return None
+    run = (_LINE if whole_line else _RUN).match(text, pos)
+    return run.span() if run and run.group().strip() != REDACTED else None
+
+
+def _block_at(text: str, pos: int, key_at: int) -> tuple | None:
+    """`(start, end)` of the lines of a YAML block scalar (`password: |`) whose indicator stands at `pos` and whose key at
+    `key_at`: the lines after it that are indented more than the key. None when there is none, or only a marker."""
+    opening = _BLOCK_SCALAR.match(text, pos)
+    if opening is None:
+        return None
+    column = key_at - (text.rfind("\n", 0, key_at) + 1)
+    start = end = at = opening.end()
+    while at < len(text):
+        stop = text.find("\n", at)
+        stop = len(text) if stop == -1 else stop
+        line = text[at:stop]
+        if line.strip():
+            if len(line) - len(line.lstrip(" ")) <= column:
+                break
+            end = stop
+        at = stop + 1
+    start += len(text[start:end]) - len(text[start:end].lstrip())
+    return (start, end) if start < end and text[start:end].strip() != REDACTED else None
+
+
+def _replace_values(text: str, pattern: re.Pattern, find) -> str:
+    """`text` with a marker in place of every value `find(text, match)` returns the span of. After a match whose value stays,
+    the search goes on where the value starts: it can hold a key of its own (`args=password=x`)."""
+    out, kept, pos = [], 0, 0
+    while (m := pattern.search(text, pos)) is not None:
+        span = find(text, m)
+        if span is None:
+            pos = m.end()
+            continue
+        out += [text[kept : span[0]], REDACTED]
+        kept = pos = span[1]
+    return "".join(out) + text[kept:] if out else text
+
+
+def _secret_span(text: str, name: str, span: tuple | None) -> tuple | None:
+    return span if span is not None and not _says_nothing_secret(name, text[span[0] : min(span[1], span[0] + 300)]) else None
+
+
+def _value_of_key(text: str, m: re.Match) -> tuple | None:
+    name, pos = m.group("key"), m.end()
+    if not names_secret(name) and not (m.start() != m.start("key") and names_secret(text[m.start() : m.end("key")])):
+        return None
+    between = text[m.end("key") : pos]
+    if "\n" in between and (_NEXT_ENTRY if "=" in between else _NESTED).match(text, pos):
+        return None  # nothing after the separator, or a mapping or a list below the key
+    block = _block_at(text, pos, m.start("key"))
+    return block or _secret_span(text, name, _value_at(text, pos))
+
+
+def _value_beside_name(text: str, m: re.Match) -> tuple | None:
+    name, pos = m.group("key"), m.end()
+    if not names_secret(name):
+        return None
+    block = _block_at(text, pos, m.end("gap"))
+    return block or _secret_span(text, name, _value_at(text, pos, whole_line="\n" in m.group("gap")))
+
+
+def _argument_of_flag(text: str, m: re.Match) -> tuple | None:
+    name = m.group("key")
+    span = _value_at(text, m.end()) if names_secret(name) else None
+    if span is None or _NEXT_FLAG.match(text, span[0]):
+        return None
+    if not m.group("gap").strip() and text[span[0] : span[1]].strip(".:").lower() in _PROSE_AFTER_FLAG:
+        return None
+    return _secret_span(text, name, span)
+
+
 def _redact_once(text: str) -> str:
     out = _scrub_pem(text)
     out = _AUTH_HEADER.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
@@ -181,10 +401,9 @@ def _redact_once(text: str) -> str:
         out = pattern.sub(REDACTED, out)
     out = _JWT.sub(REDACTED, out)
     out = _AWS_SECRET_NEAR_NAME.sub(lambda m: f"{m.group(1)}{REDACTED}", out)
-    out = _KEY_QUOTED_VALUE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}{m.group(2)}", out)
-    out = _KEY_VALUE.sub(lambda m: f"{m.group(1)}{REDACTED}", out)
-    out = _KEY_VALUE_TAIL.sub(lambda m: f"{m.group(1)}{REDACTED}", out)
-    out = _AUTH_KEY_VALUE.sub(lambda m: f"{m.group(1)}{REDACTED}", out)
+    out = _replace_values(out, _NAME_AND_VALUE, _value_beside_name)
+    out = _replace_values(out, _KEY_AND_SEPARATOR, _value_of_key)
+    out = _replace_values(out, _FLAG_AND_ARGUMENT, _argument_of_flag)
     out = _NEAR_SECRET_WORD.sub(_near_secret_word, out)
     return _URL_USERINFO_TO_LAST_AT.sub(lambda m: f"{m.group(1)}{REDACTED}@", out)
 
@@ -206,29 +425,28 @@ def redact_text(text: str) -> str:
     return out
 
 
-def _names_secret(key: str) -> bool:
-    return bool(_SECRET_KEY_NAME.match(key)) or key.lower() in _SECRET_KEY_NAMES
-
-
-# A column header ending in the word "Key" names a secret ("Key", "SSH Key", "Signing Key"), unless the word before
-# it says what kind of non-secret key it is. Only for headers: as an object's key, `key` is everywhere in Kubernetes
-# (tolerations, label selector expressions, `secretKeyRef.key`) and names no secret there, so `redact_obj` never
-# treats it as one. The cost of the trade-off: a column such as "Label Key" outside this list is masked too.
-_NOT_SECRET_KEY_QUALIFIERS = frozenset({
-    "public", "label", "selector", "taint", "toleration", "annotation", "sort", "partition", "routing", "cache",
-    "lookup", "index", "primary", "foreign", "object", "config", "configmap", "field", "map", "group", "idempotency",
-})
-
-
 def names_secret_column(header: str) -> bool:
     """Whether a table column's header (`Password`, `API Key`, `Connection String`, `Key`) names a secret, so
-    that every cell under it is masked: a cell is positional, and nothing in it says what it is the value of."""
-    words = [w for w in re.split(r"[^A-Za-z0-9]+", str(header or "").lower()) if w]
+    that a cell under it is masked: a cell is positional, and nothing in it says what it is the value of."""
+    words = _header_words(header)
     if not words:
         return False
-    if _names_secret("_".join(words)):
+    if names_secret("_".join(re.findall(r"[A-Za-z0-9]+", str(header)))):
         return True
     return words[-1] == "key" and (len(words) == 1 or words[-2] not in _NOT_SECRET_KEY_QUALIFIERS)
+
+
+def _header_words(header) -> list:
+    return [w for w in re.split(r"[^A-Za-z0-9]+", str(header or "").lower()) if w]
+
+
+def shown_in_secret_column(header: str, cell) -> bool:
+    """Whether a cell under a header that names a secret is shown as it is: empty, a flag, a count (a ServiceAccount's
+    `Secrets`), or, under a plain `Secret`, the name of the Secret (a Certificate's)."""
+    if cell is None or isinstance(cell, bool):
+        return True
+    words = _header_words(header)
+    return (words == ["secret"] and _object_name(cell)) or _says_nothing_secret("_".join(words), cell)
 
 
 # An image reference: [registry[:port]/]path[:tag][@algorithm:hex]. It names code, it cannot hold a credential
@@ -240,7 +458,6 @@ _IMAGE_REF = re.compile(
     rf"(?:(?P<host>{_IMAGE_HOST})/)?(?P<path>{_IMAGE_PART}(?:/{_IMAGE_PART})*)"
     r"(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?(?:@(?P<digest>[a-z0-9]+(?:[+._-][a-z0-9]+)*:[0-9a-fA-F]{32,128}))?"
 )
-_OBJECT_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
 
 
 def is_image_reference(value) -> bool:
@@ -267,7 +484,7 @@ def _reference(key, value) -> bool:
 
 def redact_obj(obj: Any) -> Any:
     """`obj` with every string scrubbed, and the value of any dict key that
-    itself names a secret replaced outright."""
+    itself names a secret replaced outright (`is_secret_value`)."""
     if isinstance(obj, str):
         return redact_text(obj)
     if isinstance(obj, dict):
@@ -278,7 +495,7 @@ def redact_obj(obj: Any) -> Any:
             elif key == "images" and isinstance(value, dict):
                 # Container name -> image, as snapshots and results carry them.
                 cleaned[key] = {name: (image if is_image_reference(image) else redact_obj(image)) for name, image in value.items()}
-            elif isinstance(key, str) and _names_secret(key) and isinstance(value, (str, int, float)):
+            elif is_secret_value(key, value):
                 cleaned[key] = REDACTED
             else:
                 cleaned[key] = redact_obj(value)

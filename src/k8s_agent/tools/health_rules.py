@@ -254,64 +254,86 @@ def pod_findings(pod: dict, kills: list[dict] | None = None) -> list[dict]:
     if pod.get("phase") == "Failed":
         findings.append(_finding("critical", "Pod", pod, pod.get("reason") or "Failed", "pod phase is Failed"))
 
-    for container in pod.get("containers") or []:
-        name = container.get("name")
+    over = pod.get("phase") in ("Succeeded", "Failed")
+    for container in pod.get("init_containers") or []:
         state = container.get("state") or {}
-        last = container.get("last_state")
-        restarts = container.get("restart_count") or 0
+        if container.get("sidecar"):
+            # Stopped with the pod once its containers have finished, whatever it exits with.
+            found = [] if over else _container_findings(pod, container, kills)
+        elif state.get("state") == "terminated" and not state.get("exit_code"):
+            found = []  # done, also after failed attempts
+        else:
+            # Never "ready" while it runs: it is the pod's own start, not a fault.
+            found = [f for f in _container_findings(pod, container, kills) if f["reason"] != "NotReady"]
+        for finding in found:
+            finding["init_container"] = True
+            where = "sidecar" if container.get("sidecar") else "init container: the pod's own containers start only after it succeeds"
+            finding["evidence"] = f"({where}) {finding['evidence']}"
+        findings.extend(found)
+    for container in pod.get("containers") or []:
+        findings.extend(_container_findings(pod, container, kills))
+    return findings
 
-        cause = kill_cause(pod, container, kills) if restarts or state.get("state") == "terminated" else None
 
-        if state.get("state") == "waiting" and state.get("reason") in _WAITING_ERRORS:
-            reason = state["reason"]
-            evidence = cluster_message(state.get("message")) or reason
-            last_termination = _termination(last)
-            if reason == "CrashLoopBackOff" and last_termination:
-                # The previous container's termination is the actual cause: OOMKilled, or a probe kill the
-                # kubelet recorded; the exit code alone does not tell them apart.
-                reason = f"CrashLoopBackOff ({_label(cause, last)})"
-                evidence = f"previous container {last_termination}; restarts {restarts}"
-            findings.append(_with_cause(_finding("critical", "Pod", pod, reason, evidence, name), cause))
-            continue
+def _container_findings(pod: dict, container: dict, kills: list[dict] | None) -> list[dict]:
+    findings: list[dict] = []
+    name = container.get("name")
+    state = container.get("state") or {}
+    last = container.get("last_state")
+    restarts = container.get("restart_count") or 0
 
-        if state.get("state") == "terminated" and ((state.get("exit_code") or 0) != 0 or (cause and cause["killed_by"] in _LABEL)):
-            if restarts >= 1:
-                # Between two restarts of a crash loop the kubelet shows the
-                # container that just exited as `terminated` for a few
-                # seconds before it reports CrashLoopBackOff (found live,
-                # 2026-10-14). Same condition, so the same finding.
-                findings.append(
-                    _with_cause(
-                        _finding(
-                            "critical",
-                            "Pod",
-                            pod,
-                            f"CrashLoopBackOff ({_label(cause, state)})",
-                            f"container {_termination(state)}, being restarted; restarts {restarts}",
-                            name,
-                        ),
-                        cause,
-                    )
+    cause = kill_cause(pod, container, kills) if restarts or state.get("state") == "terminated" else None
+
+    if state.get("state") == "waiting" and state.get("reason") in _WAITING_ERRORS:
+        reason = state["reason"]
+        evidence = cluster_message(state.get("message")) or reason
+        last_termination = _termination(last)
+        if reason == "CrashLoopBackOff" and last_termination:
+            # The previous container's termination is the actual cause: OOMKilled, or a probe kill the
+            # kubelet recorded; the exit code alone does not tell them apart.
+            reason = f"CrashLoopBackOff ({_label(cause, last)})"
+            evidence = f"previous container {last_termination}; restarts {restarts}"
+        findings.append(_with_cause(_finding("critical", "Pod", pod, reason, evidence, name), cause))
+        return findings
+
+    if state.get("state") == "terminated" and ((state.get("exit_code") or 0) != 0 or (cause and cause["killed_by"] in _LABEL)):
+        if restarts >= 1:
+            # Between two restarts of a crash loop the kubelet shows the
+            # container that just exited as `terminated` for a few
+            # seconds before it reports CrashLoopBackOff (found live,
+            # 2026-10-14). Same condition, so the same finding.
+            findings.append(
+                _with_cause(
+                    _finding(
+                        "critical",
+                        "Pod",
+                        pod,
+                        f"CrashLoopBackOff ({_label(cause, state)})",
+                        f"container {_termination(state)}, being restarted; restarts {restarts}",
+                        name,
+                    ),
+                    cause,
                 )
-            else:
-                findings.append(_with_cause(_finding("warning", "Pod", pod, state.get("reason") or "Error", _termination(state), name), cause))
-            continue
+            )
+        else:
+            findings.append(_with_cause(_finding("warning", "Pod", pod, state.get("reason") or "Error", _termination(state), name), cause))
+        return findings
 
-        if restarts >= RESTART_WARNING_THRESHOLD or (restarts and cause and cause["killed_by"] in _LABEL):
-            detail = _termination(last) or "unknown cause"
-            # Named after the last termination, as a crash loop is: an OOM-killed container spends
-            # most of its time running when its limit takes a while to fill (and a slow start killed by
-            # its probe mostly runs too, until the probe gives up on it).
-            terminated = (last or {}).get("state") == "terminated"
-            label = _label(cause, last) if terminated or cause else None
-            if restarts >= RESTART_WARNING_THRESHOLD:
-                reason = f"FrequentRestarts ({label})" if label else "FrequentRestarts"
-            else:
-                reason = f"Restarted ({label})"
-            findings.append(_with_cause(_finding("warning", "Pod", pod, reason, f"{restarts} restarts; last: {detail}", name), cause))
+    if restarts >= RESTART_WARNING_THRESHOLD or (restarts and cause and cause["killed_by"] in _LABEL):
+        detail = _termination(last) or "unknown cause"
+        # Named after the last termination, as a crash loop is: an OOM-killed container spends
+        # most of its time running when its limit takes a while to fill (and a slow start killed by
+        # its probe mostly runs too, until the probe gives up on it).
+        terminated = (last or {}).get("state") == "terminated"
+        label = _label(cause, last) if terminated or cause else None
+        if restarts >= RESTART_WARNING_THRESHOLD:
+            reason = f"FrequentRestarts ({label})" if label else "FrequentRestarts"
+        else:
+            reason = f"Restarted ({label})"
+        findings.append(_with_cause(_finding("warning", "Pod", pod, reason, f"{restarts} restarts; last: {detail}", name), cause))
 
-        if state.get("state") == "running" and not container.get("ready"):
-            findings.append(_finding("info", "Pod", pod, "NotReady", "container running but not ready", name))
+    if state.get("state") == "running" and not container.get("ready"):
+        findings.append(_finding("info", "Pod", pod, "NotReady", "container running but not ready", name))
     return findings
 
 
@@ -349,7 +371,11 @@ def workload_findings(view: dict) -> list[dict]:
     desired = (status.get("desired") if kind == "DaemonSet" else view.get("replicas")) or 0
     ready = status.get("ready") or 0
     if ready < desired:
-        return [_finding("warning", kind, view, "ReplicasUnavailable", f"{ready}/{desired} pods ready")]
+        finding = _finding("warning", kind, view, "ReplicasUnavailable", f"{ready}/{desired} pods ready")
+        finding["missing"] = desired - ready
+        if kind == "StatefulSet" and view.get("pod_management_policy") != "Parallel":
+            finding["in_order"] = True  # its next pod is created once the one before is ready
+        return [finding]
     return []
 
 

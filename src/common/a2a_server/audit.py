@@ -12,11 +12,16 @@ strings (a token's `sub`, an approver, an id) are cut and stripped of control ch
 crafted value cannot forge a second log line.
 """
 
+import logging
 from datetime import datetime, timezone
 
 import structlog
 
-logger = structlog.get_logger("a2a_audit")
+# Its own level filter, which lets everything through: LOG_LEVEL is how much the process says about itself, and must not
+# switch off a record the operator asked for with AGENT_AUDIT_LOG.
+logger = structlog.wrap_logger(
+    None, wrapper_class=structlog.make_filtering_bound_logger(logging.NOTSET), logger_factory_args=("a2a_audit",)
+)
 
 EVENT = "a2a_audit"
 _MAX_VALUE = 200

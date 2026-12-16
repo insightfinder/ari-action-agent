@@ -918,7 +918,7 @@ async def test_a_pod_a_budget_holds_back_ends_the_drain_incomplete(cluster, monk
 
 
 def test_a_budget_covers_the_pods_its_whole_selector_selects():
-    from k8s_agent.actions.node import _covers
+    from k8s_agent.actions.node import covers as _covers
     from k8s_agent.tools import views
 
     def budget(selector):

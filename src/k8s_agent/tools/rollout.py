@@ -72,10 +72,16 @@ def _pending(pods: list[dict]) -> list[dict]:
     return out
 
 
+def _all_containers(pod: dict) -> list[dict]:
+    """A pod's container statuses, its init containers' too: one that cannot start keeps the pod's own from starting,
+    which then say only that they wait (PodInitializing)."""
+    return [*(pod.get("init_containers") or []), *(pod.get("containers") or [])]
+
+
 def _failing(pods: list[dict]) -> list[dict]:
     failing = []
     for pod in pods:
-        for c in pod.get("containers") or []:
+        for c in _all_containers(pod):
             state = c.get("state") or {}
             if state.get("state") == "waiting" and state.get("reason") in _FAILING_WAIT_REASONS:
                 last = c.get("last_state") or {}
@@ -98,7 +104,7 @@ def _restart_counts(pods: list[dict]) -> dict:
     return {
         (pod.get("name"), c.get("name")): c.get("restart_count") or 0
         for pod in pods
-        for c in pod.get("containers") or []
+        for c in _all_containers(pod)
     }
 
 
@@ -106,7 +112,7 @@ def _restarted_since(baseline: dict, pods: list[dict]) -> list[dict]:
     """New pods whose containers restarted, or are down, since the rollout first looked done."""
     out = []
     for pod in pods:
-        for c in pod.get("containers") or []:
+        for c in _all_containers(pod):
             key = (pod.get("name"), c.get("name"))
             state = c.get("state") or {}
             down = state.get("state") == "terminated" and (state.get("exit_code") or 0) != 0
@@ -149,6 +155,15 @@ def _resources_match(pods: list[dict], container: str, applied: dict) -> bool:
     return False
 
 
+def wanted_replicas(view: dict, target: dict) -> int | None:
+    """The replica count a `replicas` target asks for. A workload scaled up from 0 under an HPA (`autoscaler`, its
+    bounds) is counted by that HPA from then on: any count within its bounds is as good as the approved one."""
+    bounds, now = target.get("autoscaler"), view.get("replicas")
+    if bounds and now and (bounds.get("min") or 1) <= now <= (bounds.get("max") or now):
+        return now
+    return target.get("replicas", now)
+
+
 def moved_away(dep: dict, target: dict) -> str | None:
     """What no longer holds the approved value on the Deployment, or None. Something that manages the
     Deployment (a GitOps reconcile, a Helm upgrade, a person) can put its own value back while the
@@ -168,7 +183,7 @@ def moved_away(dep: dict, target: dict) -> str | None:
                 return f"container {container} runs image {current.get(container)} again, not the approved {image}"
         return None
     if kind == "replicas":
-        if dep.get("replicas") != target.get("replicas"):
+        if dep.get("replicas") != wanted_replicas(dep, target):
             return f"spec.replicas is {dep.get('replicas')} again, not the approved {target.get('replicas')}"
         return None
     if kind == "startup_probe":
@@ -259,15 +274,18 @@ def assess(dep: dict, target: dict, pods: list[dict], sched_events: list[dict], 
         if within_min and within_max:
             return {"done": True, "status": "succeeded", "replicas": counts}
     else:
-        desired = target.get("replicas", dep.get("replicas"))
+        desired = wanted_replicas(dep, target)
         progressing = next((c for c in dep.get("conditions") or [] if c.get("type") == "Progressing"), None)
+        # A paused Deployment scales but rolls nothing out: its pods may stay on an older template, and its
+        # Progressing condition says it is paused.
+        paused = kind == "replicas" and bool(dep.get("paused"))
         complete = (
             generation_ok
             and dep.get("replicas") == desired
-            and all((status.get(k) or 0) == desired for k in ("updated", "ready", "available"))
-            and (progressing is None or progressing.get("reason") == "NewReplicaSetAvailable")
+            and all((status.get(k) or 0) == desired for k in (("ready", "available") if paused else ("updated", "ready", "available")))
+            and (paused or progressing is None or progressing.get("reason") == "NewReplicaSetAvailable")
         )
-        if complete and kind == "resources":
+        if complete and kind == "resources" and desired:  # at 0 replicas there is no pod to show the values
             complete = _resources_match(pods, target.get("container"), target.get("resources"))
         if complete:
             return {"done": True, "status": "succeeded", "replicas": counts}
@@ -496,7 +514,7 @@ async def wait_resize(
 # ---------------------------------------------------------------- a deleted pod
 
 
-def _pod_ready(pod: dict) -> bool:
+def pod_ready(pod: dict) -> bool:
     containers = pod.get("containers") or []
     return pod.get("phase") == "Running" and not pod.get("deleting") and bool(containers) and all(c.get("ready") for c in containers)
 
@@ -558,7 +576,7 @@ async def wait_pod_replaced(
         if scheduling and scheduling.get("stop_waiting"):
             return {**base, "done": True, "status": "unschedulable", "scheduling": scheduling}
         desired = desired_pods(view)
-        ready = sum(1 for p in own if _pod_ready(p))
+        ready = sum(1 for p in own if pod_ready(p))
         if stable_since is not None:
             restarted = _restarted_since(baseline, new)
             if restarted:
@@ -569,7 +587,7 @@ async def wait_pod_replaced(
                     "failing": restarted[:10],
                     "detail": f"the replacement restarted within {round(time.monotonic() - stable_since)}s of becoming ready",
                 }
-        if old_gone and any(_pod_ready(p) for p in new):
+        if old_gone and any(pod_ready(p) for p in new):
             if stable_since is None:
                 stable_since, baseline = time.monotonic(), _restart_counts(new)
             observed = time.monotonic() - stable_since
@@ -635,7 +653,10 @@ async def wait_pvc_expanded(
         capacity = quantities.memory_bytes(current["capacity"]) if current.get("capacity") else 0
         if capacity >= target:
             return {"status": "succeeded", **observed, "detail": f"The volume now has {current.get('capacity')} (asked {storage})."}
-        if str(current.get("resize_status") or "").endswith("Infeasible"):
+        # The state of an earlier, larger resize stays until the resizer takes this one up (`allocated` is the size it
+        # last tried).
+        tried = quantities.memory_bytes(current["allocated"]) if current.get("allocated") else target
+        if str(current.get("resize_status") or "").endswith("Infeasible") and tried == target:
             return {
                 "status": "resize_failed",
                 **observed,
@@ -664,6 +685,15 @@ async def wait_pvc_expanded(
 # ---------------------------------------------------------------- StatefulSets and DaemonSets
 
 
+def held_rollout(view: dict, own: list[dict], applied: datetime | None) -> list[str]:
+    """The pods from before a template change that keep a StatefulSet's rollout from going on: under OrderedReady its
+    controller replaces nothing while a pod is not Running and Ready, also not the pod that the change is to mend."""
+    if view.get("kind") != "StatefulSet" or view.get("pod_management_policy") == "Parallel" or applied is None:
+        return []
+    new = {p.get("uid") or p.get("name") for p in _new_pods(own, applied)}
+    return sorted(p["name"] for p in own if (p.get("uid") or p.get("name")) not in new and not p.get("deleting") and not pod_ready(p))
+
+
 def workload_rolled_out(view: dict) -> bool:
     """A StatefulSet or DaemonSet has finished rolling out its current template, by its controller's own counts."""
     status = view.get("status") or {}
@@ -678,7 +708,7 @@ def workload_rolled_out(view: dict) -> bool:
     return all((status.get(k) or 0) == desired for k in ("updated", "ready", "available"))
 
 
-def replicas_reached(view: dict, replicas: int) -> bool:
+def replicas_reached(view: dict, replicas: int | None) -> bool:
     """A StatefulSet runs exactly `replicas` ready pods for its current spec. A scale is judged on the counts
     alone, not on the template revision: a StatefulSet whose own rollout is pending (OnDelete, a partition, a stuck
     update) scales all the same. `status.replicas` still counts a removed pod while it terminates."""
@@ -735,7 +765,8 @@ async def wait_workload_rollout(
                 "waited_seconds": round(time.monotonic() - started),
             }
         pods = await read.list_pods(namespace, selector=view.get("label_selector") or view.get("selector") or None, active_only=True)
-        new = _new_pods([p for p in pods if governance.owned_by(p, kind, name)], applied)
+        own = [p for p in pods if governance.owned_by(p, kind, name)]
+        new = _new_pods(own, applied)
         elapsed = round(time.monotonic() - started)
         counts = {"desired": desired_pods(view), **{k: (view.get("status") or {}).get(k) for k in ("updated", "ready")}}
         base = {"replicas": counts, "waited_seconds": elapsed}
@@ -755,8 +786,9 @@ async def wait_workload_rollout(
                     "failing": restarted[:10],
                     "detail": f"new pods restarted within {round(time.monotonic() - stable_since)}s of becoming ready",
                 }
-        done = replicas_reached(view, target["replicas"]) if (target or {}).get("kind") == "replicas" else workload_rolled_out(view)
-        if done and (target or {}).get("kind") == "resources":
+        scaled = (target or {}).get("kind") == "replicas"
+        done = replicas_reached(view, wanted_replicas(view, target)) if scaled else workload_rolled_out(view)
+        if done and (target or {}).get("kind") == "resources" and desired_pods(view):
             done = _resources_match(new or pods, target.get("container"), target.get("resources"))
         if done:
             if stable_since is None:
@@ -769,6 +801,19 @@ async def wait_workload_rollout(
         if elapsed >= max_wait_seconds:
             if scheduling and scheduling.get("cause") == "failed_scheduling":
                 return {**base, "done": True, "status": "unschedulable", "scheduling": scheduling}
+            held = [] if scaled else held_rollout(view, own, applied)
+            if held:
+                return {
+                    **base,
+                    "done": True,
+                    "status": "in_progress",
+                    "held_by": held,
+                    "note": (
+                        f"The change is applied but the rollout waits: pod(s) {', '.join(held)} from before the change are not ready, "
+                        "and an OrderedReady StatefulSet replaces no pod while one is not. Unless they recover on their own, "
+                        "delete them: the controller makes them again from the new template, then goes on."
+                    ),
+                }
             return {
                 **base,
                 "done": True,

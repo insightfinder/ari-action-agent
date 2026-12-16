@@ -13,7 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from common.redaction import redact_secrets  # noqa: E402
-from k8s_agent.tools.redact import REDACTED, names_secret_column, redact_obj, redact_text  # noqa: E402
+from k8s_agent.tools.redact import REDACTED, names_secret, names_secret_column, redact_obj, redact_text, shown_in_secret_column  # noqa: E402
 
 CANARY = "Zq7vLm2xWkCanary"
 MB = 1_000_000
@@ -42,6 +42,15 @@ ADVERSARIAL = {
     "api_key= repeated": lambda n: ("api_key=" * n)[:n],
     "schemes": lambda n: ("http://" * n)[:n],
     "secret word and short runs": lambda n: ("secret x1Y" * n)[:n],
+    "harmless key repeated": lambda n: ("PARTITION_KEY=" * n)[:n],
+    "harmless value repeated": lambda n: ("auth: basic " * n)[:n],
+    "name and no value": lambda n: ("name: DB_PASSWORD, " * n)[:n],
+    "name, blank lines": lambda n: ("name: DB_PASSWORD" + "\n" * n)[:n],
+    "flag repeated": lambda n: ("--password " * n)[:n],
+    "flag and blank lines": lambda n: ("--password\n\n- " * n)[:n],
+    "block scalars": lambda n: ("password: |\n" * n)[:n],
+    "quotes that do not close": lambda n: ('password=\\"' * n)[:n],
+    "backslashes": lambda n: "\\" * n,
 }
 
 
@@ -203,3 +212,81 @@ def test_the_new_secret_words_also_name_secret_keys_and_values():
     tolerations = {"tolerations": [{"key": "dedicated", "operator": "Equal", "value": "gpu"}],
                    "valueFrom": {"secretKeyRef": {"name": "db", "key": "password"}}}
     assert redact_obj(tolerations) == tolerations
+
+
+# ---------------------------------------------------------------- names that name a secret, and those that do not
+
+PLAIN = "hunter2pw"  # no shape of its own: only its name says it is a secret
+
+
+@pytest.mark.parametrize("name", [
+    "DB_PASS", "MYSQL_PASS", "smtpPass", "db-pass", "ROOT_PW", "PW", "REDIS_AUTH", "redis-auth", "ENCRYPTION_KEY", "encryptionKey", "SIGNING_KEY",
+    "signing-key", "MASTER_KEY", "JWT_KEY", "jwtKey", "jwtkey", "APP_KEY", "APP_KEY_2", "HMAC_KEY", "API_KEY", "PRIVATE_KEY", "ACCESS_KEY", "STRIPE_KEY",
+    "ENCRYPTION_KEY_BASE64",
+])
+def test_a_secret_is_masked_under_the_names_people_give_it(name):
+    assert names_secret(name) and redact_obj({name: PLAIN}) == {name: REDACTED}
+    assert PLAIN not in redact_text(f"env {name}={PLAIN} set") and PLAIN not in redact_text(f"{name}: {PLAIN}\n")
+
+
+@pytest.mark.parametrize("name, value", [
+    ("AUTH_ENABLED", "true"), ("AUTH_URL", "https://auth.example/login"), ("AUTH_MODE", "ldap"), ("BYPASS", "cache"), ("compass", "north"), ("author", "jane"),
+    ("PARTITION_KEY", "user_id"), ("SORT_KEY", "created_at"), ("topologyKey", "kubernetes.io/hostname"), ("key", "dedicated"), ("monkey", "george"),
+    ("SIGNING_KEY_ID", "kid-7"), ("encryptionKeySize", "256"), ("proxy_pass", "http://up:80"), ("pass_count", "3"),
+])
+def test_a_name_that_only_looks_like_one_keeps_its_value(name, value):
+    assert not names_secret(name)
+    assert redact_obj({name: value}) == {name: value} and redact_text(f"{name}={value}") == f"{name}={value}"
+
+
+@pytest.mark.parametrize("name, value", [
+    ("automountServiceAccountToken", "false"), ("tokenExpirationSeconds", "3600"), ("TOKEN_TTL", "24h"), ("PASSWORD_MIN_LENGTH", "12"), ("secretName", "db-creds"),
+    ("credentialName", "tls-api"), ("DB_SECRET_NAME", "db-creds"), ("DB_PASSWORD_FILE", "/run/secrets/db"), ("PWD", "/home/app"), ("secrets", "10"), ("basic-auth", "enabled"), ("SMTP_AUTH", "login"),
+])
+def test_a_value_that_is_plainly_not_the_secret_is_kept(name, value):
+    assert redact_obj({name: value}) == {name: value} and redact_text(f"{name}={value}") == f"{name}={value}"
+
+
+@pytest.mark.parametrize("name, value", [
+    ("credentialName", "a1b2c3d4e5f6a7b8c9d0"), ("secrets", "hunter2"), ("TOKEN_TTL", "abcd1234efgh"), ("DB_PASSWORD_FILE", PLAIN), ("SMTP_AUTH", PLAIN), ("password", "12345"),  # gitleaks:allow
+])
+def test_a_name_like_those_does_not_excuse_a_value_that_could_be_one(name, value):
+    assert redact_obj({name: value}) == {name: REDACTED} and value not in redact_text(f"{name}={value}")
+
+
+def test_a_flag_and_the_quota_of_secrets_are_shown_in_objects():
+    spec = {"automountServiceAccountToken": False, "hard": {"secrets": "10", "count/secrets": "10"}, "privateKey": {"rotationPolicy": "Always"}, "tokenExpirationSeconds": 3600}
+    assert redact_obj(spec) == spec
+    assert redact_obj({"password": 12345}) == {"password": REDACTED}
+
+
+@pytest.mark.parametrize("text", [
+    # Helm values and manifests kept as text in a ConfigMap: block YAML, flow YAML, JSON, JSON in a JSON string.
+    "env:\n  - name: DB_PASSWORD\n    value: {v}\n", "- name: 'DB_PASS'\n  value: '{v}'\n", "- key: password\n  value: {v}\n", "- name: DB_PASSWORD\n  value: {v} battery staple\n",
+    '[{{"name": "DB_PASS", "value": "{v}"}}]', '{{\\"name\\": \\"DB_PASS\\", \\"value\\": \\"{v}\\"}}', '{{\\"password\\": \\"{v}\\"}}',
+    "password: |\n  {v}\n  {v}\nuser: x\n", "password:\n  {v}\n", "passphrase: '{v} and more'",
+    # Flags and their argument.
+    "app --password {v} --user x", "app --password '{v}'", "app --password={v}", "['--password', '{v}']", '"--token", "{v}"', "args:\n- --token\n- {v}\n",
+    # A key inside a value, and one after an escaped line break.
+    "password=\n{v}", "password={{{{{v}", "password: /x/{v}", "args=password={v}", "PARTITION_KEY=password={v}", "x\\nDB_PASS={v}",
+])
+def test_a_credential_written_as_a_pair_inside_text_is_scrubbed(text):
+    out = redact_text(text.format(v=PLAIN))
+    assert PLAIN not in out and REDACTED in out and redact_text(out) == out
+    assert "battery" not in out and "and more" not in out and ("user: x" in out) == ("user: x" in text)
+
+
+@pytest.mark.parametrize("text", [
+    "- key: dedicated\n  operator: Equal\n  value: gpu\n", "name: web\nvalue: 3\n", "- name: LOG_LEVEL\n  value: debug\n", "password: {{ .Values.password }}",
+    "app --password --verbose", "secret:\n  secretName: db-creds\n", "auth:\n  enabled: true\n  type: ldap\n", "the --token flag is required", "password=\nuser=bob", '"secret": {"name": "x"}',
+])
+def test_text_that_holds_no_credential_is_left_as_written(text):
+    assert redact_text(text) == text
+
+
+@pytest.mark.parametrize("header, cell, shown", [
+    ("Secret", "api-tls-secret", True), ("Secret", "Hunter2!", False), ("Secret", "a1b2c3d4e5f6a7b8c9d0", False), ("Secrets", 2, True), ("Secret Name", "api-tls", True),  # gitleaks:allow
+    ("Token", "api-tls", False), ("Password", None, True), ("Password", "api-tls", False), ("Auth", True, True),
+])
+def test_which_cells_of_a_secret_column_are_shown(header, cell, shown):
+    assert names_secret_column(header) and shown_in_secret_column(header, cell) is shown

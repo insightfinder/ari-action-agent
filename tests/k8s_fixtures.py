@@ -415,6 +415,8 @@ def _matches_fields(obj: dict, selector: str | None) -> bool:
             return False
         if key == "spec.nodeName" and (obj.get("spec") or {}).get("nodeName") != value:
             return False
+        if key == "status.phase" and (obj.get("status") or {}).get("phase") != value:
+            return False
     return True
 
 

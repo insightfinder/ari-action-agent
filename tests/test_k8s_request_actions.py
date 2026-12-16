@@ -1422,11 +1422,11 @@ async def test_an_ingress_route_whose_parts_are_not_written_is_refused(cluster):
 
 
 def test_a_taint_said_in_words_is_stated():
-    from k8s_agent.actions import taint
+    from k8s_agent.actions import planned
 
     prompt = "Taint node ip-1 with key e2e-taint, value yes and effect PreferNoSchedule."
-    assert taint._key_and_value_in_words(prompt, "e2e-taint", "yes")
-    assert not taint._key_and_value_in_words(prompt, "e2e-taint", "no")
+    assert planned.written_beside(prompt, "e2e-taint", "yes", "taint")
+    assert not planned.written_beside(prompt, "e2e-taint", "no", "taint")
 
 
 @pytest.mark.parametrize("prompt,force", [
@@ -1478,3 +1478,339 @@ def test_a_service_account_in_words_must_be_the_one_written():
     # The account's own namespace, written beside it, wins over the binding's namespace.
     assert not generators._account_in_words("in namespace shop bind role reader to service account ci in namespace kube-system", "shop:ci", "shop")
     assert generators._account_in_words("in namespace shop bind role reader to service account ci in namespace kube-system", "kube-system:ci", "shop")
+
+
+# ---------------------------------------------------------------- which objects a delete means
+
+_GENERIC_NONE = 'OPERATIONS_JSON: {"none": true}'
+
+
+def _operations(*ops):
+    return "OPERATIONS_JSON: " + json.dumps({"operations": list(ops)})
+
+
+async def _went_generic(prompt, action, **params):
+    """The typed action leaves the request to the generic path, which asks the model again (here: it has nothing to write)."""
+    result, llm = await _propose(prompt, _change(action=action, params=params), _GENERIC_NONE)
+    assert len(llm.prompts) == 2 and "exact Kubernetes operations" in result["refusal"]["reason"], result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", [
+    {"verb": "deletecollection", "kind": "Pod", "namespace": "shop", "options": {"fieldSelector": "status.phase=Failed"}},
+    # The selector written as a read takes it, beside the options.
+    {"verb": "deletecollection", "kind": "Pod", "namespace": "shop", "fieldSelector": "status.phase=Failed"},
+    {"verb": "delete", "kind": "Pod", "namespace": "shop", "name": "report-1-abcde"},
+])
+@pytest.mark.parametrize("params", [{"all": True}, {"label_selector": "status.phase=Failed"}, {"all": True, "label_selector": "status.phase=Failed"}, {}])
+async def test_delete_all_failed_pods_deletes_the_failed_ones_only(cluster, operation, params):
+    _obj(cluster, "Pod", "report-1-abcde")["status"]["phase"] = "Failed"
+    result, _ = await _propose("Delete all failed pods in namespace shop.", _change(action="delete", params={"kind": "pods", "namespace": "shop", **params}), _operations(operation))
+    assert "pending_action" in result, result
+    pa = fx.a2a_round_trip(result["pending_action"])
+    assert pa["action"] == "kube_operations" and (await _apply(pa))["status"] == "succeeded"
+    left = {o["metadata"]["name"] for o in cluster.objects["Pod"] if o["metadata"]["namespace"] == "shop"}
+    assert left == {"checkout-1", "checkout-2", "debug"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, kind", [
+    ("Delete all configmaps in namespace shop except app-config.", "configmaps"),
+    ("Delete all configmaps in namespace shop but app-config", "configmaps"),
+    ("Delete every pod in namespace shop that is not running.", "pod"),
+    ("Delete all pods older than 2 days in namespace shop", "pods"),
+    ("Delete all completed jobs in namespace shop", "jobs"),
+    ("Delete all pods in namespace shop. Keep checkout-1.", "pods"),
+    ("Delete all unused configmaps in namespace shop.", "configmaps"),
+    ("Delete the evicted pods in namespace shop", "pods"),
+])
+async def test_a_delete_that_narrows_its_objects_is_never_every_object(cluster, prompt, kind):
+    await _went_generic(prompt, "delete", kind=kind, namespace="shop", all=True)
+    assert not cluster.deletes and not cluster.collection_deletes
+
+
+@pytest.mark.asyncio
+async def test_a_selector_with_another_filter_goes_the_generic_way(cluster):
+    await _went_generic("Delete all configmaps labelled app=x except flags-2 in namespace shop", "delete", kind="configmaps", namespace="shop", label_selector="app=x")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, params, names", [
+    ("Delete all configmaps in namespace shop.", {"kind": "configmaps", "all": True}, {"app-config", "flags-1", "flags-2"}),
+    ("Please delete all of the config maps in the shop namespace", {"kind": "config maps", "all": True}, {"app-config", "flags-1", "flags-2"}),
+    ("kubectl delete cm --all -n shop", {"kind": "cm", "all": True}, {"app-config", "flags-1", "flags-2"}),
+    ("Delete every ConfigMap in namespace shop and restart deployment checkout", {"kind": "ConfigMap", "all": True}, {"app-config", "flags-1", "flags-2"}),
+    ("Delete all ConfigMaps labelled app=x in namespace shop", {"kind": "ConfigMap", "all": True, "label_selector": "app=x"}, {"flags-1", "flags-2"}),
+    ("Delete all configmaps with the label app=x from namespace shop", {"kind": "configmaps", "label_selector": "app=x"}, {"flags-1", "flags-2"}),
+])
+async def test_a_delete_of_every_object_or_of_a_selectors_is_typed(cluster, prompt, params, names):
+    pa, _ = await _pending(prompt, "delete", namespace="shop", **params)
+    assert pa["action"] == "delete" and {t["name"] for t in pa["targets"]} == names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, names", [
+    ("Delete the following configmaps in namespace shop:\n- app-config\n- flags-1", ["app-config", "flags-1"]),
+    ("Delete these configmaps:\nnamespace: shop\nnames: app-config, flags-1", ["app-config", "flags-1"]),
+    ("Delete the following configmaps in namespace shop:\n1. app-config\n2. flags-1", ["app-config", "flags-1"]),
+    ("ConfigMap app-config in namespace shop is no longer used. Please delete it.", ["app-config"]),
+    ("Delete configmaps app-config and update-config in namespace shop.", ["app-config", "update-config"]),
+])
+async def test_the_objects_of_a_delete_may_stand_on_lines_of_their_own(cluster, prompt, names):
+    cluster.objects["ConfigMap"].append(_cm("update-config"))
+    pa, _ = await _pending(prompt, "delete", kind="ConfigMap", namespace="shop", names=names)
+    assert [t["name"] for t in pa["targets"]] == names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [
+    "Delete pod debug in namespace shop.\n- restart deployment checkout",
+    "Delete pod debug in namespace shop\nscale deployment checkout to 3",
+    # Another change: what "it" is, is read from the part that asks for the delete alone.
+    "Restart deployment checkout in namespace shop. Pod debug is old. Delete it.",
+])
+async def test_an_object_of_another_change_is_still_not_the_one_deleted(cluster, prompt):
+    result, _ = await _propose(prompt, _change(action="delete", params={"kind": "deployment", "namespace": "shop", "names": ["checkout"]}))
+    assert "the part of the request that asks for the delete" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["configmap", "ConfigMap", "config map", "config-map"])
+async def test_a_kind_written_as_separate_words_is_that_kind(cluster, kind):
+    pa, _ = await _pending("Delete the config map app-config in namespace shop.", "delete", kind=kind, namespace="shop", names=["app-config"])
+    assert pa["targets"][0]["kind"] == "ConfigMap"
+
+
+def test_writes_kind_compares_kinds_without_spaces_and_hyphens():
+    from k8s_agent.actions.planned import writes_kind
+
+    for text, kind in (("the persistent volume claim data", "PersistentVolumeClaim"), ("two network policies", "NetworkPolicy"), ("cluster roles", "ClusterRole"),
+                       ("the role binding ops", "rolebinding"), ("configmaps", "ConfigMap"), ("a ConfigMap", "config maps"), ("ingresses", "ingress"),
+                       ("widgets.example.io w1", "widgets.example.io")):
+        assert writes_kind(text, kind), (text, kind)
+    for text, kind in (("the cluster role binding ops", "RoleBinding"), ("a config of the map", "ConfigMap"), ("configmap-reloader", "ConfigMap"), ("podinfo", "Pod"),
+                       ("my-secret", "Secret"), ("", "Pod"), ("pods", "")):
+        assert not writes_kind(text, kind), (text, kind)
+    assert writes_kind("all pods", "pods", plural_only=True) and not writes_kind("the pod web", "pods", plural_only=True)
+
+
+# ---------------------------------------------------------------- what a delete takes with it, by the object's own spec
+
+
+def _retaining_statefulset(when_deleted):
+    sts = fx.statefulset("db", claim_templates={"data": "10Gi"})
+    sts["spec"]["persistentVolumeClaimRetentionPolicy"] = {"whenDeleted": when_deleted, "whenScaled": "Retain"}
+    return sts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when_deleted, propagation, critical", [("Delete", None, True), ("Retain", None, False), ("Delete", "Orphan", False)])
+async def test_a_statefulset_that_deletes_its_claims_says_so(cluster, when_deleted, propagation, critical):
+    cluster.objects["StatefulSet"] = [_retaining_statefulset(when_deleted)]
+    words = {"propagation": propagation, "propagation_quote": f"propagation {propagation}"} if propagation else {}
+    prompt = "Delete statefulset db in namespace shop" + (f" with propagation {propagation}" if propagation else "")
+    pa, _ = await _pending(prompt, "delete", kind="statefulset", namespace="shop", names=["db"], **words)
+    said = [r for r in pa["risks"] if "whenDeleted: Delete" in r["message"]]
+    assert bool(said) is critical and (pa["risk_tier"] == "critical") is critical
+    if critical:
+        assert "data-db-<n>" in said[0]["message"]
+    # The same delete written out by the generic path.
+    options = {"options": {"propagationPolicy": propagation}} if propagation else {}
+    result, _ = await _propose(prompt, _change(action="other"), _operations({"verb": "delete", "kind": "StatefulSet", "apiVersion": "apps/v1", "namespace": "shop", "name": "db", **options}))
+    assert (result["pending_action"]["risk_tier"] == "critical") is critical
+
+
+# ---------------------------------------------------------------- replacing an object that exists
+
+
+@pytest.mark.parametrize("prompt, asks", [
+    ("create configmap app-config -n shop with mode=b and replace the existing one", True),
+    ("Replace the ConfigMap app-config in namespace shop with mode=b", True),
+    ("Create configmap app-config with mode=b, overwriting the old one", True),
+    ("Create config map app-config with mode=b. Overwrite it if it exists.", True),
+    ("Create configmap app-config with mode=b and overwrite app-config", True),
+    ("recreate the config map app-config with mode=b", True),
+    ("Create a ConfigMap named app-config in namespace shop with key strategy set to recreate.", False),
+    ("create configmap app-config with mode=replace", False),
+    ("create configmap app-config with note='replace it soon'", False),
+    ("create configmap app-config with mode=b but do not replace it", False),
+    ("create configmap app-config with mode=b and replace the image of deployment web", False),
+    ("create configmap app-config -n shop -- tool --force replace it", False),
+    ("create configmap app-config --force", False),
+])
+def test_only_a_verb_about_the_object_asks_to_replace_it(prompt, asks):
+    assert request_level.asks_replace(prompt, "ConfigMap", "app-config") is asks
+
+
+@pytest.mark.asyncio
+async def test_a_value_or_an_argument_never_makes_a_create_a_replace(cluster):
+    result, _ = await _propose("Create a ConfigMap named app-config in namespace shop with key strategy set to recreate.",
+                               _change(action="create_configmap", params={"name": "app-config", "namespace": "shop", "data": [{"key": "strategy", "value": "recreate"}]}))
+    assert "already exists" in result["refusal"]["reason"]
+    cluster.objects["Job"] = [{"kind": "Job", "metadata": {"name": "once", "namespace": "shop", "uid": "uid-job-once"}}]
+    result, _ = await _propose("create job once --image=busybox:1.36 -n shop with command recreate it",
+                               _change(action="create_job", params={"name": "once", "namespace": "shop", "image": ["busybox:1.36"], "command": ["recreate", "it"]}))
+    assert "already exists" in result["refusal"]["reason"]
+
+
+# ---------------------------------------------------------------- what a create states, all of it
+
+
+def _created(pa):
+    return pa["operations_display"][0]["body"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [
+    "Create a ClusterIP service named web-svc in namespace shop on port 80 that selects pods labelled app=web",
+    "Create a ClusterIP service named web-svc in namespace shop on port 80 for pods with label app: web",
+])
+async def test_a_service_selects_the_labels_the_request_gives(cluster, prompt):
+    pa, _ = await _pending(prompt, "create_service", name="web-svc", namespace="shop", service_type="clusterip", tcp=["80"], selector="app=web")
+    assert _created(pa)["spec"]["selector"] == {"app": "web"} and "labelled app=web." in " ".join(pa["notes"])
+
+
+@pytest.mark.asyncio
+async def test_a_load_balancer_names_the_labels_it_exposes(cluster):
+    pa, _ = await _pending("Create a load balancer service named web-svc in namespace shop on port 80 selecting tier=front", "create_service",
+                           name="web-svc", namespace="shop", service_type="loadbalancer", tcp=["80"], selector="tier=front")
+    _risk(pa, "high", "for the pods labelled tier=front.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, params", [
+    ("Create a ClusterIP service named web-svc in namespace shop on port 80 that selects pods labelled app=web", {}),
+    ("Create a ClusterIP service named web-svc in namespace shop on port 80 for deployment checkout", {}),
+    ("Create a ClusterIP service named web-svc in namespace shop on port 80 with session affinity ClientIP", {}),
+    ("Create a ClusterIP service named web-svc in namespace shop on port 80 over UDP", {}),
+    ("Create a NodePort service named web-svc in namespace shop on port 80 with node port 30080", {"service_type": "nodeport"}),
+])
+async def test_what_a_service_states_beyond_the_fields_read_goes_the_generic_way(cluster, prompt, params):
+    await _went_generic(prompt, "create_service", **{"name": "web-svc", "namespace": "shop", "service_type": "clusterip", "tcp": ["80"], **params})
+
+
+@pytest.mark.asyncio
+async def test_a_service_selector_the_request_does_not_write_is_refused(cluster):
+    result, _ = await _propose("Create a ClusterIP service named web-svc in namespace shop on port 80 that selects app=web",
+                               _change(action="create_service", params={"name": "web-svc", "namespace": "shop", "service_type": "clusterip", "tcp": ["80"], "selector": "app=api"}))
+    assert "app=api is not written" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [
+    "Create a deployment named web in namespace shop with image nginx:1.27 and env LOG=debug",
+    "Create a deployment named web in namespace shop with image nginx:1.27 and a memory limit of 256Mi",
+    "Create a deployment named web in namespace shop with image nginx:1.27 that mounts the config map app-config",
+    "Create a deployment named web in namespace shop with image nginx:1.27 and a readiness probe on /healthz",
+    "Create a deployment named web in namespace shop with image nginx:1.27 and 3 replicas",
+    "Create a deployment named web in namespace shop with image nginx:1.27 listening on port 8080",
+])
+async def test_what_a_deployment_states_beyond_the_fields_read_goes_the_generic_way(cluster, prompt):
+    await _went_generic(prompt, "create_deployment", name="web", namespace="shop", image=["nginx:1.27"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, action, params", [
+    ("Create a job named once in namespace shop with image busybox:1.36 and a cpu limit of 100m", "create_job", {}),
+    ("Create a cron job named nightly in namespace shop with image busybox:1.36 on schedule 0 2 * * * in time zone Asia/Tokyo", "create_cronjob", {"schedule": "0 2 * * *"}),
+])
+async def test_what_a_job_states_beyond_the_fields_read_goes_the_generic_way(cluster, prompt, action, params):
+    await _went_generic(prompt, action, name="once" if action == "create_job" else "nightly", namespace="shop", image=["busybox:1.36"], **params)
+
+
+@pytest.mark.asyncio
+async def test_a_generated_deployment_and_service_carry_kubectls_label(cluster):
+    pa, _ = await _pending("Create a deployment named memory-cache in namespace shop with image nginx:1.27", "create_deployment", name="memory-cache", namespace="shop", image=["nginx:1.27"])
+    assert _created(pa)["metadata"]["labels"] == {"app": "memory-cache"}
+    pa, _ = await _pending("Create a ClusterIP service named web in namespace shop on port 80", "create_service", name="web", namespace="shop", service_type="clusterip", tcp=["80"])
+    assert _created(pa)["metadata"]["labels"] == {"app": "web"} and _created(pa)["spec"]["selector"] == {"app": "web"}
+    pa, _ = await _pending("Create a configmap named c1 in namespace shop with mode=b", "create_configmap", name="c1", namespace="shop", data=[{"key": "mode", "value": "b"}])
+    assert "labels" not in _created(pa)["metadata"]
+
+
+_INGRESS = "Create an ingress named web in namespace shop that sends host shop.example.com to service web on port 80"
+_ROUTE = {"routes": [{"host": "shop.example.com", "path": None, "service": "web", "port": "80"}]}
+
+
+@pytest.mark.asyncio
+async def test_an_ingress_takes_its_tls_secret(cluster):
+    pa, _ = await _pending(_INGRESS + " with TLS from secret web-tls", "create_ingress", name="web", namespace="shop", tls_secret="web-tls", **_ROUTE)
+    assert _created(pa)["spec"]["tls"] == [{"hosts": ["shop.example.com"], "secretName": "web-tls"}]
+    pa, _ = await _pending(_INGRESS, "create_ingress", name="web", namespace="shop", **_ROUTE)
+    assert "tls" not in _created(pa)["spec"]
+
+
+@pytest.mark.asyncio
+async def test_tls_or_an_annotation_that_was_not_read_goes_the_generic_way(cluster):
+    await _went_generic(_INGRESS + " with TLS from secret web-tls", "create_ingress", name="web", namespace="shop", **_ROUTE)
+    await _went_generic(_INGRESS + " annotated with team=a", "create_ingress", name="web", namespace="shop", **_ROUTE)
+    result, _ = await _propose(_INGRESS + " with TLS from secret web-tls", _change(action="create_ingress", params={"name": "web", "namespace": "shop", "tls_secret": "other-tls", **_ROUTE}))
+    assert "TLS Secret is not written" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words, hard", [
+    ("a hard limit of 4 CPUs", {"cpu": "4"}),
+    ("cpu requests to 4 and memory requests to 8Gi", {"requests.cpu": "4", "requests.memory": "8Gi"}),
+    ("requests.cpu=4 and 10 pods", {"requests.cpu": "4", "pods": "10"}),
+    ("memory limits of 16Gi", {"limits.memory": "16Gi"}),
+])
+async def test_a_quota_said_in_words(cluster, words, hard):
+    pa, _ = await _pending(f"Create a resource quota named q1 in namespace shop with {words}.", "create_quota", name="q1", namespace="shop",
+                           hard=[{"resource": k, "value": v} for k, v in hard.items()])
+    assert _created(pa)["spec"]["hard"] == hard
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words, resource, value", [
+    ("cpu requests to 4 and memory requests to 8Gi", "requests.cpu", "8Gi"), ("4 cpu limits", "cpu", "4"), ("cpu limits of 4", "requests.cpu", "4"), ("10 pods", "services", "10"),
+])
+async def test_a_quota_value_of_another_resource_is_refused(cluster, words, resource, value):
+    result, _ = await _propose(f"Create a resource quota named q1 in namespace shop with {words}.",
+                               _change(action="create_quota", params={"name": "q1", "namespace": "shop", "hard": [{"resource": resource, "value": value}]}))
+    assert "not written" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_percentage_is_never_read_as_a_count(cluster):
+    prompt = "Create a pod disruption budget named web in namespace shop for app=web with max unavailable 25%"
+    params = {"name": "web", "namespace": "shop", "selector": "app=web"}
+    result, _ = await _propose(prompt, _change(action="create_poddisruptionbudget", params={**params, "max_unavailable": "25"}))
+    assert "written in the request" in result["refusal"]["reason"]
+    pa, _ = await _pending(prompt, "create_poddisruptionbudget", **params, max_unavailable="25%")
+    assert _created(pa)["spec"]["maxUnavailable"] == "25%"
+
+
+@pytest.mark.parametrize("value, stated", [("25", False), ("25%", True)])
+def test_a_label_before_a_percentage_is_not_before_its_number(value, stated):
+    from k8s_agent.tools import policy
+
+    assert policy.labelled("max unavailable 25%", ("max unavailable",), value) is stated
+
+
+# ---------------------------------------------------------------- a suspended Flux object
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suspend", [True, False])
+async def test_deleting_a_suspended_kustomization_leaves_what_it_applied(cluster, suspend):
+    _kustomization(cluster)
+    cluster.objects["Kustomization"][0]["spec"]["suspend"] = suspend
+    name = cluster.objects["Kustomization"][0]["metadata"]["name"]
+    prompt = f"delete kustomization {name} in namespace flux-system"
+    pa, _ = await _pending(prompt, "delete", kind="kustomization", names=[name], namespace="flux-system")
+    messages = " ".join(r["message"] for r in pa["risks"])
+    assert ("garbage-collect" in messages) is not suspend and ("is suspended, so" in messages and "stay when it is deleted" in messages) is suspend
+    assert (pa["risk_tier"] == "critical") is not suspend and pa["touches_agent_itself"] is not suspend
+
+
+@pytest.mark.parametrize("kind", ["HelmRelease", "Kustomization"])
+def test_a_suspended_flux_object_deletes_nothing_it_manages(kind):
+    from k8s_agent.actions import delete_resource
+
+    facts = {"prune": True, "deletion_policy": "Delete", "suspend": True, "target_namespace": None, "inventory": {"count": 3, "entries": []}}
+    obj = {"namespace": "shop", "name": "web", "facts": facts}
+    (risk,) = delete_resource.kind_risks(kind, obj)
+    assert risk["level"] == "medium" and "the 3 object(s) in its inventory stay" in risk["message"]
+    (risk,) = delete_resource.kind_risks(kind, {**obj, "facts": {**facts, "suspend": False}})
+    assert risk["level"] == "critical"

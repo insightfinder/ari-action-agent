@@ -1,5 +1,5 @@
 # Temporary deployment of the `k8s` agent kind for end-to-end testing on a
-# test cluster, until the Helm chart supports this kind. Render the two
+# test cluster without the Helm chart. Render the two
 # placeholders first (see README.md):
 #   __IMAGE_TAG__     image tag of ari-agent-api and ari-k8s-agent-worker
 #   __TEMPORAL_HOST__ Temporal frontend host:port reachable from the cluster

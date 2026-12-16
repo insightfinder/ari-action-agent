@@ -57,6 +57,7 @@ async def create_plan(prompt: str, config: dict, history: list[dict] | None = No
         request["available_skills"] = available
     user_prompt = json.dumps(request)
 
+    raw = ""
     for attempt in range(1 + getattr(meta, "planner_retries", 0)):
         if attempt:
             logger.warning("planner_output_unusable_retrying", attempt=attempt, raw=raw[:4000])

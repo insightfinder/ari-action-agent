@@ -132,8 +132,15 @@ def free_capacity(node: dict, pods: list[dict]) -> dict:
 # ---------------------------------------------------------------- per-pod cap
 
 
+def effective_requests(resources: dict | None) -> dict:
+    """The CPU/memory a container with these resources reserves: a request left out counts as its limit, which is what
+    the API server sets on the pods made from a template (the template itself keeps the gap)."""
+    requests, limits = (resources or {}).get("requests") or {}, (resources or {}).get("limits") or {}
+    return {r: requests.get(r) or limits.get(r) for r in ("cpu", "memory") if requests.get(r) or limits.get(r)}
+
+
 def _container_requests(container: dict) -> dict:
-    requests = (container.get("resources") or {}).get("requests") or {}
+    requests = effective_requests(container.get("resources"))
     return {r: _amount(requests, r) for r in ("cpu", "memory")}
 
 
@@ -164,7 +171,7 @@ def resource_cap(
     others = {"cpu": 0, "memory": 0}
     current = {"cpu": 0, "memory": 0}
     if container is not None:
-        for c in template.get("containers") or []:
+        for c in [*(template.get("containers") or []), *(template.get("sidecars") or [])]:
             into = current if c.get("name") == container else others
             for resource, amount in _container_requests(c).items():
                 into[resource] += amount

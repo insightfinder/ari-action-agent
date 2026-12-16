@@ -125,8 +125,12 @@ async def get_workload(kind: str, namespace: str, name: str) -> dict:
         raise RuntimeError(f"could not read {kind} {namespace}/{name}: {safe_error(exc)}") from None
 
 
-async def list_deployment_views(namespace: str | None = None) -> list[dict]:
-    return [views.deployment_view(r) for r in await _list_dicts("Deployment", namespace=namespace)]
+async def list_deployment_views(namespace: str | None = None, kind: str = "Deployment") -> list[dict]:
+    """Every Deployment as its view, or every StatefulSet or DaemonSet (`kind`)."""
+    if kind not in ("Deployment", "StatefulSet", "DaemonSet"):
+        raise ValueError(f"not a Deployment, StatefulSet or DaemonSet: {kind!r}")
+    raws = await _list_dicts(kind, namespace=namespace)
+    return _same_extent(raws, [catalog.get(kind).view(r) for r in raws])
 
 
 def _same_extent(raws, items: list) -> Listing:
@@ -230,7 +234,7 @@ async def get_cluster_features(gate: str | None = None, refresh: bool = False, m
 
 async def list_events(namespace: str | None = None, involved_name: str | None = None, since_minutes: int = 60) -> list[dict]:
     """Warning events, newest first. Events expire (an hour by default), so
-    an empty list means "nothing recent was recorded", not "healthy"."""
+    an empty list means "nothing recent was recorded", not "healthy"; `incomplete` when there are more than one listing reads."""
     fields = {"type": "Warning"}
     if involved_name:
         fields["involvedObject.name"] = involved_name
@@ -245,7 +249,7 @@ async def list_events(namespace: str | None = None, involved_name: str | None = 
             return datetime.min.replace(tzinfo=timezone.utc)
 
     recent = [e for e in events if _when(e) >= cutoff]
-    return sorted(recent, key=_when, reverse=True)
+    return _same_extent(raws, sorted(recent, key=_when, reverse=True))
 
 
 # The kubelet's message when a probe restarts a container (checked on test, kubelet v1.36, 2026-11-27):
@@ -283,7 +287,7 @@ async def list_probe_kills(namespace: str | None = None, since_minutes: int = 60
                 "last_seen": event.get("last_seen"),
             }
         )
-    return sorted(out, key=lambda k: str(k["last_seen"]), reverse=True)
+    return _same_extent(raws, sorted(out, key=lambda k: str(k["last_seen"]), reverse=True))
 
 
 async def list_scheduling_events(namespace: str | None = None, since_minutes: int = 30, include_kube_system: bool = True) -> list[dict]:

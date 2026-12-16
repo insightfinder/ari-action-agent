@@ -200,6 +200,11 @@ async def _facts(kube, kind_name: str, obj: dict, group: str | None = None) -> d
         # deletionPolicy says (MirrorPrune, the default, follows prune); a HelmRelease's release is uninstalled.
         return {"prune": bool(spec.get("prune")), "deletion_policy": spec.get("deletionPolicy") or "MirrorPrune",
                 "suspend": bool(spec.get("suspend")), "target_namespace": spec.get("targetNamespace"), "inventory": _inventory(obj)}
+    if kind_name == "StatefulSet" and flux_group in ("", "apps"):
+        keep = spec.get("persistentVolumeClaimRetentionPolicy") or {}
+        claims = [((t.get("metadata") or {}).get("name")) for t in spec.get("volumeClaimTemplates") or [] if isinstance(t, dict)]
+        # whenDeleted: Delete makes the StatefulSet the owner of its claims, so they are garbage-collected with it.
+        return {"claims_deleted": [c for c in claims if c] if keep.get("whenDeleted") == "Delete" else []}
     if kind_name == "CertificateSigningRequest":
         facts = {"signer": spec.get("signerName"), "username": spec.get("username"), "groups": spec.get("groups") or [],
                  "usages": spec.get("usages") or [], "expiration_seconds": spec.get("expirationSeconds"),
@@ -219,7 +224,7 @@ async def inspect_objects(request: dict) -> dict:
     or `{"error"}` when the kind is not served."""
     kube = get_client()
     try:
-        kind = await discovery.resolve(kube, str(request.get("kind") or ""), request.get("apiVersion") or None)
+        kind = await operations.resolve_kind(kube, str(request.get("kind") or ""), request.get("apiVersion") or None)
     except ValueError as exc:
         return {"error": str(exc)}
     namespace = request.get("namespace") if kind.namespaced else None
@@ -254,7 +259,7 @@ async def list_objects(request: dict) -> dict:
     403 or 404. Not a read the model asks for: `kube_read` serves those, bounded for its prompt."""
     kube = get_client()
     try:
-        kind = await discovery.resolve(kube, str(request.get("kind") or ""), request.get("apiVersion") or None)
+        kind = await operations.resolve_kind(kube, str(request.get("kind") or ""), request.get("apiVersion") or None)
     except ValueError as exc:
         return {"error": str(exc)}
     namespace = request.get("namespace") if kind.namespaced else None

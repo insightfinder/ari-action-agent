@@ -38,11 +38,35 @@ def test_the_sealing_and_self_identity_settings_are_documented_where_an_operator
     assert "refusal.sealing_key_missing" in worker_table
 
 
+# Settings the process reads only to refuse to start when one is set (`Settings.removed_security_settings`).
+REFUSED_SETTINGS = [
+    "AGENT_AUTH_MODE",
+    "AGENT_JWT_PUBLIC_KEYS",
+    "AGENT_JWT_PUBLIC_KEYS_FILE",
+    "AGENT_APPROVAL_PUBLIC_KEYS",
+    "AGENT_APPROVAL_PUBLIC_KEYS_FILE",
+]
+
+
+def test_env_example_offers_no_setting_that_stops_the_process_or_does_nothing():
+    from common.settings import Settings
+
+    # The list above is what the code refuses, so a setting cannot be excused below by being added to it.
+    given = Settings(_env_file=None, **{name.lower(): "x" for name in REFUSED_SETTINGS})
+    assert given.removed_security_settings == REFUSED_SETTINGS
+    known = {field.upper() for field in Settings.model_fields}
+    for name in re.findall(r"^#? ?(AGENT_[A-Z_]+)=", ENV_EXAMPLE, re.M):
+        assert name in known and name not in REFUSED_SETTINGS, f"{name} is in .env.example, and the process does not take it"
+    assert not re.search(r"jwt|signed|approval key", ENV_EXAMPLE, re.I)
+
+
 def test_env_example_names_every_entry_security_setting_and_holds_no_value_but_its_defaults():
     from common.settings import Settings
 
+    # The refused settings are left out: an operator who sets one gets a process that does not start.
+    not_entry_security = ("agent_kind", "agent_name", "agent_public_url", "agent_api_keys", *(n.lower() for n in REFUSED_SETTINGS))
     for field in Settings.model_fields:
-        if field.startswith("agent_") and field not in ("agent_kind", "agent_name", "agent_public_url", "agent_api_keys"):
+        if field.startswith("agent_") and field not in not_entry_security:
             assert re.search(rf"^# {field.upper()}=", ENV_EXAMPLE, re.M), f"{field.upper()} is not in .env.example"
     for name, value in re.findall(r"^# (AGENT_[A-Z_]+|K8S_[A-Z_]+)=(\S*)", ENV_EXAMPLE, re.M):
         assert len(value) < 20 and not value.startswith(("-----", "ey")), f"{name} holds something that looks like a secret"

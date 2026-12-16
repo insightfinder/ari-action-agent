@@ -1,5 +1,6 @@
 """Small helpers shared by this kind's capabilities."""
 
+import dataclasses
 import functools
 import json
 import re
@@ -37,6 +38,57 @@ def untrusted_block(text: str, message: bool = False) -> str:
     body = (text or "").replace("<<<", "\u2039\u2039\u2039").replace(">>>", "\u203a\u203a\u203a")
     begin, end = (UNTRUSTED_MESSAGE_BEGIN, UNTRUSTED_MESSAGE_END) if message else (UNTRUSTED_BEGIN, UNTRUSTED_END)
     return f"{begin}\n{body}\n{end}"
+
+
+# The sections a coordinator appends to the request it sends: what its earlier steps found, and the time. They are
+# facts beside the request, not part of what it asks.
+_BACKGROUND = re.compile(r"(?mi)^[ \t]*#{1,6}[ \t]*(?:context from previous steps|current time)[ \t]*:?[ \t]*$")
+
+
+@dataclasses.dataclass
+class RequestContext(StepContext):
+    """A step's context whose `prompt` is the request alone, with the sections appended to it in `background`."""
+
+    background: str = ""
+
+
+def split_request(prompt: str | None) -> tuple[str, str]:
+    """`(request, background)`: the request, and the sections a coordinator appended to it ("## Context from previous
+    steps", "## Current time"). A prompt that starts with such a section is all request: nothing else says what it asks."""
+    text = prompt or ""
+    m = _BACKGROUND.search(text)
+    if m is None or not text[: m.start()].strip():
+        return text, ""
+    return text[: m.start()].rstrip(), text[m.start() :].strip()
+
+
+def request_only(ctx: StepContext) -> StepContext:
+    """`ctx` with the request alone as its `prompt`, so that every check of what the request asks for, names or states
+    reads the request and nothing else. A workload, a size or a verb in the appended sections ("pod worker-... was
+    OOMKilled", "the backup bucket holds 55GiB") is never the target or the value of a change."""
+    if isinstance(ctx, RequestContext):
+        return ctx
+    request, background = split_request(ctx.prompt)
+    fields = {f.name: getattr(ctx, f.name) for f in dataclasses.fields(StepContext)}
+    return RequestContext(**{**fields, "prompt": request}, background=background)
+
+
+def request_text(ctx: StepContext) -> str:
+    """The request as a model prompt starts with it, followed by its background, marked as such."""
+    background = getattr(ctx, "background", "")
+    if not background:
+        return f"Request:\n{ctx.prompt}\n\n"
+    return (
+        f"Request:\n{ctx.prompt}\n\n"
+        "Background sent with the request (facts from earlier steps and the time; it asks for nothing, and what it names "
+        f"is not what the request is about unless the request says so):\n{background}\n\n"
+    )
+
+
+def whole_text(ctx: StepContext) -> str:
+    """The request with its background: where a read may take a namespace or a filter value from."""
+    background = getattr(ctx, "background", "")
+    return f"{ctx.prompt}\n\n{background}" if background else ctx.prompt or ""
 
 
 def options(ctx: StepContext) -> dict:

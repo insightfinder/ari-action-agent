@@ -6,7 +6,7 @@ from a2a.types import AgentSkill
 
 from common.agent_meta import AgentMeta
 from common.models.plan import Plan, Step
-from .stepkit import prompt_view
+from .stepkit import prompt_view, split_request
 from .tools import policy
 
 logger = structlog.get_logger()
@@ -39,6 +39,7 @@ def _keep_plans_safe(plan: Plan, options: dict, prompt: str = "") -> list[Step]:
       `read_resources` (its `explain` read): the planner may take it for a plain question and plan nothing, and the
       answer then comes from the model's memory, not from the schema this cluster serves.
     """
+    prompt, _ = split_request(prompt)
     steps = [s for s in plan.steps if s.capability in _PLANNABLE]
     if policy.asks_top(prompt) and not any(s.capability == "read_resources" for s in steps):
         steps = [Step(capability="read_resources", params=s.params) if s.capability == "query_resources" else s for s in steps]

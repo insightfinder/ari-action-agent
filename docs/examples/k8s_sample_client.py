@@ -52,12 +52,23 @@ def send(prompt: str, data: dict, task: dict | None = None) -> dict:
     return resp.json()["task"]
 
 
-def wait(task_id: str) -> dict:
+def wait(task_id: str, seconds: float = 1800) -> dict:
+    deadline = time.monotonic() + seconds
     while True:
-        task = httpx.get(f"{BASE}/tasks/{task_id}", headers=HEADERS, timeout=30).json()
+        resp = httpx.get(f"{BASE}/tasks/{task_id}", headers=HEADERS, timeout=30)
+        resp.raise_for_status()
+        task = resp.json()
         if task["status"]["state"] not in ("TASK_STATE_SUBMITTED", "TASK_STATE_WORKING"):
             return task
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"task {task_id} still runs after {seconds:.0f} s; read it again later")
         time.sleep(5)
+
+
+def reply(task: dict) -> str:
+    """The agent's answer in words: what to show a person, and for a FAILED task the reason."""
+    parts = (task["status"].get("message") or {}).get("parts") or []
+    return "\n".join(part["text"] for part in parts if part.get("text"))
 
 
 def artifacts(task: dict) -> dict:
@@ -76,6 +87,7 @@ def main() -> None:
 
     task = wait(send(args.prompt, config())["id"])
     print(task["status"]["state"])
+    print(reply(task))
     print(json.dumps(artifacts(task), indent=2)[:4000])
 
 

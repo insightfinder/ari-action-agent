@@ -30,7 +30,7 @@ from common.capabilities_base import StepRefused
 from ..stepkit import refusal
 from ..tools import governance, ownership, policy, views
 from .base import DeploymentAction, Operation, extracted_int, with_uid
-from .rollout_restart import rollout_blocked, rollout_effects
+from .rollout_restart import not_ready_pods, rollout_blocked, rollout_effects, which_pods
 from .set_resources import pick_container
 
 # A start time past this is a `high` risk: a container that hangs while starting is restarted only after that long.
@@ -89,7 +89,8 @@ class SetStartupProbe(DeploymentAction):
     async def load_state(self, ctx, target):
         if target["kind"] == "Deployment":
             return await super().load_state(ctx, target)
-        return {"workload": await ctx.tool("get_workload")(target["kind"], target["namespace"], target["name"])}
+        view = await ctx.tool("get_workload")(target["kind"], target["namespace"], target["name"])
+        return {"workload": view, "not_ready": await not_ready_pods(ctx, view)}
 
     def target(self, action):
         return {"kind": _kind(action), "namespace": action.get("namespace"), "name": _name(action)}
@@ -188,7 +189,7 @@ class SetStartupProbe(DeploymentAction):
         )
         after_text = f"failureThreshold {threshold} x periodSeconds {period} ({_fmt(new_allowance)})"
         after = {"startupProbe": after_text if startup else f"{probes[source]['handler']} check copied from the {source} probe, {after_text}"}
-        risks, notes = rollout_effects(dep)
+        risks, notes = rollout_effects(dep, state.get("not_ready"))
         risks.extend(guardrail_risks)
         risks.append(
             {
@@ -239,7 +240,7 @@ class SetStartupProbe(DeploymentAction):
             "high_replicas": False,
             "new_pods": 0,
             "rolls_pods": True,
-            "roll_message": f"Changing a probe triggers a rolling restart of every pod of this {kind}.",
+            "roll_message": f"Changing a probe triggers a rolling restart of {which_pods(dep)}.",
             "risks": risks,
             "notes": notes,
             "changed_object": {"kind": kind, "name": dep["name"], "labels": dep.get("labels") or {}, "annotations": dep.get("annotations") or {}},
