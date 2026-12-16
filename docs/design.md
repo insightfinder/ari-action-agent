@@ -409,6 +409,10 @@ specific, in each agent's own thin `tools/opencode_cli.py`.
 (`AsyncOpenAI`, the Responses API) and `anthropic>=1.6` (`AsyncAnthropic`,
 the Messages API) — used only by the planner and `respond`; a fresh client
 is constructed per call since the key is per-request, never global.
+An Anthropic answer is capped at 16000 output tokens, thinking included.
+An answer cut off at its limit raises `LLMOutputTruncated`, so the
+step's normal retry and failure handling applies and no partial answer is
+used.
 Unrelated to opencode's own LLM calls, which it manages itself via
 `provider.apiKey` in the per-request `opencode.json`.
 

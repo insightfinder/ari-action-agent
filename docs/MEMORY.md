@@ -8128,3 +8128,26 @@ skipped (writes_switch: no switch ConfigMap on test). All three were fixed:
   flux_helmrelease_suspend_resume 2/2, real_autoscalers 3/3 and real_hpas 3/3 with the split prompts.
 - Fixtures after the runs: e2e-bulk-1..3 present, e2e-hr not suspended, data-e2e-disk-0 Bound at 2Gi (grown by the
   expand scenarios), no ResourceQuota.
+- After the push (2026-12-16): Jenkins built 2612160121-test (worker and API) and Flux deployed it. On it, delete_by_label,
+  flux_helmrelease_suspend_resume, real_autoscalers, real_hpas, read_rollout_status, real_instance_health and health
+  all passed (7/7, claude-haiku-5-5).
+- Larger models on the same image (2026-12-16): the caller's llm.model runs every model call of the agent, so 18 read and
+  proposal scenarios were run once each with claude-sonnet-5-5 and claude-opus-5-5 (no writes approved): 17 passed and 1
+  skipped (para_taint needs --allow-cluster-scope) on each, with no unusable planner answer in the worker log. Not run on
+  them: applying approved changes, and the rest of the suite. The 4096-token cap found here is fixed in the next entry.
+
+LLM output limit (2026-12-16; common/, so it applies to every agent kind, oncall included): common/llm/client.py capped
+an Anthropic answer at 4096 tokens and never read stop_reason. Thinking is on by default on the 5.5 models and counts
+toward that cap, so a long answer could come back partial or empty and be used as if whole (not seen live).
+- The default cap is now 16000. An answer cut off at its limit, Anthropic or OpenAI, raises `LLMOutputTruncated`. The
+  step's normal retries apply: planning or a step then fails with that reason; a reply step that fails twice gives the
+  fixed fallback text, with the artifacts intact.
+- `llm.max_tokens` in a request overrides the cap for oncall only: the k8s request schema has no such field and drops it.
+- Verified: unit suite 4115 passed (Python 3.12). Real API, through this client, on claude-haiku-5-5, claude-sonnet-5-5
+  and claude-opus-5-5: the default cap is accepted, and an answer cut at 40 tokens raises the error. Live on test, worker
+  image 2612160227-test (origin/test plus client.py, hand-built): on each of the three models, 16 of 16 read and proposal
+  scenarios and 3 of 3 approved-write scenarios passed (delete_by_label, flux_helmrelease_suspend_resume,
+  secret_rotate_and_delete). That image carried this branch's client.py, without the Kimi (moonshotai) support that only
+  `test` has, so Kimi requests to the k8s agent on test failed from about 02:33 to 03:13 UTC. Replaced by 2612160306-test,
+  built from the merged tree: real_instance_health, read_rollout_status and delete_by_label passed on each model.
+  The Kimi call on `test` still has its own 4096 default and no cut-off check. Not run: the full e2e on this image, a cut-off answer inside a deployed task, oncall live.

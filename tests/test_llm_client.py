@@ -57,11 +57,37 @@ async def test_anthropic_complete_uses_messages_api_and_concatenates_text_blocks
     )
     fake_client.messages.create.assert_awaited_once_with(
         model="claude-opus-5",
-        max_tokens=4096,
+        max_tokens=16000,
         system="system prompt",
         messages=[{"role": "user", "content": "user prompt"}],
     )
     assert result == "hello world"
+
+
+@pytest.mark.asyncio
+async def test_a_request_can_set_its_own_anthropic_output_limit():
+    create = AsyncMock(return_value=SimpleNamespace(content=[], stop_reason="end_turn"))
+    with patch.object(llm_client, "AsyncAnthropic", return_value=SimpleNamespace(messages=SimpleNamespace(create=create))):
+        await llm_client.complete({"provider": "anthropic", "api_key": "k", "model": "m", "max_tokens": 2000}, "s", "u")
+    assert create.await_args.kwargs["max_tokens"] == 2000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [[], [SimpleNamespace(type="text", text='{"steps": [')]])
+async def test_an_anthropic_answer_cut_off_at_the_limit_is_an_error_not_an_answer(content):
+    create = AsyncMock(return_value=SimpleNamespace(content=content, stop_reason="max_tokens"))
+    with patch.object(llm_client, "AsyncAnthropic", return_value=SimpleNamespace(messages=SimpleNamespace(create=create))):
+        with pytest.raises(llm_client.LLMOutputTruncated, match="m was cut off at its output limit of 16000 tokens"):
+            await llm_client.complete({"provider": "anthropic", "api_key": "k", "model": "m"}, "s", "u")
+
+
+@pytest.mark.asyncio
+async def test_an_openai_answer_cut_off_at_the_limit_is_an_error_not_an_answer():
+    response = SimpleNamespace(output_text="half", incomplete_details=SimpleNamespace(reason="max_output_tokens"))
+    fake = SimpleNamespace(responses=SimpleNamespace(create=AsyncMock(return_value=response)))
+    with patch.object(llm_client, "AsyncOpenAI", return_value=fake):
+        with pytest.raises(llm_client.LLMOutputTruncated, match="cut off at its output limit"):
+            await llm_client.complete({"provider": "openai", "api_key": "k", "model": "m"}, "s", "u")
 
 
 @pytest.mark.asyncio
