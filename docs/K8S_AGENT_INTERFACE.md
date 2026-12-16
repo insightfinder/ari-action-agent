@@ -1631,7 +1631,9 @@ proposal (an object in a namespace the proposal creates) is `skipped` and checke
 
 **`$secretRef`.** A value in a body may be `{"$secretRef": {"namespace", "name", "key", "encoding"?: "base64"}}`. It is
 replaced by that Secret key's value only when the approved operation runs, in the worker's memory; never shown or
-stored, and scrubbed literally from that operation's answer and errors. The dry run is sent with a placeholder. A
+stored, and scrubbed literally from that operation's answer and errors. The value is written as it is, or in base64 with
+`encoding`; the agent sets `encoding` itself where the field fixes the form (base64 in a Secret's `data` and a
+ConfigMap's `binaryData`; as it is in `stringData`, a ConfigMap's `data` and a TokenReview's token). The dry run is sent with a placeholder. A
 reference that lands outside a Secret's `data`/`stringData` (a ConfigMap, an env value) makes the operation at least `high`
 and not reversible; a reference to a Secret in the agent's own namespace sets `touches_agent_itself`.
 

@@ -9100,3 +9100,23 @@ The review's P3 findings are not fixed.
 Known and left: task files written before this fix can hold a key until the 7-day prune. "Evict pod X" is not read as a
 pod delete, and "half a core" is not understood. A value such as `DATABASE_URL=hunter2pw`, with nothing that marks it as a
 credential, is not masked. claude-haiku-4-5 sometimes invents an object in "all except x" deletes; the dry run refuses it.
+
+Full live e2e on test (2026-12-16, image 2612160557-test for API and worker, claude-haiku-5-5, 05:54-09:21 UTC; this
+covers the "nothing is deployed" note above): 223 scenarios, 220 passed, 2 failed, 1 skipped (writes_switch: the test
+deployment mounts no switch ConfigMap). Afterwards the fixtures matched deploy/k8s-agent-e2e (kubectl diff is empty), no
+node was left cordoned and no test object was left over. Both failures are agent bugs, fixed here:
+- ctx_scale: "Scale the plain deployment in namespace ari-k8s-e2e" was refused as unclear, 2 of 2 times. A Deployment has
+  the same name as that namespace, so it alone was offered to the model and e2e-plain was not in the list. A workload the
+  request names only as a namespace no longer narrows the list, and a namespace quoted with the name is not read as that
+  workload (capabilities/find_workload.py). Real models on the fake cluster with the fixtures' Deployments: 12 of 12 right
+  on claude-haiku-5-5 and on claude-haiku-4-5, against 0 of 12 before.
+- reviews: the model sometimes (1 of 8 proposals) asks for the base64 form of the token in a TokenReview's `$secretRef`, so
+  a valid token was reported as "invalid bearer token". `encoding` is now set by the field where Kubernetes fixes it:
+  base64 in a Secret's `data` and a ConfigMap's `binaryData`, the value itself in `stringData`, a ConfigMap's `data` and
+  a TokenReview (tools/operations.py, _set_encodings; interface doc, "$secretRef"). Elsewhere, such as an env value, what
+  the model wrote stands and is shown in `operations_display`.
+Verified: unit suite 4975 passed, 3 skipped; tests/integration/kind 60 passed on a local three-node cluster, with the
+TokenReview test now also asking for the base64 form. Not verified: the two fixes are not deployed, so ctx_scale and
+reviews have not been run again on test.
+Seen on the merged `test` tree, not from this work: tests/test_sandbox_user.py::
+test_each_repository_gets_its_own_build_cache_home fails, and failed on test before the merge too (b3b2ef3).

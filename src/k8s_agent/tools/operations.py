@@ -28,7 +28,7 @@ The model only writes it. Code decides everything that follows:
   proxy and portforward cannot be dry-run; `not_dry_runnable` names the other operations whose dry run would act.
 
 A value inside a body may be `{"$secretRef": {"namespace", "name", "key"}}` instead of a literal: it is replaced
-by that Secret key's value (`"encoding": "base64"` for its base64 form) only by `resolve_refs`, in memory, when
+by that Secret key's value (`"encoding": "base64"` for its base64 form, set here where the field fixes it) only by `resolve_refs`, in memory, when
 the approved operation executes. The resolved value is never stored or shown, and is scrubbed literally from
 every answer and error of that operation.
 """
@@ -328,6 +328,33 @@ def _check_refs(value, namespace: str | None, where: str = "body"):
     if isinstance(value, list):
         return [_check_refs(item, namespace, f"{where}[{i}]") for i, item in enumerate(value)]
     return value
+
+
+def _set_encodings(body, kind: str, verb: str):
+    """`body` with each `$secretRef`'s encoding set by the field it stands in, where Kubernetes fixes it: base64 in a
+    Secret's `data` and a ConfigMap's `binaryData`, the value itself in their text fields and in a TokenReview's token
+    (base64 text there makes a valid token look invalid). Elsewhere what was written stands."""
+    encoded = {("Secret", "data"), ("ConfigMap", "binaryData")}
+    plain = {("Secret", "stringData"), ("ConfigMap", "data"), ("TokenReview", "spec")}
+
+    def walk(value, field):
+        if isinstance(value, dict):
+            if SECRET_REF in value:
+                ref = {k: v for k, v in value[SECRET_REF].items() if k != "encoding" or (kind, field) not in plain}
+                return {SECRET_REF: {**ref, "encoding": "base64"} if (kind, field) in encoded else ref}
+            return {key: walk(item, field) for key, item in value.items()}
+        return [walk(item, field) for item in value] if isinstance(value, list) else value
+
+    if verb == "proxy" or not has_refs(body):
+        return body
+    if isinstance(body, list):  # a JSON patch: each step names its field in `path`, or holds whole fields at the root
+        steps = []
+        for step in body:
+            field = str(step.get("path") or "").strip("/").split("/", 1)[0] if isinstance(step, dict) else ""
+            whole = isinstance(step, dict) and not field and isinstance(step.get("value"), dict)
+            steps.append({**step, "value": {k: walk(v, k) for k, v in step["value"].items()}} if whole else walk(step, field))
+        return steps
+    return {key: walk(item, key) for key, item in body.items()} if isinstance(body, dict) and SECRET_REF not in body else body
 
 
 def refs(op: dict) -> list[tuple[str, dict]]:
@@ -661,7 +688,7 @@ async def normalize(kube, raw, index: int, earlier: list[dict]) -> dict:
         if verb in ("delete", "deletecollection"):
             body = None
         if body is not None:
-            op["body"] = _check_refs(body, namespace)
+            op["body"] = _set_encodings(_check_refs(body, namespace), op["kind"], verb)
         if options:
             op["options"] = options
         if copy:

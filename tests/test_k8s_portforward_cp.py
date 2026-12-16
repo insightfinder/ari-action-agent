@@ -272,8 +272,11 @@ async def test_review_attributes_written_straight_into_spec_go_where_the_api_ser
     assert kept["body"]["spec"] == SAR["body"]["spec"]
 
 
-async def test_a_token_review_takes_the_token_by_reference_and_never_shows_it(cluster):
-    pa, llm = await _pa("does the token in secret app-token work", TOKEN_REVIEW)
+@pytest.mark.parametrize("encoding", [{}, {"encoding": "base64"}])
+async def test_a_token_review_takes_the_token_by_reference_and_never_shows_it(cluster, encoding):
+    # claude-haiku-5-5 on test sometimes asked for the base64 form, so a valid token was reported invalid.
+    token = {"$secretRef": {**TOKEN_REVIEW["body"]["spec"]["token"]["$secretRef"], **encoding}}
+    pa, llm = await _pa("does the token in secret app-token work", {**TOKEN_REVIEW, "body": {"spec": {"token": token}}})
     assert pa["dry_run"][0]["status"] == "not_dry_runnable" and cluster.creates == [] and cluster.secret_reads == []
     assert pa["operations_display"][0]["body"]["spec"]["token"] == {"$secretRef": {"namespace": "shop", "name": "app-token", "key": "token"}}
     assert pa["touches_secrets"] is True

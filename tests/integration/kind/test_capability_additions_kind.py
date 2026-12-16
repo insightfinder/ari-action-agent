@@ -270,12 +270,14 @@ async def test_reviews_answer_for_real_in_a_dry_run_so_they_wait_for_approval(ag
     answer = kube._request("POST", "/apis/authentication.k8s.io/v1/tokenreviews", [("dryRun", "All")], {"apiVersion": "authentication.k8s.io/v1", "kind": "TokenReview", "spec": {"token": token}})
     assert answer["status"]["authenticated"] is True
 
-    pa = await _propose("does the token in secret app-token work", {"verb": "create", "kind": "TokenReview",
-                        "body": {"spec": {"token": {"$secretRef": {"namespace": namespace, "name": "app-token", "key": "token"}}}}})
-    assert pa["dry_run"][0]["status"] == "not_dry_runnable" and token not in json.dumps(pa)
-    done = await _apply(pa)
-    status = done["operations"][0]["result"]["status"]
-    assert done["status"] == "succeeded" and status["authenticated"] is True and status["user"]["username"] == f"system:serviceaccount:{namespace}:app"
+    # The base64 form a model may ask for is not what the API server reads: the token is sent as it is either way.
+    for encoding in ({"encoding": "base64"}, {}):
+        pa = await _propose("does the token in secret app-token work", {"verb": "create", "kind": "TokenReview",
+                            "body": {"spec": {"token": {"$secretRef": {"namespace": namespace, "name": "app-token", "key": "token", **encoding}}}}})
+        assert pa["dry_run"][0]["status"] == "not_dry_runnable" and token not in json.dumps(pa)
+        done = await _apply(pa)
+        status = done["operations"][0]["result"]["status"]
+        assert done["status"] == "succeeded" and status["authenticated"] is True and status["user"]["username"] == f"system:serviceaccount:{namespace}:app"
     assert token not in json.dumps(done)
     assert all(v.startswith(client.MASK_PREFIX) for v in status["user"]["extra"]["authentication.kubernetes.io/credential-id"])
 

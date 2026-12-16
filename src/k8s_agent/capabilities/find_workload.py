@@ -511,7 +511,11 @@ async def run(ctx: StepContext) -> dict:
     # node match.
     nodes_read = asyncio.ensure_future(ctx.tool("list_nodes")())
 
-    shortlist = hits or _shortlist(whole_text(ctx), workloads, default_ns)
+    # A workload whose name the request says only as a namespace is not all the model chooses from: "the plain deployment
+    # in namespace shop" beside a Deployment shop is about e2e-plain, which the model has to be shown.
+    shortlist = [h for h in hits if not _only_as_namespace(ctx.prompt, h["name"], namespaces)]
+    if not shortlist:
+        shortlist = hits + [w for w in _shortlist(whole_text(ctx), workloads, default_ns) if w not in hits]
     user_prompt = (
         f"{request_text(ctx)}"
         f"Default namespace (if the request names none): {default_ns or 'none'}\n"
@@ -596,9 +600,10 @@ async def run(ctx: StepContext) -> dict:
     if namespace_named and not candidates:
         candidates = [_label(w) for w in _fitting(quote, None, ctx.prompt, workloads, namespaces, default_ns) if w is not chosen]
     if resolution and resolution.get("name") and not namespace_named:
-        fitting = quote_fits(quote, ctx.prompt, workloads)
+        # A namespace quoted with the name ("the plain deployment in namespace shop") is not a workload named like it.
+        stated = _stated_namespaces(ctx.prompt, namespaces)
+        fitting = quote_fits(quote, ctx.prompt, workloads, {n for n in stated if _only_as_namespace(ctx.prompt, n, namespaces)})
         if fitting is not None:
-            stated = _stated_namespaces(ctx.prompt, namespaces)
             fitting = [w for w in fitting if not stated or w["namespace"] in stated]
             fits = [_label(w) for w in _prefer_namespace(fitting, ctx.prompt, default_ns)]
     # The model's own reasoning is not passed on: it is free text this agent did not write.
