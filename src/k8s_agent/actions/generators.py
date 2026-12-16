@@ -637,8 +637,10 @@ class CreateService(Generator):
     _TYPES = {"clusterip": "ClusterIP", "nodeport": "NodePort", "loadbalancer": "LoadBalancer", "externalname": "ExternalName"}
 
     async def build(self, ctx, p, prompt, name, namespace):
-        kind = str(p.get("service_type") or "").lower()
-        if kind not in self._TYPES or not writes_kind(prompt, self._TYPES[kind]):
+        kind = str(p.get("service_type") or "clusterip").lower()
+        written = [t for t, word in self._TYPES.items() if writes_kind(prompt, word)]
+        # ClusterIP is what Kubernetes makes of a Service whose type is not stated; any other type must be written.
+        if kind not in self._TYPES or (kind not in written and (written or kind != "clusterip")):
             raise Refuse("The Service type is not written in the request as clusterip, nodeport, loadbalancer or externalname. Nothing was proposed.")
         spec: dict = {"type": self._TYPES[kind]}
         if kind == "externalname":
@@ -681,7 +683,7 @@ class CreateService(Generator):
         none. A request that says which pods or which workload in a way that was not read goes the generic way."""
         if not asked:
             if re.search(r"(?i)\bselect(?:s|or|ors|ing)?\b|(?<![\w-])labell?(?:s|ed)?(?![\w-])"
-                         r"|\b(?:for|in\s+front\s+of|of|exposing)\s+(?:the\s+)?(?:[\w.-]+\s+)?(?:deployment|deploy|statefulset|daemonset|replicaset|pods?)\b", prompt):
+                         r"|(?<![\w-])(?:deployments?|deploy|statefulsets?|daemonsets?|replicasets?|pods?)(?![\w-])", prompt):
                 raise NotCovered("which pods the Service selects")
             return {"app": name}
         labels = _labels(asked)

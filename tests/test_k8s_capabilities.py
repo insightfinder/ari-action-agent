@@ -228,6 +228,61 @@ async def test_find_workload_a_workload_named_like_the_namespace_is_not_the_only
     assert result["resolution"]["name"] == "shop"
 
 
+@pytest.mark.parametrize("prompt", [
+    "Move the app container of e2e-plain in shop to registry.k8s.io/pause:3.9",
+    "Resize the running pod e2e-plain-c65d45577-5j6sc in shop in place so its app container has a CPU limit of 60m",
+    "In shop, restart deployment e2e-plain. Namespace: shop",
+])
+@pytest.mark.asyncio
+async def test_find_workload_the_place_of_a_named_workload_is_not_a_workload_named_like_it(cluster, prompt):
+    """Seen live: "e2e-plain in ari-k8s-e2e" beside a Deployment ari-k8s-e2e was refused as two names, and a pod of
+    e2e-plain was looked for among that Deployment's pods."""
+    cluster.objects["Deployment"] += [fx.deployment(name, namespace="shop") for name in ("shop", "e2e-plain")]
+    llm = ScriptedLLM()
+    result = await find_workload.run(_ctx("find_workload", prompt, llm=llm))
+    assert result["resolution"] == {"scope": "deployment", "namespace": "shop", "name": "e2e-plain"} and llm.prompts == []
+
+
+@pytest.mark.asyncio
+async def test_find_workload_a_namesake_of_the_namespace_stays_named_when_it_is_not_only_the_place(cluster):
+    from k8s_agent.capabilities.find_workload import _only_where_another_is
+
+    cluster.objects["Deployment"] += [fx.deployment(name, namespace="shop") for name in ("shop", "e2e-plain")]
+    shop, plain = {"name": "shop", "namespace": "shop"}, {"name": "e2e-plain", "namespace": "shop"}
+    elsewhere = {"name": "e2e-plain", "namespace": "other"}
+    assert _only_where_another_is("restart e2e-plain in shop", shop, [shop, plain], {"shop"})
+    # Named beside the other one, alone, or beside a workload that is not in that namespace: still a name.
+    assert not _only_where_another_is("restart e2e-plain and shop in shop", shop, [shop, plain], {"shop"})
+    assert not _only_where_another_is("set the memory limit of container app in shop to 64Mi", shop, [shop], {"shop"})
+    assert not _only_where_another_is("restart e2e-plain in shop", shop, [shop, elsewhere], {"shop", "other"})
+
+
+@pytest.mark.parametrize("prompt, answer, resolution", [
+    # Seen live: both were answered with the health of the Deployment named like the namespace ("healthy").
+    ("Give me a health rundown of everything in shop", {"scope": "namespace", "namespace": "shop", "name": None},
+     {"scope": "namespace", "namespace": "shop", "name": None}),
+    ("Pod health for the entire shop cluster, worst things first", {"scope": "namespace", "namespace": "shop", "name": None},
+     {"scope": "namespace", "namespace": "shop", "name": None}),
+    ("Pod health for the entire cluster shop, all namespaces", {"scope": "namespace", "namespace": "shop", "name": None},
+     {"scope": "namespace", "namespace": "shop", "name": None}),
+    ("Is the deployment nosuch in shop healthy?", {"scope": "deployment", "namespace": "shop", "name": "nosuch", "quote": "deployment nosuch in shop"}, None),
+    # Nothing else is named: the model may say it is the workload.
+    ("Set the memory limit of container app in shop to 64Mi", {"scope": "deployment", "namespace": "shop", "name": "shop", "quote": "container app in shop"},
+     {"scope": "deployment", "namespace": "shop", "name": "shop"}),
+    ("Scale the plain deployment in shop to 3", {"scope": "deployment", "namespace": "shop", "name": "e2e-plain", "quote": "the plain deployment in shop"},
+     {"scope": "deployment", "namespace": "shop", "name": "e2e-plain"}),
+])
+@pytest.mark.asyncio
+async def test_find_workload_a_name_said_only_as_a_place_is_left_to_the_model(cluster, prompt, answer, resolution):
+    cluster.objects["Deployment"] += [fx.deployment(name, namespace="shop") for name in ("shop", "e2e-plain")]
+    llm = ScriptedLLM("RESOLUTION_JSON: " + json.dumps({"confident": True, **answer}))
+    result = await find_workload.run(_ctx("find_workload", prompt, llm=llm))
+    assert len(llm.prompts) == 1 and '"shop/e2e-plain"' in llm.prompts[0] and '"shop/shop"' in llm.prompts[0]
+    assert result["resolution"] == resolution
+    if resolution and resolution["name"]:
+        assert result["unique_in_request"] is True
+
+
 @pytest.mark.asyncio
 async def test_find_workload_cluster_scope(cluster):
     llm = ScriptedLLM('RESOLUTION_JSON: {"scope": "cluster"}')

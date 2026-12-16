@@ -240,6 +240,11 @@ def covers(budget: dict, labels: dict) -> bool:
     return selects(selector, labels)
 
 
+def _data_owner(pod: dict) -> str:
+    """What a drain names for a pod that loses emptyDir data: its workload, or the pod itself when nothing owns it."""
+    return governance.workload_key(pod) or f"Pod/{pod['namespace']}/{pod['name']}"
+
+
 class Drain(_NodeAction):
     name = "drain"
     prompt_line = (
@@ -395,7 +400,7 @@ class Drain(_NodeAction):
             "node_uid": node.get("uid"),
             "workloads": workloads,
             "bare_pods": bare,
-            "empty_dir_workloads": sorted({governance.workload_key(p) for p in drain["empty_dir"]}),
+            "empty_dir_workloads": sorted({_data_owner(p) for p in drain["empty_dir"]}),
             "eviction_seconds": EVICTION_SECONDS,
         }
         return (action, facts), None
@@ -414,7 +419,7 @@ class Drain(_NodeAction):
         if new:
             problems.append("workload(s) not in the approved drain: " + ", ".join(new))
         empty_ok = set(action.get("empty_dir_workloads") or [])
-        lost = sorted({governance.workload_key(p) for p in drain["empty_dir"]} - empty_ok)
+        lost = sorted({_data_owner(p) for p in drain["empty_dir"]} - empty_ok)
         if lost:
             problems.append("pods with emptyDir data the approval did not cover: " + ", ".join(lost))
         return drain["evict"], problems

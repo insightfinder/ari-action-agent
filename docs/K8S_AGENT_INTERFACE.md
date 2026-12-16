@@ -327,9 +327,12 @@ once.
 | `TASK_STATE_COMPLETED` | `action_result` | The change was sent (wholly or in part) and verified as far as possible. `ran` is always true; `status` says how it went ([section 7.4](#74-status-values)). |
 | `TASK_STATE_INPUT_REQUIRED`, status message one of the fixed texts of [section 3.5](#35-refusal-texts) | `pending_action` (unchanged) | Not a valid confirmation: refused by the API process before anything ran. Nothing changed, and the proposal still waits. |
 | `TASK_STATE_WORKING` | `pending_action` (unchanged) | A duplicate of a confirmation whose change is running, answered by another API process. Nothing was started; poll for the result. (On the process running the change, the duplicate is answered only when the run ends, with that run's end state; [section 2.7](#27-proposals-pause-confirm-decline).) |
-| `TASK_STATE_FAILED`, "... it could not be recorded as used. Ask again and a fresh proposal is made." | none | The confirmation was valid but its single-use record could not be written. Nothing changed. |
-| `TASK_STATE_FAILED`, "This confirmation was recorded as used, but the change it confirmed was never started, ..." | none | The confirmation was valid and recorded, but the API process stopped before starting its run. Nothing changed; a fresh proposal is needed. |
-| `TASK_STATE_FAILED`, any other text | none | One of three cases, which only the status message tells apart: the apply step refused (the target changed since the proposal, the proposal is too old, the first operation was refused, ...; nothing changed); the step was cut off after it may have written (the worker was lost on both attempts, or the run's budget ran out; the message says the outcome is unknown); or an internal error (the message starts "Internal error:"). After the second or third case, read the target before asking again. |
+| `TASK_STATE_FAILED`, "... it could not be recorded as used. Ask again and a fresh proposal is made." | none new | The confirmation was valid but its single-use record could not be written. Nothing changed. |
+| `TASK_STATE_FAILED`, "This confirmation was recorded as used, but the change it confirmed was never started, ..." | none new | The confirmation was valid and recorded, but the API process stopped before starting its run. Nothing changed; a fresh proposal is needed. |
+| `TASK_STATE_FAILED`, any other text | none new | One of three cases, which only the status message tells apart: the apply step refused (the target changed since the proposal, the proposal is too old, the first operation was refused, ...; nothing changed); the step was cut off after it may have written (the worker was lost on both attempts, or the run's budget ran out; the message says the outcome is unknown); or an internal error (the message starts "Internal error:"). After the second or third case, read the target before asking again. |
+
+"None new" means no `action_result`: the `pending_action` the task already had is still among its artifacts (as in
+[section 10.2](#102-a-typed-change-proposal-confirmation-result)), and can no longer be confirmed.
 
 Cancelling a task after a confirmation stops the agent's verification only: a change already written stays. This also holds
 after an API restart. A cancelled task stays `TASK_STATE_CANCELED`, whatever its run returns later; when the run ends while
@@ -343,7 +346,7 @@ its own budget.
 
 | Step | Per attempt | Attempts | Runs in |
 |---|---|---|---|
-| planning | 120 s | 3 | every run |
+| planning | 120 s | 3 | every run; in a confirmation the step only hands the confirmed action on, with no model call |
 | `find_workload` | 180 s | 2 | health checks, proposals |
 | `check_health` | 300 s | 2 | health checks |
 | `query_resources` | 180 s | 2 | listings |
@@ -396,7 +399,7 @@ failed before writing; with both attempts a confirmation can take about 1,900 s,
 | 400 `TASK_NOT_CANCELABLE` | A2A error | cancel of a task in a terminal state |
 | 404 `TASK_NOT_FOUND` | A2A error | an unknown task id |
 | 400 `INVALID_PARAMS` | A2A error with `status: "INVALID_ARGUMENT"` | a message with no data part, or whose data part is not a JSON object; no task is created or changed |
-| 500 | A2A internal error | a cancel that could not reach the workflow service; the task is unchanged, cancel again |
+| 500 | A2A internal error | a cancel that could not reach the workflow service; the task is unchanged, cancel again. A request or confirmation whose run could not reach it is no HTTP error: the task ends `TASK_STATE_FAILED` with "Internal error: ..." |
 
 On REST an A2A error is `{"error": {"code", "status", "message", "details": [{"reason", "domain": "a2a-protocol.org", ...}]}}`;
 on JSON-RPC it is the JSON-RPC error object. The names in the first column are the `reason`, which is what to match on;
@@ -491,7 +494,7 @@ longer holds.
 | "Could not find a pending action with id '`<id>`' to confirm in this conversation — it may be stale, already handled, or this isn't the right conversation; nothing was changed." | No artifact of this task has that `id` (also a `confirm_pending_action` whose `id` is missing, empty or not a string; the text then shows the id as `''`; an empty object, `null`, `""` or `false` is no confirmation at all: the message is a new run on the task, [section 2.10](#210-follow-ups-and-paused-tasks)). | A confirmation that names the task's `pending_action.id` on that task. |
 | "This confirmation was refused and nothing was changed: it could not be recorded as used. Ask again and a fresh proposal is made." | The single-use record could not be written within 5 s. The task ends `TASK_STATE_FAILED`. | Only a fresh proposal (a new request). |
 | "This confirmation was recorded as used, but the change it confirmed was never started, so nothing was changed. Ask again and a fresh proposal is made." | The confirmation was valid and recorded, but the API process stopped before starting its run ([section 3.2](#32-single-use)). The task ends `TASK_STATE_FAILED`. | Only a fresh proposal (a new request). |
-| "This confirmation was refused and nothing was changed: this pending action has already been confirmed once." | Two confirmations of this pending action reached the same API process at the same moment; this is the second. | Nothing on this proposal: it ran (or is running) under the first confirmation. Read the task for its result. |
+| "This confirmation was refused and nothing was changed: this pending action has already been confirmed once." | Two confirmations of this pending action reached the same API process at the same moment; this is the second. | Nothing on this proposal: it ran (or is running) under the first confirmation. Read the task for its result; the task can read `TASK_STATE_INPUT_REQUIRED` with this text while the first one still runs, so wait for an `action_result` or an end state. |
 
 **Refusals of the apply step** (after the checks above passed): the task ends FAILED and its status message is written
 by the agent's model from the step's reason, so its wording varies. The reasons are listed in
@@ -549,8 +552,12 @@ shows up in the other artifacts (`health_report.scope`, `pending_action.target`,
   models are given it, marked as such, but it never supplies the target, a value or the verb of a change: a workload, a
   size or a word such as "in place" found only there changes nothing, and a namespace found only there does not single out
   one of several same-name workloads for a change (`refusal.candidates` lists them). It may place a read: a health check of
-  a name that exists in several namespaces uses the one the background names. A message that starts with such a heading is
+  a name that exists in several namespaces uses the one the background names. Everything from the first such heading to
+  the end of the message is background, whatever headings follow. A message that starts with such a heading is
   a request as a whole.
+- A namespace written without the word ("restart web in shop") is read as one too. Where a workload has the namespace's
+  name, that workload is meant only when the request names nothing else there ("the memory limit of container app in
+  shop"); "everything in shop" is the namespace, and a workload that does not exist is reported as not found.
 - Several matches come back as candidates instead of a guess. No match is not a refusal: a change about no workload
   (a namespace to create, RBAC, a ConfigMap) goes on to the generic path.
 - A change is proposed only for a workload the request singles out: its name (or one of its pods' names) is in the
@@ -660,12 +667,12 @@ limit.
 | `kind`, `api_version` | The kind listed and its apiVersion (`null` for `Container`). |
 | `source` | `catalog` (the agent's own columns for a common kind), `server_table` (the columns the API server prints for the kind, as `kubectl get -o wide`, a custom resource's `additionalPrinterColumns` included), or `fields` (the server prints no table: name, namespace, age and the object's top-level scalar fields, `spec.<key>` and `status.<key>`). |
 | `query` | As applied: `namespace`, `all_namespaces`, `label_selector`, `filters: [{column, op, value, value_is_column?}]`, `sort: [{column, desc}]`, `limit`. `op` is one of `=`, `!=`, `>`, `>=`, `<`, `<=`, `contains`, `not_contains`. `value` is as applied: `1GB` becomes `1G`, a duration on a time column becomes the moment it means (said in `notes`), `null` means not set; `value_is_column: true` compares with another column of the same row (`ready` `<` `replicas`). |
-| `ignored` | Parts of the model's query that were not applied, each with why. A namespace, label selector, filter value or limit is applied only when the request states it in its own words; `options.namespace` is applied as the caller's default, with a note, except when the request asks for every namespace ("all namespaces", `-A`, `--all-namespaces`, "every namespace", "across the cluster", "cluster-wide"): then `all_namespaces` is true and `notes` says the default was not applied. Null, true/false, 0 and another column's name need not be stated. A filter that cannot be compared with its column is listed here with the reason, never applied as matching nothing. A column that does not exist is listed here with the real column names. |
+| `ignored` | A list of strings. Parts of the model's query that were not applied, each with why. A namespace, label selector, filter value or limit is applied only when the request states it in its own words; `options.namespace` is applied as the caller's default, with a note, except when the request asks for every namespace ("all namespaces", `-A`, `--all-namespaces`, "every namespace", "across the cluster", "cluster-wide"): then `all_namespaces` is true and `notes` says the default was not applied. Null, true/false, 0 and another column's name need not be stated. A filter that cannot be compared with its column is listed here with the reason, never applied as matching nothing. A column that does not exist is listed here with the real column names. |
 | `columns` | Column names, once. `namespace` (namespaced kinds), `name`, the server's columns by header (lower case, other characters as `_`, at most 60 characters, at most 40 columns), `created_at`. |
 | `column_types` | One type per column, same order (table below). |
 | `rows` | Lists in column order; `null` for a missing value, never NaN. A cell is at most 500 characters. |
 | `matched`, `returned`, `truncated` | Rows that matched, rows returned (at most 200), whether rows were cut. |
-| `gaps` | A kind the agent may not list (403), the cluster serves in no version (404; a common kind served only in another version is listed as `server_table`, with a note), metrics unavailable, or more objects than one listing reads (5,000; then `matched` counts only those read). Never an empty table in place of an error. |
+| `gaps` | A list of strings. A kind the agent may not list (403), the cluster serves in no version (404; a common kind served only in another version is listed as `server_table`, with a note), metrics unavailable, or more objects than one listing reads (5,000; then `matched` counts only those read). Never an empty table in place of an error. |
 | `notes` | Plain notes (for example "nothing of this kind matched in namespace shop"). |
 
 Filters, sort and columns name a column as `kubectl get` headers it (`Nominated Node` or `nominated_node`; `spec.size`
@@ -1098,7 +1105,8 @@ Other CronJob changes (schedule, concurrencyPolicy, ...) are `kube_operations` p
 - **`drain`**: cordon, then evict the node's pods through the Eviction API (with each pod's uid as a precondition), by
   kubectl drain's default rules: DaemonSet and mirror pods stay, finished pods are left, PodDisruptionBudgets are
   honoured (an eviction answered 429 is retried for up to five minutes, never forced). What is approved is the node, its
-  workloads (`workloads`), the unowned pods named (`bare_pods`) and the emptyDir workloads; the pods are listed again when
+  workloads (`workloads`: `["<Kind>/<namespace>/<name>", ...]`), the unowned pods (`bare_pods`: `["<namespace>/<name>", ...]`)
+  and those that lose emptyDir data (`empty_dir_workloads`, written as `workloads`, `Pod/<namespace>/<name>` for a pod nothing owns); the pods are listed again when
   it runs, and it does not start if a workload the approver did not see is there. `verbs` `["patch", "create"]`,
   `categories` `["create:Pod/eviction", "patch:Node"]`, `reversible` false. Tier `high`; `critical` for a workload with no ready pod
   on another node and for a pod no controller owns; `high` for emptyDir data lost and for a budget that allows no
@@ -1187,7 +1195,9 @@ only beside another field (two values the model swapped) is refused. A kind the 
 request, unless the object it names is the resolved one ("The request does not name a configmap: it does not write
 that kind, and ConfigMap shop/checkout is not the object it was resolved to."). What a request states and the
 action has no field for sends it the generic way; a stated taint value or effect, protocol, Service type, minimum or
-percentage that the model did not copy out is refused, naming it. The operations then go through the checks of a generic proposal (API
+percentage that the model did not copy out is refused, naming it. A `create_service` whose request states no type makes a
+ClusterIP Service, Kubernetes' own default; one that says which workload or pods it is for, without giving labels, goes the
+generic way, which reads that workload's labels. The operations then go through the checks of a generic proposal (API
 discovery, a server-side dry run where the API declares one, a refusal of a masked value written back or of a
 credential-looking value in something that runs) and are sealed.
 
@@ -2430,7 +2440,7 @@ was built against and refuse to run, or warn, on a version it does not know. Thi
 | `action_result`: new `status` values `applied_unverified`, `partially_applied`, `job_failed`, `job_missing`, `node_gone`, `drain_incomplete`, `reconcile_failed`, `not_handled`, `no_ready_condition`, `suspended`, `object_missing`; sealed results have `operations[]` with a per-operation `outcome` and `applied` as counts ([7.3](#73-sealed-result-fields)), and `deployment` is null on sealed results. | [7](#7-results-action_result) |
 | A directly applied typed action's `risk_tier` includes the GitOps or Helm owner's `medium` risk, as for every other risk: a scale of a Helm-rendered Deployment is `medium`, not `low`. | [6.4](#64-risk_tier-risks-and-reversible) |
 | Access is API keys only (`x-api-key`). No signed request tokens (`Authorization: Bearer` is not accepted) and no signed approvals: a confirmation is `confirm_pending_action {"id"}`, used once; an `approval_token` in it is ignored. `action_result` has no `approval` field, artifacts have no `metadata.digest`, and the card has no `bearerAuth` scheme and no signed-approvals extension. Builds of 0.2.0 on test before 2026-12-15 had these; they were never released past test. | [2.2](#22-headers), [3](#3-authentication-and-confirmation) |
-| Fields added in the last 0.2.0 builds (additions only): `requested.computed` and `autoscaler` on a `scale`, `replaces_request` on an `expand_pvc`, `init_container` on a health finding, `summary.workloads` and `summary.workloads_degraded`, `filters[].value_is_column` on a table's query. `expand_pvc` is `reversible: false`. | [4.3](#43-check_health-pod-health), [4.4](#44-query_resources-tables), [5.2](#52-rules-every-typed-action-follows), [5.4](#54-expand_pvc) |
+| Fields added in the last 0.2.0 builds (additions only): `requested.computed` and `autoscaler` on a `scale`, `replaces_request` on an `expand_pvc`, `init_container` on a health finding, `summary.workloads` and `summary.workloads_degraded`, `pods` and `pods_omitted` on a health report, `refusal.controller`, `filters[].value_is_column` on a table's query. `expand_pvc` is `reversible: false`. | [4.3](#43-check_health-pod-health), [4.4](#44-query_resources-tables), [5.2](#52-rules-every-typed-action-follows), [5.4](#54-expand_pvc) |
 
 **Reading a status a caller does not know.** Every `action_result.status`, known or not, means the change was or may
 have been sent to the API server, wholly or in part ([section 7.4](#74-status-values)); a confirmed change refused before

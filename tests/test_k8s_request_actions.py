@@ -900,7 +900,9 @@ async def test_more_delete_refusals(cluster, prompt, params, reason):
      {"name": "p", "namespace": "shop", "selector": "app!=web", "min_available": "1"}, "equality label selector"),
     ("create deployment d -n shop --image=web", "create_deployment", {"name": "d", "namespace": "shop", "image": ["web:2"]}, "full image reference"),
     ("create deployment d -n shop --image=web:2 --replicas=3", "create_deployment", {"name": "d", "namespace": "shop", "image": ["web:2"], "replicas": 4}, "replicas or the port"),
-    ("create service svc -n shop --tcp=80", "create_service", {"name": "svc", "namespace": "shop", "service_type": "clusterip", "tcp": ["80"]}, "Service type"),
+    # A type nobody wrote is only ever ClusterIP, Kubernetes' own default; one the request writes is never replaced by it.
+    ("create service svc -n shop --tcp=80", "create_service", {"name": "svc", "namespace": "shop", "service_type": "loadbalancer", "tcp": ["80"]}, "Service type"),
+    ("create service nodeport svc -n shop --tcp=80", "create_service", {"name": "svc", "namespace": "shop", "service_type": "clusterip", "tcp": ["80"]}, "Service type"),
     ("create service clusterip svc -n shop", "create_service", {"name": "svc", "namespace": "shop", "service_type": "clusterip"}, "needs its ports"),
     ("create service externalname svc -n shop", "create_service", {"name": "svc", "namespace": "shop", "service_type": "externalname"}, "external name"),
     ("create service clusterip svc -n shop --tcp=80 --node-port=30080", "create_service",
@@ -921,6 +923,22 @@ async def test_every_generator_refusal(cluster, prompt, action, params, reason):
     result, _ = await _propose(prompt, _change(action=action, params=params))
     assert reason in result["refusal"]["reason"], result
     assert not _real(cluster.creates)
+
+
+@pytest.mark.asyncio
+async def test_an_unstated_service_type_is_cluster_ip(cluster):
+    params = {"name": "web2", "namespace": "shop", "service_type": "clusterip", "tcp": ["80:8080"]}
+    for given in (params, {**params, "service_type": None}):
+        pa, _ = await _pending("Create a service web2 in namespace shop with port 80 going to port 8080", "create_service", **given)
+        assert pa["action"] == "create_service" and pa["operations_display"][0]["body"]["spec"]["type"] == "ClusterIP"
+
+
+@pytest.mark.parametrize("words", ["that routes to deployment checkout", "that targets the checkout deployment", "in front of deployment checkout"])
+@pytest.mark.asyncio
+async def test_a_service_for_a_named_workload_never_selects_by_its_own_name(cluster, words):
+    """The selector would be app=web2, which no pod of checkout has: the generic way reads the workload's labels."""
+    await _went_generic(f"Create a service web2 in namespace shop {words}, with port 80 going to port 8080", "create_service",
+                        name="web2", namespace="shop", service_type="clusterip", tcp=["80:8080"])
 
 
 @pytest.mark.parametrize("prompt,action,params,reason", [

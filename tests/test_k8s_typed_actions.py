@@ -895,6 +895,20 @@ async def test_drain_of_a_pod_no_controller_owns_is_critical_not_refused(cluster
 
 
 @pytest.mark.asyncio
+async def test_drain_names_every_pod_that_loses_empty_dir_data(cluster):
+    """A pod nothing owns beside an owned one, both with an emptyDir: naming the first by its owner (None) broke the sort."""
+    bare = fx.pod("debug", node="node-a")
+    bare["metadata"]["ownerReferences"] = []
+    cluster.objects["Pod"].append(bare)
+    for name in ("debug", "worker-1"):
+        _obj(cluster, "Pod", name)["spec"]["volumes"] = [{"name": "scratch", "emptyDir": {}}]
+    pa = await _approved(cluster, "drain node node-a", _change(action="drain"), _NODE)
+    assert pa["empty_dir_workloads"] == ["Deployment/shop/worker", "Pod/shop/debug"]
+    _obj(cluster, "Pod", "checkout-1")["spec"]["volumes"] = [{"name": "cache", "emptyDir": {}}]
+    await _refused_at_apply(pa, "emptyDir data the approval did not cover: Deployment/shop/checkout")
+
+
+@pytest.mark.asyncio
 async def test_drain_applies_cordon_then_evictions_and_verifies(cluster):
     pa = await _approved(cluster, "drain node node-a", _change(action="drain"), _NODE)
     done = await _applied(pa)

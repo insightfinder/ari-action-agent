@@ -117,7 +117,7 @@ _FORMAT = (
     '"container": "<optional>", "direction": "from" | "to", "path": "<file path in the container>", "content": "<to: the text to write>"}.\n'
     '   To read a non-resource path a read may not show (control-plane logs /logs/..., /debug/..., /flagz, /statusz), write '
     '{"verb": "get", "path": "<the path>", "query": {<optional>}}; objects are never fetched this way.\n'
-    "   Leave out fields that do not apply. A port-forward is a portforward operation (one raw TCP exchange); proxy is one HTTP request. Prefer a patch that names only "
+    "   Leave out fields that do not apply. A port-forward is a portforward operation (one raw TCP exchange); proxy is one HTTP request. When the request says what to send over a port-forward, payload carries it: \"do a GET on /\" is the payload \"GET / HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\". Prefer a patch that names only "
     "the fields to change over an update of the whole object;\n"
     '3. {"none": true} when the request asks for no change, or not clearly enough to write it out.'
 )
