@@ -39,7 +39,7 @@ The same framework hosts several independently deployed *agent kinds*
 |---|---|---|
 | `oncall` | Everything described above: code analysis, fix, PR after approval | `ari-oncall-agent-worker` (`Dockerfile.oncall`) |
 | `jenkins` | Reads and diagnoses a Jenkins job or build; triggers or stops a build, each proposed first and run only after a person approves — see [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) §9 | `ari-jenkins-agent-worker` (`Dockerfile.jenkins`) |
-| `k8s` | Tables of any readable kind (e.g. every pod's CPU/memory limits and usage); Pod-level health of the cluster it runs in; changes to Deployments only — scaling, KEDA/HPA bounds, CPU/memory (of a Deployment, or in place on one running pod where the cluster supports in-place pod resize), rolling restarts, deleting one pod for the Deployment to replace, more time for a container to start (a startup probe) — plus growing a StatefulSet's claim-template PVC (never smaller) — each proposed first and applied only after a person approves; StatefulSets, DaemonSets, CronJobs, nodes and protected namespaces/workloads are otherwise read only (see [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) §10; artifacts, action names and cross-repo notes in [`docs/K8S_AGENT_INTERFACE.md`](docs/K8S_AGENT_INTERFACE.md)) | `ari-k8s-agent-worker` (`Dockerfile.k8s`) |
+| `k8s` | Every operation the Kubernetes API offers on the cluster it runs in, on any kind including custom resources (discovered live): reads of anything (Secret values always masked), Pod-level health, and any change — the typed actions, named in kubectl's word order (scale, KEDA/HPA bounds, CPU/memory incl. in-place pod resize where the cluster's feature gates allow it, rollout restart/undo/pause/resume, set image, pod delete, startup probe, CronJob suspend/resume/run now, node cordon/uncordon/drain, PVC growth, Flux reconcile/suspend/resume of a HelmRelease, Kustomization or source, label/annotate of any kind, node taint, set env/serviceaccount/selector/subject, autoscale (HPA), expose, run, debug (ephemeral container, node, pod copy), scale of any kind with a scale subresource; on Deployments, StatefulSets and DaemonSets where they apply; and from the request alone: delete of any kind with per-kind blast radius, the kubectl create generators (secret, configmap, namespace, serviceaccount, role/clusterrole and bindings, quota, priorityclass, pdb, deployment, service, ingress, cronjob, job, token) and certificate approve/deny) or generic operations (create/update/patch/apply/delete/deletecollection, exec/attach/proxy, subresources) — each change proposed first (dry-run, risk tier, guardrail metadata) and applied only after a person approves it; what is allowed is decided by the caller's guardrail (mcp-service). Its API does not start with the development API key or with none; callers authenticate with an API key only (one key per caller), and a confirmation is a bare pending-action id. See [`docs/K8S_AGENT_INTERFACE.md`](docs/K8S_AGENT_INTERFACE.md) for the caller contract (calling, authentication, confirmation, every capability, action and result) and [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) §10 and §11 for deployment and the entry-security settings | `ari-k8s-agent-worker` (`Dockerfile.k8s`) |
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) explains how kinds are added.
 
@@ -251,16 +251,25 @@ real clone/build time, and two of them write a branch and a pull request to
 Two things it assumes, both learned the hard way (`docs/MEMORY.md`): assert on
 `status.state` and on which artifacts resolved, never on the final message —
 that text is an LLM writing for a human and is paraphrased differently every
-run. And each confirm scenario pauses its own task, because a confirm (valid
-or bogus) moves a task to a terminal state that A2A cannot return from.
+run. And each confirm scenario pauses its own task, because a confirmed
+change ends its task, and A2A has no way back from a terminal state (a confirm
+with a wrong id is refused and leaves the task paused).
 
 The `k8s` kind has its own equivalent, `scripts/k8s_agent_live_test.py`,
 run against the fixtures in `deploy/k8s-agent-e2e/` on a test cluster
 (see that directory's README). Without `--allow-writes` it only reads and
-cancels its proposals; with it, it approves changes to the fixture
-Deployments. Its settings (`LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL`,
-`ARI_BASE_URL`, `ARI_API_KEY`) come from the environment or from a
-git-ignored `scripts/.env`. Its unit and workflow tests (`tests/test_k8s_*.py`) run
+cancels its proposals; with it, it approves changes to the fixtures, typed and
+generic (create, patch, delete and deletecollection of ConfigMaps and Secrets, exec in a
+fixture pod, a StatefulSet scale), and approves a proposal, typed or generic, only when it is
+exactly what the scenario asked for, in the `ari-k8s-e2e` namespace (every approval goes through one
+function that sends only proposals the scenario's guard passed). Through a `kubectl proxy` URL it first checks that the
+proxy reaches the same cluster as `kubectl --context test`.
+`--allow-cluster-scope` adds the scenarios that touch a node or the agent's own
+switch ConfigMap. It checks that no canary (plain or base64) leaks into any
+artifact or reply. It authenticates with an API key, as every caller does
+(`docs/K8S_AGENT_INTERFACE.md` section 3). Its settings
+(`LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL`, `ARI_BASE_URL`, `ARI_API_KEY`)
+come from the environment or from a git-ignored `scripts/.env`. Its unit and workflow tests (`tests/test_k8s_*.py`) run
 against a fake API server and need no cluster.
 
 Neither layer sees everything. Both are per-request: they assert on what one

@@ -34,16 +34,40 @@ from opentelemetry.trace import SpanKind
 from common import tracing
 from common.redaction import redact_secrets
 
-# 120s x 3 attempts = 6 minutes worst case, comfortably inside the
-# activity budget with room for the rest of the step. The planner turns
-# one prompt into a step plan — a few hundred tokens out — so a call
-# still running after two minutes is stuck, not slow.
+# One attempt, and how many times the SDK repeats one that failed. The
+# Temporal step a call runs in has a time limit of its own, and the shorter
+# one counts. Planning and the final reply get 120 s for the whole step
+# (orchestration/workflow.py), so there an attempt that hangs uses up the
+# step: the step's retry asks again, not the SDK's. The SDK's repeats help
+# there only with calls that fail fast (429, 5xx, a dropped connection).
+# Steps with more time (configs/<kind>/capabilities.yaml, 1200 s by
+# default) can wait out a hung attempt and repeat it: 120 s x 3 = 6 minutes
+# at worst. An answer that takes longer than 120 s to write never arrives:
+# it is not streamed, so it times out however often it is asked for.
 _TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "120"))
 _MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "2"))
+
+# The output cap of an Anthropic call when the request's `llm` names none. On models that think by default the
+# thinking counts toward it, so it leaves room for both. Only tokens actually written are billed. It is an upper
+# bound, not a promise: an answer must also be written within _TIMEOUT_SECONDS, so a much larger cap needs streaming
+# and a longer timeout.
+_MAX_OUTPUT_TOKENS = 16000
 
 
 class LLMProviderError(RuntimeError):
     """A provider's error response, worded so that it carries no part of the API key."""
+
+
+class LLMIncompleteAnswer(RuntimeError):
+    """The model ended without a complete answer. What came back, if anything, is part of one and never used as one."""
+
+
+class LLMOutputTruncated(LLMIncompleteAnswer):
+    """The answer was cut off at a limit: the output cap, or the model's context window."""
+
+
+class LLMRefused(LLMIncompleteAnswer):
+    """The model, or the provider's content filter, declined to answer."""
 
 
 def _provider_error(provider: str, exc: openai.APIStatusError | anthropic.APIStatusError) -> LLMProviderError:
@@ -118,6 +142,7 @@ async def _openai_complete(llm: dict, system_prompt: str, user_prompt: str) -> t
         instructions=system_prompt,
         input=user_prompt,
     )
+    _check_openai_answer(llm["model"], response)
     return response.output_text, _openai_usage(response)
 
 
@@ -128,14 +153,39 @@ async def _anthropic_complete(llm: dict, system_prompt: str, user_prompt: str) -
         timeout=_TIMEOUT_SECONDS,
         max_retries=_MAX_RETRIES,
     )
+    max_tokens = llm.get("max_tokens", _MAX_OUTPUT_TOKENS)
     response = await client.messages.create(
         model=llm["model"],
-        max_tokens=llm.get("max_tokens", 4096),
+        max_tokens=max_tokens,
         system=system_prompt,
         messages=[{"role": "user", "content": user_prompt}],
     )
+    stop_reason = getattr(response, "stop_reason", None)
+    if stop_reason == "max_tokens":
+        raise LLMOutputTruncated(f"the answer of {llm['model']} was cut off at its output limit of {max_tokens} tokens")
+    if stop_reason == "model_context_window_exceeded":
+        raise LLMOutputTruncated(f"the answer of {llm['model']} was cut off: the request and the answer do not fit its context window")
+    if stop_reason == "refusal":
+        raise LLMRefused(f"{llm['model']} declined to answer this request (stop reason: refusal)")
     text = "".join(block.text for block in response.content if block.type == "text")
     return text, _anthropic_usage(response)
+
+
+def _check_openai_answer(model: str, response) -> None:
+    """Raises unless the response is a whole answer."""
+    reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+    if reason == "max_output_tokens":
+        raise LLMOutputTruncated(f"the answer of {model} was cut off at its output limit")
+    if reason == "content_filter":
+        raise LLMRefused(f"the answer of {model} was stopped by the provider's content filter")
+    parts = [part for item in getattr(response, "output", None) or [] for part in getattr(item, "content", None) or []]
+    if any(getattr(part, "type", None) == "refusal" for part in parts):
+        raise LLMRefused(f"{model} declined to answer this request")
+    status = getattr(response, "status", None)
+    if reason or status in ("failed", "incomplete", "cancelled"):
+        # The error's code is a fixed word; its message is the provider's own text and can quote the request.
+        detail = reason or getattr(getattr(response, "error", None), "code", None)
+        raise LLMIncompleteAnswer(f"{model} gave no complete answer ({status or 'incomplete'}{f': {detail}' if detail else ''})")
 
 
 def _openai_usage(response) -> dict:

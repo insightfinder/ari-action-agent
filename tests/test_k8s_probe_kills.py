@@ -30,7 +30,7 @@ def _z(at):
     return at.isoformat().replace("+00:00", "Z")
 
 
-def _pod(name, last, *, state=None, restarts=4, probes=None):
+def _pod(name, last, *, state=None, restarts=4, probes=None, created=None):
     container = {
         "name": "app",
         "ready": False,
@@ -39,6 +39,8 @@ def _pod(name, last, *, state=None, restarts=4, probes=None):
         "lastState": last,
     }
     raw = fx.pod(name, containers=[container], probes=probes)
+    if created:
+        raw["metadata"]["creationTimestamp"] = created
     raw["spec"]["terminationGracePeriodSeconds"] = 5
     return views.pod_view(raw)
 
@@ -281,7 +283,39 @@ def test_a_probe_kill_of_an_earlier_run_is_not_this_runs_cause():
 
 def test_a_probe_kill_of_an_earlier_pod_of_the_same_name_is_not_this_runs_cause():
     # A StatefulSet's web-0 replaced 20 minutes ago: the old pod's kill event names the same pod and container.
-    pod = _pod("web-0", _terminated("Error", 137, ran_seconds=12), probes=STARTUP)
+    pod = _pod("web-0", _terminated("Error", 137, ran_seconds=12), probes=STARTUP, created=fx.iso(15))
     old_kill = {**_kill("web-0", "startup"), "last_seen": fx.iso(20)}
     [finding] = health_rules.pod_findings(pod, [old_kill])
     assert finding["killed_by"] == "not_recorded"
+
+
+def _earlier_kill(pod, probe, minutes_ago=5):
+    return {"namespace": "shop", "pod": pod, "container": "app", "probe": probe, "count": 6, "last_seen": fx.iso(minutes_ago)}
+
+
+def test_a_kill_of_an_earlier_run_counts_when_the_kubelet_stopped_recording_repeats():
+    # Seen on test: the Killing event of a crash loop stops updating after a few kills, so the last run has none.
+    pod = _pod("p10", _terminated("Error", 137, finished_minutes_ago=0), restarts=9, probes=STARTUP)
+    [finding] = health_rules.pod_findings(pod, [_earlier_kill("p10", "startup")])
+    assert finding["reason"] == "CrashLoopBackOff (killed by startup probe)"
+    assert finding["killed_by"] == "startup_probe" and finding["kill_recorded_for"] == "an_earlier_run"
+    assert "kill on record is of an earlier run" in finding["diagnosis"] and "exit code 137" in finding["diagnosis"]
+
+
+def test_an_earlier_liveness_kill_counts_for_a_run_that_exited_0():
+    pod = _pod("p11", _terminated("Completed", 0, ran_seconds=12, finished_minutes_ago=0), restarts=6, probes=LIVENESS)
+    findings = health_rules.pod_findings(pod, [_earlier_kill("p11", "liveness")])
+    assert any(f.get("killed_by") == "liveness_probe" and f.get("during_startup") is True for f in findings)
+
+
+def test_a_kill_before_the_pod_was_created_is_another_pods():
+    # A StatefulSet's pod keeps its name: a kill seen before this pod existed was its predecessor's.
+    pod = _pod("p12", _terminated("Error", 137, finished_minutes_ago=0), probes=STARTUP, created=fx.iso(30))
+    [finding] = health_rules.pod_findings(pod, [_earlier_kill("p12", "startup", minutes_ago=45)])
+    assert finding["killed_by"] == "not_recorded"
+
+
+def test_an_ordinary_crash_after_earlier_probe_kills_has_no_kill_cause():
+    pod = _pod("p13", _terminated("Error", 1, finished_minutes_ago=0), probes=STARTUP)
+    [finding] = health_rules.pod_findings(pod, [_earlier_kill("p13", "startup")])
+    assert "killed_by" not in finding

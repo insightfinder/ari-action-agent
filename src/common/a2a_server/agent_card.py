@@ -25,12 +25,27 @@ from common.settings import Settings
 _API_KEY_SCHEME_NAME = "apiKeyAuth"
 
 
+def _security() -> tuple[dict[str, SecurityScheme], list[SecurityRequirement]]:
+    """A caller reads the card to learn how to authenticate: an API key on `x-api-key`."""
+    schemes = {
+        _API_KEY_SCHEME_NAME: SecurityScheme(
+            api_key_security_scheme=APIKeySecurityScheme(
+                location="header",
+                name="x-api-key",
+                description="One of the keys configured in this agent's AGENT_API_KEYS.",
+            )
+        )
+    }
+    return schemes, [SecurityRequirement(schemes={name: StringList(list=[])}) for name in schemes]
+
+
 def build_agent_card(settings: Settings) -> AgentCard:
     meta = get_agent_meta(settings.agent_kind)
+    security_schemes, security_requirements = _security()
     return AgentCard(
         name=settings.agent_name,
         description=meta.description,
-        version="0.1.0",
+        version=meta.version,
         # Both JSON-RPC and REST are served from the same URL (FastAPI
         # dispatches by path/content-type — see main.py); gRPC is a
         # deliberately separate, later phase (needs its own server
@@ -51,16 +66,8 @@ def build_agent_card(settings: Settings) -> AgentCard:
             streaming=False,  # message/stream (SSE) not implemented — every request is a Task either way
             push_notifications=True,  # tasks/pushNotificationConfig/* — real, SDK-backed (see a2a_server/wiring.py)
         ),
-        security_schemes={
-            _API_KEY_SCHEME_NAME: SecurityScheme(
-                api_key_security_scheme=APIKeySecurityScheme(
-                    location="header",
-                    name="x-api-key",
-                    description="One of the keys configured in this agent's AGENT_API_KEYS.",
-                )
-            )
-        },
-        security_requirements=[SecurityRequirement(schemes={_API_KEY_SCHEME_NAME: StringList(list=[])})],
+        security_schemes=security_schemes,
+        security_requirements=security_requirements,
         default_input_modes=["text/plain", "application/json"],
         default_output_modes=["text/plain", "application/json"],
         skills=[meta.skill],

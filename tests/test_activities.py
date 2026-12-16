@@ -458,3 +458,23 @@ async def test_respond_does_not_reclone_after_cleanup_removed_the_sandbox(tmp_pa
     await activities.execute_step(payload)
 
     assert calls == ["respond"]
+
+
+@pytest.mark.asyncio
+async def test_plan_task_gives_a_step_policy_that_takes_it_the_request(monkeypatch):
+    # The k8s kind's policy takes the prompt as a third argument and routes a top request to read_resources.
+    monkeypatch.setenv("AGENT_KIND", "k8s")
+    get_settings.cache_clear()
+    get_agent_meta.cache_clear()
+    capabilities_registry._load_specs.cache_clear()
+    try:
+        create_plan = AsyncMock(return_value=Plan(steps=[Step(capability="query_resources")], rationale="r"))
+        monkeypatch.setattr(activities, "create_plan", create_plan)
+
+        result = await activities.plan_task({"prompt": "show the top pods by memory in namespace shop", "config": {"options": {}}, "history": []})
+
+        assert [s["capability"] for s in result["steps"]] == ["read_resources"]
+    finally:
+        get_settings.cache_clear()
+        get_agent_meta.cache_clear()
+        capabilities_registry._load_specs.cache_clear()

@@ -16,21 +16,21 @@ from datetime import datetime, timedelta, timezone
 KEDA_GENERATED_HPA_PREFIX = "keda-hpa-"
 
 
-def find_autoscaler(deployment_name: str, scaledobjects: list[dict], hpas: list[dict]) -> dict | None:
-    """The autoscaler governing `deployment_name`, KEDA first.
+def find_autoscaler(deployment_name: str, scaledobjects: list[dict], hpas: list[dict], kind: str = "Deployment") -> dict | None:
+    """The autoscaler governing the `kind` (a Deployment, or a StatefulSet) named `deployment_name`, KEDA first.
 
     A KEDA-generated HPA (`keda-hpa-*`, owned by a ScaledObject) is never
     returned as the thing to change — KEDA would overwrite it — but if it is
-    all that is visible, the Deployment is still reported as KEDA-managed.
+    all that is visible, the workload is still reported as KEDA-managed.
     """
     for so in scaledobjects:
         target = so.get("target") or {}
-        if target.get("name") == deployment_name and (target.get("kind") or "Deployment") == "Deployment":
+        if target.get("name") == deployment_name and (target.get("kind") or "Deployment") == kind:
             return so
     keda_hpa = None
     for hpa in hpas:
         target = hpa.get("target") or {}
-        if target.get("name") != deployment_name or (target.get("kind") or "Deployment") != "Deployment":
+        if target.get("name") != deployment_name or (target.get("kind") or "Deployment") != kind:
             continue
         if hpa.get("owned_by_scaledobject") or (hpa.get("name") or "").startswith(KEDA_GENERATED_HPA_PREFIX):
             keda_hpa = hpa
@@ -180,19 +180,93 @@ def workload_of(pod: dict) -> tuple[str, str] | None:
     return None
 
 
-# What find_workload resolves a request to: the workloads above, plus a CronJob (read only, like the rest but
-# Deployments).
+# What find_workload resolves a request to: the workloads above, plus a CronJob.
 RESOLVABLE_KINDS = (*WORKLOAD_KINDS, "CronJob")
 
 
+# The name `create_job_from_cronjob` gives the Job it creates: `<cronjob>-manual-<5 characters>` (fixed at proposal time).
+MANUAL_JOB_INFIX = "-manual-"
+
+
 def is_cronjob_job(job: str | None, cronjob: str) -> bool:
-    """Whether a Job name is one `cronjob` makes on its schedule: `<cronjob>-<minutes since epoch>`. Read from
-    the name: a pod view carries its Job, not the Job's own owner. A Job someone made by hand
-    (`kubectl create job --from=cronjob/...`) has a name of their choosing and is not counted."""
-    return bool(job) and re.fullmatch(rf"{re.escape(cronjob)}-\d{{8,}}", job) is not None
+    """Whether a Job name is one `cronjob` makes on its schedule (`<cronjob>-<minutes since epoch>`) or one this
+    agent's `create_job_from_cronjob` made from it (`<cronjob>-manual-<5>`). Read from the name: a pod view carries its
+    Job, not the Job's own owner. A Job someone made by hand (`kubectl create job --from=cronjob/...`) has a name
+    of their choosing and is not counted."""
+    if not job:
+        return False
+    prefix = re.escape(cronjob[: 63 - len(MANUAL_JOB_INFIX) - 5])
+    return (
+        re.fullmatch(rf"{re.escape(cronjob)}-\d{{8,}}", job) is not None
+        or re.fullmatch(rf"{prefix}{MANUAL_JOB_INFIX}[a-z0-9]{{5}}", job) is not None
+    )
 
 
 def owned_by(pod: dict, kind: str, name: str) -> bool:
     if kind == "CronJob":
         return pod.get("owner_kind") == "Job" and is_cronjob_job(pod.get("owner_name"), name)
     return workload_of(pod) == (kind, name)
+
+
+# ---------------------------------------------------------------- draining a node
+
+
+def workload_key(pod: dict) -> str | None:
+    """`Kind/namespace/name` of what owns `pod` and replaces it once it is evicted: its Deployment,
+    StatefulSet or DaemonSet, else its direct owner (a Job, a bare ReplicaSet). None for a bare pod."""
+    owner = workload_of(pod)
+    if owner:
+        return f"{owner[0]}/{pod.get('namespace')}/{owner[1]}"
+    if pod.get("owner_kind") and pod.get("owner_name"):
+        return f"{pod['owner_kind']}/{pod.get('namespace')}/{pod['owner_name']}"
+    return None
+
+
+def is_agent_pod(namespace: str | None, name: str | None, identity: dict) -> bool:
+    """Whether the pod is one of the agent's own, from its configured identity (`operations.self_identity`): in the
+    agent's namespace and, when names are configured, named after one of them (its Deployments' pods are
+    `<name>-<hash>-<suffix>`). With no namespace known, nothing counts."""
+    if not identity.get("namespace") or namespace != identity["namespace"]:
+        return False
+    names = identity.get("names") or []
+    return not names or any(name == n or str(name or "").startswith(f"{n}-") for n in names)
+
+
+def drain_plan(pods: list[dict]) -> dict:
+    """What a drain does with each pod on the node, by kubectl drain's default rules: a DaemonSet's pod and a
+    static pod's mirror stay (their controller would put them straight back; an eviction cannot move a mirror),
+    a finished or already deleting pod is left alone, and every other pod is evicted. `bare` lists the evicted
+    pods no controller owns (nothing recreates them; kubectl drain refuses them without --force, here they are a
+    critical risk of the proposal), `empty_dir` those whose emptyDir data is lost. Needs the pod views of
+    `read.list_node_pods` (`mirror`, `empty_dir`)."""
+    plan: dict = {"evict": [], "bare": [], "empty_dir": [], "skipped": {"daemonset": 0, "mirror": 0, "finished": 0, "deleting": 0}}
+    for pod in pods:
+        if pod.get("phase") in ("Succeeded", "Failed"):
+            plan["skipped"]["finished"] += 1
+        elif pod.get("deleting"):
+            plan["skipped"]["deleting"] += 1
+        elif pod.get("mirror"):
+            plan["skipped"]["mirror"] += 1
+        elif pod.get("owner_kind") == "DaemonSet":
+            plan["skipped"]["daemonset"] += 1
+        else:
+            plan["evict"].append(pod)
+            if workload_key(pod) is None:
+                plan["bare"].append(pod)
+            if pod.get("empty_dir"):
+                plan["empty_dir"].append(pod)
+    return plan
+
+
+# Taints that say something else cordoned a node to remove or replace it.
+_GOING_AWAY_TAINTS = (
+    "ToBeDeletedByClusterAutoscaler",
+    "DeletionCandidateOfClusterAutoscaler",
+    "aws-node-termination-handler",
+    "karpenter.sh/disrupt",
+    "node.kubernetes.io/out-of-service",
+)
+
+
+def going_away_taints(node: dict) -> list[str]:
+    return [t["key"] for t in node.get("taints") or [] if t.get("key") and any(m in t["key"] for m in _GOING_AWAY_TAINTS)]

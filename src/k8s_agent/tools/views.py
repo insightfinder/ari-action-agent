@@ -95,6 +95,36 @@ def probe_digest(probe: dict | None) -> str | None:
     return hmac.new(key, json.dumps(check, sort_keys=True, separators=(",", ":")).encode(), hashlib.sha256).hexdigest()[:16]
 
 
+def rollback_template(template: dict | None) -> dict:
+    """A ReplicaSet's pod template as a rollback writes it into its Deployment: without the ReplicaSet's own
+    `pod-template-hash` label, which the Deployment controller adds back."""
+    out = json.loads(json.dumps(template or {}))
+    ((out.get("metadata") or {}).get("labels") or {}).pop("pod-template-hash", None)
+    return out
+
+
+def template_digest(template: dict | None) -> str | None:
+    """A keyed fingerprint (HMAC-SHA256, under a subkey of the probe fingerprint key) of the pod template a rollback
+    to this ReplicaSet writes: tells whether it changed without carrying it (it holds env values). None without the
+    key."""
+    base = _digest_key()
+    if not base:
+        return None
+    key = hmac.new(base, b"pod template", hashlib.sha256).digest()
+    return hmac.new(key, json.dumps(rollback_template(template), sort_keys=True, separators=(",", ":")).encode(), hashlib.sha256).hexdigest()[:16]
+
+
+def job_template_digest(template: dict | None) -> str | None:
+    """A keyed fingerprint (HMAC-SHA256, under a subkey of the probe fingerprint key) of a CronJob's `jobTemplate` as
+    read: tells whether a run started now would differ from one started when the change was proposed, without
+    carrying the template (it holds env values). None without the key."""
+    base = _digest_key()
+    if not base:
+        return None
+    key = hmac.new(base, b"cronjob job template", hashlib.sha256).digest()
+    return hmac.new(key, json.dumps(template or {}, sort_keys=True, separators=(",", ":"), default=str).encode(), hashlib.sha256).hexdigest()[:16]
+
+
 def _probe(probe: dict | None) -> dict | None:
     """A probe's timing (Kubernetes' defaults when unset) and the kind of check it runs; never the check
     itself (an exec command can carry a password)."""
@@ -170,7 +200,7 @@ def _tolerations(spec: dict) -> list[dict]:
     ]
 
 
-# Set by `kubectl rollout restart` (and this agent's restart_rollout) on the pod template: changing it rolls the pods.
+# Set by `kubectl rollout restart` (and this agent's rollout_restart) on the pod template: changing it rolls the pods.
 RESTARTED_AT = "kubectl.kubernetes.io/restartedAt"
 
 
@@ -184,6 +214,8 @@ def pod_template_view(template: dict) -> dict:
         "required_node_affinity": _required_node_affinity(spec),
         "tolerations": _tolerations(spec),
         "containers": [_container(c) for c in spec.get("containers") or []],
+        # They run for as long as the pod does, so a new pod takes their requests as well.
+        "sidecars": [_container(c) for c in spec.get("initContainers") or [] if c.get("restartPolicy") == "Always"],
         "pvc_claims": [
             (v.get("persistentVolumeClaim") or {}).get("claimName")
             for v in spec.get("volumes") or []
@@ -253,6 +285,16 @@ def _container_state(state: dict | None) -> dict | None:
     return None
 
 
+def _container_status(status: dict) -> dict:
+    return {
+        "name": status.get("name"),
+        "ready": status.get("ready", False),
+        "restart_count": status.get("restartCount", 0),
+        "state": _container_state(status.get("state")),
+        "last_state": _container_state(status.get("lastState")),
+    }
+
+
 def pod_view(raw: dict) -> dict:
     meta = _meta(raw)
     spec = raw.get("spec") or {}
@@ -260,6 +302,10 @@ def pod_view(raw: dict) -> dict:
     owners = meta.get("ownerReferences") or []
     owner = owners[0] if owners else {}
     statuses = status.get("containerStatuses") or []
+    init = spec.get("initContainers") or []
+    # An init container that keeps running beside the others (a native sidecar): its requests count like theirs.
+    sidecars = [c for c in init if c.get("restartPolicy") == "Always"]
+    sidecar_names = {c.get("name") for c in sidecars}
     return {
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
@@ -275,19 +321,15 @@ def pod_view(raw: dict) -> dict:
         "phase": status.get("phase"),
         "reason": status.get("reason"),
         "conditions": _conditions(status),
-        "containers": [
-            {
-                "name": cs.get("name"),
-                "ready": cs.get("ready", False),
-                "restart_count": cs.get("restartCount", 0),
-                "state": _container_state(cs.get("state")),
-                "last_state": _container_state(cs.get("lastState")),
-            }
-            for cs in status.get("containerStatuses") or []
+        "containers": [_container_status(cs) for cs in statuses],
+        # In the order they run; the pod's containers start once the last one has succeeded (a sidecar: started).
+        "init_containers": [
+            {**_container_status(cs), **({"sidecar": True} if cs.get("name") in sidecar_names else {})}
+            for cs in status.get("initContainerStatuses") or []
         ],
         "images": {c.get("name"): c.get("image") for c in spec.get("containers") or []},
-        "requests": [_resources(c)["requests"] for c in spec.get("containers") or []],
-        "limits": {c.get("name"): _resources(c)["limits"] for c in spec.get("containers") or []},
+        "requests": [_resources(c)["requests"] for c in [*(spec.get("containers") or []), *sidecars]],
+        "limits": {c.get("name"): _resources(c)["limits"] for c in [*(spec.get("containers") or []), *init]},
         "resources": {c.get("name"): _resources(c) for c in spec.get("containers") or []},
         # In-place resize (pods/resize): per container, what a cpu/memory resize does to it ("NotRequired" is
         # Kubernetes' default when the field is unset), and the resources the kubelet actually applied.
@@ -295,7 +337,7 @@ def pod_view(raw: dict) -> dict:
         "status_resources": {cs.get("name"): _resources(cs) for cs in statuses if cs.get("resources") is not None},
         # What a restart's cause is judged against: how long each probe lets a container run before the kubelet
         # restarts it, and how long a stop may take (SIGTERM, then SIGKILL).
-        "probes": {c.get("name"): _probes(c) for c in spec.get("containers") or []},
+        "probes": {c.get("name"): _probes(c) for c in [*(spec.get("containers") or []), *sidecars]},
         "termination_grace_seconds": spec.get("terminationGracePeriodSeconds", 30),
     }
 
@@ -308,6 +350,16 @@ def _resize_policy(container: dict) -> dict:
     return policy
 
 
+def _kubelet_version(info: dict) -> str | None:
+    """A node's `kubeletVersion`, only when it is a Kubernetes version. The node writes it itself (its kubelet, or
+    whoever can patch the Node's status) and it reaches listings and evidence lines a model reads, so anything else
+    (a 3,000-character value, a sentence) is "unknown" (None). The check is `features.version_text`, imported where
+    it is used: `features` imports the client, which imports the catalog, which imports this module."""
+    from .features import version_text
+
+    return version_text((info or {}).get("kubeletVersion"))
+
+
 def node_view(raw: dict) -> dict:
     meta = _meta(raw)
     spec = raw.get("spec") or {}
@@ -317,8 +369,8 @@ def node_view(raw: dict) -> dict:
     return {
         "name": meta.get("name"),
         "labels": labels,
-        "instance_type": labels.get("node.kubernetes.io/instance-type") or labels.get("beta.kubernetes.io/instance-type"),
-        "node_group": labels.get("eks.amazonaws.com/nodegroup"),
+        "instance_type": _message(labels.get("node.kubernetes.io/instance-type") or labels.get("beta.kubernetes.io/instance-type")),
+        "node_group": _message(labels.get("eks.amazonaws.com/nodegroup")),
         "ready": ready,
         "unschedulable": bool(spec.get("unschedulable")),
         "taints": [
@@ -327,8 +379,26 @@ def node_view(raw: dict) -> dict:
         "allocatable": {k: str(v) for k, v in (status.get("allocatable") or {}).items() if k in ("cpu", "memory")},
         "capacity": {k: str(v) for k, v in (status.get("capacity") or {}).items() if k in ("cpu", "memory")},
         # The kubelet performs an in-place resize, so its version (not the control plane's) decides support.
-        "kubelet_version": (status.get("nodeInfo") or {}).get("kubeletVersion"),
+        "kubelet_version": _kubelet_version(status.get("nodeInfo")),
     }
+
+
+def event_series(raw: dict) -> dict:
+    """An Event's `series`: how often it has been seen and when last. A writer of the events.k8s.io API keeps an ongoing
+    event there and leaves `eventTime` at the first time."""
+    return raw["series"] if isinstance(raw.get("series"), dict) else {}
+
+
+def event_time(raw: dict) -> str | None:
+    """When an Event was last seen."""
+    return (
+        event_series(raw).get("lastObservedTime") or raw.get("lastTimestamp") or raw.get("eventTime") or raw.get("firstTimestamp")
+        or _meta(raw).get("creationTimestamp")
+    )
+
+
+def event_count(raw: dict) -> int:
+    return event_series(raw).get("count") or raw.get("count") or 1
 
 
 def event_view(raw: dict) -> dict:
@@ -337,8 +407,8 @@ def event_view(raw: dict) -> dict:
         "type": raw.get("type"),
         "reason": raw.get("reason"),
         "message": _message(raw.get("message") or raw.get("note")),
-        "count": raw.get("count") or ((raw.get("series") or {}).get("count")) or 1,
-        "last_seen": raw.get("lastTimestamp") or raw.get("eventTime") or _meta(raw).get("creationTimestamp"),
+        "count": event_count(raw),
+        "last_seen": event_time(raw),
         "involved": {
             "kind": involved.get("kind"),
             "name": involved.get("name"),
@@ -414,6 +484,8 @@ def pdb_view(raw: dict) -> dict:
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
         "selector": dict((spec.get("selector") or {}).get("matchLabels") or {}),
+        # The whole LabelSelector: None selects no pod, an empty one selects every pod of the namespace.
+        "label_selector": spec.get("selector") if isinstance(spec.get("selector"), dict) else None,
         "min_available": spec.get("minAvailable"),
         "max_unavailable": spec.get("maxUnavailable"),
         "disruptions_allowed": status.get("disruptionsAllowed"),
@@ -425,7 +497,7 @@ def pvc_view(raw: dict) -> dict:
     return {"name": meta.get("name"), "access_modes": list((raw.get("spec") or {}).get("accessModes") or [])}
 
 
-# ---------------------------------------------------------------- more kinds (II-25740)
+# ---------------------------------------------------------------- more kinds
 #
 # Same rule as above: only the fields listed are copied. Nothing here copies env, args, command,
 # volume definitions, ConfigMap values or Secret anything.
@@ -527,6 +599,7 @@ def replicaset_view(raw: dict) -> dict:
         "status": {"replicas": status.get("replicas", 0), "ready": status.get("readyReplicas", 0), "available": status.get("availableReplicas", 0)},
         "pod_template_hash": ((spec.get("template") or {}).get("metadata") or {}).get("labels", {}).get("pod-template-hash"),
         "template": pod_template_view(spec.get("template") or {}),
+        "template_digest": template_digest(spec.get("template")),
     }
 
 
@@ -861,11 +934,11 @@ def node_full_view(raw: dict) -> dict:
         "kind": "Node",
         "created_at": _created(raw),
         "conditions": _conditions(status),
-        "kubelet_version": info.get("kubeletVersion"),
-        "os_image": info.get("osImage"),
-        "container_runtime": info.get("containerRuntimeVersion"),
-        "architecture": info.get("architecture"),
-        "zone": (_meta(raw).get("labels") or {}).get("topology.kubernetes.io/zone"),
+        "kubelet_version": _kubelet_version(info),
+        "os_image": _message(info.get("osImage")),
+        "container_runtime": _message(info.get("containerRuntimeVersion")),
+        "architecture": _message(info.get("architecture")),
+        "zone": _message((_meta(raw).get("labels") or {}).get("topology.kubernetes.io/zone")),
         "capacity_pods": str((status.get("capacity") or {}).get("pods") or ""),
         "allocatable_pods": str((status.get("allocatable") or {}).get("pods") or ""),
     }
@@ -915,6 +988,24 @@ def custom_view(raw: dict) -> dict:
         "status": _scalars(status),
         "conditions": _conditions(status) if isinstance(status, dict) else [],
     }
+
+
+def table_fields(raw: dict) -> dict:
+    """Flat scalar fields of any object, for a listing when the API server prints no Table of its kind: the
+    top-level scalars (a Secret's `type`), then `spec.<key>` and `status.<key>` scalars, redacted and bounded
+    like `custom_view`'s. Nested content is never copied (a Secret's `data`, a custom resource's embedded
+    configuration), and the `.`-joined names are `custom_view`'s keys flattened, so a column is named like the
+    field it shows."""
+    out = {
+        key: value if not isinstance(value, str) else _message(value)
+        for key, value in raw.items()
+        if key not in ("apiVersion", "kind", "metadata", "spec", "status") and isinstance(value, (str, int, float, bool))
+    }
+    for section in ("spec", "status"):
+        body = raw.get(section)
+        for key, value in (_scalars(body) if isinstance(body, dict) else {}).items():
+            out[f"{section}.{key}"] = value
+    return out
 
 
 def pod_metrics_view(raw: dict) -> dict:
