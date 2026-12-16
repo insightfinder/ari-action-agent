@@ -9170,3 +9170,12 @@ it. Its unit suite: 13 failed, 781 passed; the same 13 fail without the changes.
 **Test environment afterwards.** Both mcp-service Deployments and `ari-k8s-worker` are back on 2612072333-test and
 2612160933-test, the fixtures match deploy/k8s-agent-e2e, and the `insightfinder` HelmRelease, suspended during the run, is
 resumed.
+
+**The fixes live on test (2026-12-16, images 2612161303-test, then 2612161309-test, API and worker; claude-haiku-4-5, calls
+straight to the agent).** The five changed source files in the worker equal `origin/test`. All passed: namespace health and
+"the X cluster" health list the failing pods, a missing Deployment is reported as not found, `date` run in a pod is quoted in
+the reply, a port-forward GET is sent and its answer quoted, a Service with no type is created as ClusterIP (for a named
+Deployment with that Deployment's labels), and `drain` is proposed for a node with an unowned and owned emptyDir pods (the
+proposal was cancelled; the drain itself was not run). The reply quotes output inline as often as in a code block, so
+the interface doc says either. Three calls got 503 while the second image replaced the single API pod; repeated after it,
+they passed. The fixtures match deploy/k8s-agent-e2e again.

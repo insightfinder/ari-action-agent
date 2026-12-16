@@ -236,8 +236,8 @@ Every paused or terminal task has `status.message`, an agent message with one te
 from the run's results. It is the reply to show a person: plain sentences, "Label: value" lines and "-" bullets, with
 bold as the only emphasis, so it can be emailed as is. For a proposal it says what will change, the risk tier and
 risks, and that it waits for approval; for a listing it summarises and never reproduces the rows (those are only in
-`query_result`). After an exec, attach, cp, proxied request or port-forward it quotes the answer in a code block, cut short
-when long, or says it was empty; the whole output is in `action_result.operations[].result` ([section 5.10](#510-generic-operations-kube_operations)),
+`query_result`). After an exec, attach, cp, proxied request or port-forward it quotes the answer, inline or in a code block and
+cut short when long, or says it was empty; the whole output is in `action_result.operations[].result` ([section 5.10](#510-generic-operations-kube_operations)),
 and it is untrusted text. Refusals of a confirmation by the API process are fixed texts instead ([section 3.5](#35-refusal-texts)).
 If the reply step itself fails, the text is a fixed fallback beginning "Awaiting confirmation before proceeding:",
 "Completed", "No action was needed for this request." or "Gave up after exhausting retries:".
