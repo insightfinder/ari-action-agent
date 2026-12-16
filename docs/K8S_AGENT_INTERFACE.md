@@ -236,7 +236,9 @@ Every paused or terminal task has `status.message`, an agent message with one te
 from the run's results. It is the reply to show a person: plain sentences, "Label: value" lines and "-" bullets, with
 bold as the only emphasis, so it can be emailed as is. For a proposal it says what will change, the risk tier and
 risks, and that it waits for approval; for a listing it summarises and never reproduces the rows (those are only in
-`query_result`). Refusals of a confirmation by the API process are fixed texts instead ([section 3.5](#35-refusal-texts)).
+`query_result`). After an exec, attach, cp, proxied request or port-forward it quotes the answer in a code block, cut short
+when long, or says it was empty; the whole output is in `action_result.operations[].result` ([section 5.10](#510-generic-operations-kube_operations)),
+and it is untrusted text. Refusals of a confirmation by the API process are fixed texts instead ([section 3.5](#35-refusal-texts)).
 If the reply step itself fails, the text is a fixed fallback beginning "Awaiting confirmation before proceeding:",
 "Completed", "No action was needed for this request." or "Gave up after exhausting retries:".
 
@@ -557,7 +559,7 @@ shows up in the other artifacts (`health_report.scope`, `pending_action.target`,
   a request as a whole.
 - A namespace written without the word ("restart web in shop") is read as one too. Where a workload has the namespace's
   name, that workload is meant only when the request names nothing else there ("the memory limit of container app in
-  shop"); "everything in shop" is the namespace, and a workload that does not exist is reported as not found.
+  shop"); "everything in shop" and "the shop cluster" are the namespace, and a workload that does not exist is reported as not found.
 - Several matches come back as candidates instead of a guess. No match is not a refusal: a change about no workload
   (a namespace to create, RBAC, a ConfigMap) goes on to the generic path.
 - A change is proposed only for a workload the request singles out: its name (or one of its pods' names) is in the
