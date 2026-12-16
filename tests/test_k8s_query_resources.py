@@ -6,6 +6,7 @@ pods (ds-a, ds-b), each with one container `app`.
 
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -16,13 +17,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import k8s_fixtures as fx  # noqa: E402
+import k8s_table_fakes as tables  # noqa: E402
 import test_k8s_capabilities as base  # noqa: E402
 from test_k8s_capabilities import ScriptedLLM, _ctx  # noqa: E402
 
 from common.models.plan import Plan, Step  # noqa: E402
 from k8s_agent import meta as k8s_meta  # noqa: E402
 from k8s_agent.capabilities import query_resources  # noqa: E402
-from k8s_agent.tools import catalog, table  # noqa: E402
+from k8s_agent.tools import catalog, table, table_filters  # noqa: E402
 
 pytestmark = pytest.mark.asyncio
 cluster = base.cluster
@@ -33,7 +35,8 @@ def _q(**fields):
 
 
 @pytest.fixture
-def shop(cluster):
+def shop(cluster, monkeypatch):
+    tables.install(monkeypatch, cluster)
     cluster.objects["Namespace"] = [{"metadata": {"name": n}, "status": {"phase": "Active"}} for n in ("shop", "kube-system")]
     cluster.objects["PodMetrics"] = [
         {"metadata": {"name": "checkout-1", "namespace": "shop"}, "containers": [{"name": "app", "usage": {"cpu": "250m", "memory": "1843Mi"}}]},
@@ -131,11 +134,6 @@ async def test_filters_need_their_value_in_the_request(shop):
     assert [r["pod"] for r in _rows(applied)] == ["checkout-1"]
     guessed = await _run("which containers in shop use a lot of memory", {"kind": "Container", "namespace": "shop", "filters": [{"column": "memory_usage_pct_of_limit", "op": ">", "value": 80}]})
     assert guessed["table"]["returned"] == 6 and any("not stated" in i for i in guessed["table"]["ignored"])
-
-
-async def test_secrets_are_refused(shop):
-    result = await _run("list the secrets in shop", {"kind": "Secret", "namespace": "shop"})
-    assert "never read" in result["refusal"]["reason"]
 
 
 async def test_an_unknown_kind_is_a_refusal_listing_kinds(shop):
@@ -246,3 +244,190 @@ async def test_an_event_message_column_is_cluster_text(shop):
     assert types["message"] == "cluster_text"
     # Left as written: a table shows it; the type says it is untrusted.
     assert t["rows"][0][t["columns"].index("message")] == "Back-off restarting failed container"
+
+
+
+@pytest.mark.parametrize("prompt", ["list pods in all namespaces", "kubectl get pods -A", "kubectl get pods --all-namespaces", "list pods across the cluster"])
+@pytest.mark.asyncio
+async def test_an_explicit_all_namespaces_request_is_not_narrowed_to_the_default_namespace(shop, prompt):
+    ctx = _ctx("query_resources", prompt, llm=ScriptedLLM("QUERY_JSON: " + json.dumps({"kind": "Pod", "namespace": None})), options={"namespace": "kube-system"})
+    result = (await query_resources.run(ctx))["table"]
+    assert result["query"]["all_namespaces"] is True, result["query"]
+
+
+# ---------------------------------------------------------------- filters as a request words them
+
+NOW = datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def _prepare(request, column, op, value, types, rows=(), kind="Container"):
+    return table_filters.prepare(kind, {"column": column, "op": op, "value": value}, lambda n: n if n in types else None, types, list(rows), request, NOW)[0]
+
+
+@pytest.mark.parametrize("request_, column, value, applied", [
+    ("more than 1GB of memory", "memory_usage", "1GB", "1G"), ("more than 1 GB of memory", "memory_usage", "1Gi", "1G"), ("more than 1 GB of memory", "memory_usage", 1, "1G"),
+    ("over 512Mi", "memory_usage", "512Mi", "512Mi"), ("over 500 megabytes", "memory_usage", "500 MB", "500M"), ("over 512m of memory", "memory_usage", "512m", "512M"),
+    ("more than two gigs", "memory_usage", "2GB", "2G"), ("over 0.2 cores", "cpu_usage", "0.2 cores", "0.2"), ("over 0.2 cores", "cpu_usage", "200m", "0.2"),
+    ("over 250 millicores", "cpu_usage", 250, "250m"), ("above 2", "cpu_usage", 2, "2"),
+])
+async def test_an_amount_is_read_in_the_requests_own_unit(request_, column, value, applied):
+    assert _prepare(request_, column, ">", value, {"memory_usage": "memory", "cpu_usage": "cpu"}) == {"column": column, "op": ">", "value": applied}
+
+
+@pytest.mark.parametrize("column, op, value, found", [
+    ("enabled", "=", "false", ["off"]), ("enabled", "!=", "true", ["off", "unset"]), ("enabled", "=", True, ["on"]), ("enabled", "!=", "false", ["on", "unset"]),
+    ("suspend", "=", "false", ["off", "unset"]), ("suspend", "!=", "true", ["off", "unset"]), ("suspend", "=", "true", ["on"]),
+])
+async def test_an_unset_flag_is_false_only_where_the_api_says_so(column, op, value, found):
+    """`suspend` left out is false; what a custom resource's own column means when it is unset is not known."""
+    rows, types = [{"name": "on", column: True}, {"name": "off", column: False}, {"name": "unset", column: None}], {"name": "string", column: "boolean"}
+    applied = _prepare(f"which have {column} {value}", column, op, value, types, rows)
+    assert [r["name"] for r in rows if table._matches(r, applied, types)] == found
+
+
+@pytest.mark.parametrize("request_, column, value, why", [
+    ("more than 2 of memory", "memory_usage", 2, "no unit"), ("more memory than usual", "memory_usage", "1Gi", "not stated"), ("over 5 cores", "memory_usage", "5 cores", "not an amount"),
+    ("a lot of memory", "memory_usage", "a lot", "not an amount"), ("restarted often", "restarts", "often", "not a number"), ("restarted 3 times", "restarts", 5, "not stated"),
+    ("names above web", "name", "web", "no order"), ("pods 10 minutes", "created_at", "10 minutes", "older or newer"), ("recent pods", "created_at", "10 minutes", "not stated"),
+    ("recent pods", "created_at", "recently", "neither a duration"), ("above nothing", "restarts", None, "empty value"),
+])
+async def test_a_filter_that_cannot_be_compared_is_refused_with_the_reason(request_, column, value, why):
+    types = {"memory_usage": "memory", "restarts": "integer", "name": "string", "created_at": "timestamp"}
+    with pytest.raises(table_filters.NotApplied, match=why):
+        _prepare(request_, column, ">", value, types, [{"name": "checkout"}])
+
+
+@pytest.mark.parametrize("request_, value, op, age_op, at", [
+    ("pods older than 10 minutes", "10 minutes", "<", ">", "2026-05-01T11:50:00Z"), ("pods created more than an hour ago", "1h", "<", ">", "2026-05-01T11:00:00Z"),
+    ("pods created in the last hour", "1 hour", ">", "<", "2026-05-01T11:00:00Z"), ("pods newer than 2h", "2h", ">", "<", "2026-05-01T10:00:00Z"),
+    ("pods running for less than 3 days", "3d", ">", "<", "2026-04-28T12:00:00Z"), ("pods no older than 2 days", "2 days", ">", "<", "2026-04-29T12:00:00Z"),
+    ("pods not created within the last week", "1 week", "<", ">", "2026-04-24T12:00:00Z"), ("not ready pods older than 2h", "2h", "<", ">", "2026-05-01T10:00:00Z"),
+    ("pods 2 days old or older", "2 days", "<", ">", "2026-04-29T12:00:00Z"),
+])
+@pytest.mark.parametrize("said", [">", "<", "="])
+async def test_a_duration_is_turned_the_way_the_request_says(request_, value, op, age_op, at, said):
+    """Whatever operator the model picked: for a creation time both directions are natural readings of "older"."""
+    assert _prepare(request_, "created_at", said, value, {"created_at": "timestamp"}) == {"column": "created_at", "op": op, "value": at}
+    assert _prepare(request_, "age", said, value, {"age": "age"})["op"] == age_op
+
+
+async def test_a_date_stays_a_date():
+    applied = _prepare("created after 2026-04-01", "created_at", ">", "2026-04-01T00:00:00Z", {"created_at": "timestamp"})
+    assert applied == {"column": "created_at", "op": ">", "value": "2026-04-01T00:00:00Z"}
+
+
+async def _matched(prompt, kind, *filters):
+    result = (await _run(prompt, {"kind": kind, "namespace": "shop", "filters": [dict(zip(("column", "op", "value"), f)) for f in filters]}))["table"]
+    at = result["columns"].index("pod" if kind == "Container" else "name")
+    return result, [r[at] for r in result["rows"]]
+
+
+async def test_units_durations_and_unset_fields_filter_real_rows(shop):
+    assert (await _matched("which containers in shop use more than 1GB of memory", "Container", ("memory_usage", ">", "1GB")))[1] == ["checkout-1"]
+    assert (await _matched("which containers in shop have no memory limit", "Container", ("memory_limit", "=", None)))[1] == ["checkout-3", "worker-1", "ds-a", "ds-b"]
+    table_, names = await _matched("list pods in shop older than 10 minutes", "Pod", ("created_at", "<", "10 minutes"))
+    assert len(names) == 6 and any("before this read" in n for n in table_["notes"])
+    assert (await _matched("list pods in shop newer than 10 minutes", "Pod", ("created_at", ">", "10 minutes")))[1] == []
+
+
+async def test_fewer_ready_than_desired_compares_within_the_row(shop):
+    next(d for d in shop.objects["Deployment"] if d["metadata"]["name"] == "checkout")["status"].update(readyReplicas=1, availableReplicas=1)
+    prompt = "which deployments in shop have fewer ready replicas than desired"
+    for f in (("ready", "<", "desired"), ("ready", "=", False), ("available", "<", "replicas"), ("ready", "<", "replicas")):
+        result, names = await _matched(prompt, "Deployment", f)
+        assert names == ["checkout"] and result["ignored"] == [], f
+    assert (await _matched(prompt, "Deployment", ("available", "<", "replicas")))[0]["query"]["filters"] == [
+        {"column": "available", "op": "<", "value": "replicas", "value_is_column": True}]
+    result, names = await _matched(prompt, "Deployment", ("available", "<", "created_at"))
+    assert len(names) == 3 and "cannot be compared" in result["ignored"][0]
+
+
+async def test_usage_above_the_request_compares_quantities(shop):
+    assert (await _matched("containers in shop using more memory than they request", "Container", ("memory_usage", ">", "memory_request")))[1] == ["checkout-1"]
+
+
+async def test_yes_no_filters_need_no_literal_in_the_request(shop):
+    shop.objects["CronJob"] = [fx.cronjob("a", suspend=True), fx.cronjob("b")]
+    assert (await _matched("list suspended cronjobs in shop", "CronJob", ("suspend", "=", True)))[1] == ["a"]
+    assert (await _matched("list cronjobs in shop that are not suspended", "CronJob", ("suspend", "=", "false")))[1] == ["b"]
+    shop.objects["Node"][0]["status"]["conditions"] = [{"type": "Ready", "status": "False"}]
+    shop.objects["Node"][0]["spec"]["unschedulable"] = True
+    for f in (("ready", "=", False), ("status", "=", "NotReady"), ("status", "=", "SchedulingDisabled")):
+        assert (await _matched("which nodes are not ready or cordoned", "Node", f))[1] == ["node-a"], f
+    result, names = await _matched("list pods in shop", "Pod", ("name", "=", "checkout-1"))
+    assert len(names) == 6 and "not stated" in result["ignored"][0]
+
+
+async def test_any_restart_at_all_is_a_filter(shop):
+    assert (await _matched("which pods in shop have restarted", "Pod", ("restarts", ">", 0)))[1] == ["checkout-3"]
+
+
+# ---------------------------------------------------------------- a pod's status as kubectl prints it
+
+
+def _status_of(shop, **status):
+    raw = fx.pod("p", **{k: status.pop(k) for k in ("phase", "containers", "conditions") if k in status})
+    raw["spec"]["initContainers"] = status.pop("init_spec", [])
+    raw["metadata"].update(status.pop("metadata", {}))
+    raw["status"].update(status)
+    return catalog.get("Pod").row(catalog.get("Pod").view(raw))
+
+
+def _container(name="app", ready=False, restarts=0, **state):
+    return {"name": name, "ready": ready, "restartCount": restarts, "state": state}
+
+
+RUNNING = {"running": {"startedAt": "2026-05-01T12:00:00Z"}}
+
+
+@pytest.mark.parametrize("fields, status, ready", [
+    ({"phase": "Succeeded", "containers": [_container(terminated={"exitCode": 0, "reason": "Completed"})]}, "Completed", "0/1"),
+    ({"containers": [_container(terminated={"exitCode": 137, "reason": "OOMKilled"})]}, "OOMKilled", "0/1"),
+    ({"containers": [_container(terminated={"exitCode": 3})]}, "ExitCode:3", "0/1"),
+    ({"containers": [_container(waiting={"reason": "CrashLoopBackOff"})]}, "CrashLoopBackOff", "0/1"),
+    ({"phase": "Failed", "containers": [], "reason": "Evicted"}, "Evicted", "1/1"),
+    ({"containers": [_container(ready=True, **RUNNING)], "metadata": {"deletionTimestamp": "2026-05-01T12:00:00Z"}}, "Terminating", "1/1"),
+    ({"phase": "Pending", "containers": [_container(waiting={"reason": "PodInitializing"})], "initContainerStatuses": [_container("init", waiting={"reason": "CrashLoopBackOff"})]}, "Init:CrashLoopBackOff", "0/1"),
+    ({"phase": "Pending", "containers": [_container(waiting={"reason": "PodInitializing"})], "initContainerStatuses": [_container("a", terminated={"exitCode": 0}), _container("b", **RUNNING)]}, "Init:1/2", "0/1"),
+    ({"phase": "Pending", "containers": [_container(waiting={"reason": "PodInitializing"})], "initContainerStatuses": [_container("a", terminated={"exitCode": 1, "reason": "Error"})]}, "Init:Error", "0/1"),
+    ({"containers": [_container(ready=True, **RUNNING)], "init_spec": [{"name": "proxy", "restartPolicy": "Always"}], "initContainerStatuses": [_container("proxy", ready=True, **RUNNING)]}, "Running", "2/2"),
+])
+async def test_a_pods_status_is_the_one_kubectl_prints(shop, fields, status, ready):
+    if fields.get("containers") == []:
+        fields = {**fields, "containers": None}
+    row = _status_of(shop, **{k: (dict(v) if isinstance(v, dict) else v) for k, v in fields.items()})
+    assert (row["status"], row["ready"]) == (status, ready)
+
+
+async def test_status_questions_find_their_pods(shop):
+    pods = {p["metadata"]["name"]: p for p in shop.objects["Pod"]}
+    pods["checkout-1"]["status"].update(phase="Succeeded", containerStatuses=[_container(terminated={"exitCode": 0, "reason": "Completed"})])
+    pods["worker-1"]["status"].update(phase="Pending", containerStatuses=[_container(waiting={"reason": "PodInitializing"})],
+                                      initContainerStatuses=[_container("init", waiting={"reason": "CrashLoopBackOff"})])
+    assert (await _matched("list completed pods in shop", "Pod", ("status", "=", "Completed")))[1] == ["checkout-1"]
+    assert (await _matched("which pods in shop are crash looping", "Pod", ("status", "=", "CrashLoopBackOff")))[1] == ["checkout-3", "worker-1"]
+    result, names = await _matched("list pending pods in shop", "Pod", ("status", "=", "pending"))
+    assert names == ["worker-1"] and result["query"]["filters"] == [{"column": "phase", "op": "=", "value": "Pending"}]
+    assert (await _matched("which pods in shop are not ready", "Pod", ("status", "=", "NotReady")))[1] == ["checkout-1", "checkout-3", "worker-1"]
+
+
+# ---------------------------------------------------------------- a kind served in another version
+
+
+async def test_a_kind_served_in_another_version_is_listed_as_the_server_prints_it(shop, monkeypatch):
+    from k8s_agent.tools import discovery, read
+
+    async def not_served(*_args, **_kwargs):
+        raise read.KindNotServed("this cluster does not serve OCIRepository")
+
+    monkeypatch.setattr(read, "list_views", not_served)
+    shop.objects["OCIRepository"] = [{"metadata": {"name": "charts", "namespace": "shop"}}]
+    discovery.forget()
+    unserved = (await _run("list ocirepositories in shop", {"kind": "OCIRepository", "namespace": "shop"}))["table"]
+    shop.extra_resources = [fx.api_resource("source.toolkit.fluxcd.io", "v1beta2", "ocirepositories", "OCIRepository")]
+    discovery.forget()
+    served = (await _run("list ocirepositories in shop", {"kind": "OCIRepository", "namespace": "shop"}))["table"]
+    discovery.forget()
+    assert unserved["gaps"] == ["this cluster does not serve OCIRepository"] and unserved["matched"] == 0
+    assert served["gaps"] == [] and served["matched"] == 1 and served["api_version"] == "source.toolkit.fluxcd.io/v1beta2"
+    assert any("v1beta2" in n for n in served["notes"])

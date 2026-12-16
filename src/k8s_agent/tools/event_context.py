@@ -151,7 +151,8 @@ def _started_after(pod: dict, seen) -> bool:
 
 def pod_ready(pod: dict) -> bool:
     containers = pod.get("containers") or []
-    return pod.get("phase") == "Running" and not pod.get("deleting") and bool(containers) and all(c.get("ready") for c in containers)
+    running = [*containers, *(c for c in pod.get("init_containers") or [] if c.get("sidecar"))]
+    return pod.get("phase") == "Running" and not pod.get("deleting") and bool(containers) and all(c.get("ready") for c in running)
 
 
 def settled_because(group: dict, pods: dict | None, nodes: set[str] | None) -> str | None:

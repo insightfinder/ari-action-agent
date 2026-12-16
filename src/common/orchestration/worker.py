@@ -47,6 +47,8 @@ def build_workers(client, settings) -> list[Worker]:
 
 async def main() -> None:
     settings = get_settings()
+    # As the API does (common/app_factory.py): LOG_LEVEL=debug also shows each Kubernetes API call of the k8s kind.
+    structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(settings.log_level.upper()))
     client = await get_temporal_client()
     workers = build_workers(client, settings)
     logger.info(

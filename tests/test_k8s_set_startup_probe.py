@@ -1,4 +1,4 @@
-"""`set_startup_probe`: more time to start for one container of a Deployment, end to end against the fake API.
+"""`set_startup_probe`: the time one container of a Deployment may take to start, end to end against the fake API.
 
 Uses the fake cluster of test_k8s_change_actions.py. Its `checkout` has a startup probe (initialDelaySeconds 60,
 10 x 10s: 160s); the tests give it a liveness probe whose exec check carries the canary, or remove its startup
@@ -23,7 +23,7 @@ from test_k8s_capabilities import _change  # noqa: E402
 from common.capabilities_base import StepRefused  # noqa: E402
 from k8s_agent.tools import policy, views  # noqa: E402
 
-LIVENESS = {"exec": {"command": ["sh", "-c", f"curl -f --user admin:{fx.CANARY} localhost:15672/health"]}, "periodSeconds": 30,
+LIVENESS = {"exec": {"command": ["sh", "-c", f"curl -f --user admin:{fx.CANARY} localhost:15672/health"]}, "periodSeconds": 30,  # gitleaks:allow
             "failureThreshold": 6, "initialDelaySeconds": 120, "timeoutSeconds": 20}
 
 
@@ -125,6 +125,34 @@ async def test_an_existing_startup_probe_gets_more_time_and_keeps_its_check(clus
 
 
 @pytest.mark.asyncio
+async def test_probe_fields_this_action_does_not_set_go_the_generic_way(cluster, monkeypatch):
+    """The coordinator's wording on stg: every field of the probe. Only failureThreshold and periodSeconds are this
+    action's, so the request is written out as operations and no stated value (timeoutSeconds 10) is dropped."""
+    from k8s_agent.capabilities import propose_change
+    from k8s_agent.tools import kube_read, sealing
+
+    monkeypatch.setattr(kube_read, "get_client", lambda: cluster)
+    monkeypatch.setenv(sealing.KEY_ENV, "test-sealing-key-0123456789-abcdefghij")  # gitleaks:allow
+    prompt = ("Set the startup probe of container app in deployment checkout in namespace shop to initialDelaySeconds 0, "
+              "timeoutSeconds 10, periodSeconds 10, failureThreshold 30. This extends the startup window to 300 seconds.")
+    probe = {"initialDelaySeconds": 0, "timeoutSeconds": 10, "periodSeconds": 10, "failureThreshold": 30}
+    op = {"verb": "patch", "kind": "Deployment", "namespace": "shop", "name": "checkout", "patch_type": "strategic",
+          "body": {"spec": {"template": {"spec": {"containers": [{"name": "app", "startupProbe": probe}]}}}}}
+    llm = ca.ScriptedLLM(_change(action="set_startup_probe", failure_threshold=30, failure_threshold_quote="failureThreshold 30"),
+                         "OPERATIONS_JSON: " + json.dumps({"operations": [op]}))
+    result = await propose_change.run(ca._ctx("propose_change", prompt, results=ca._resolved("checkout"), llm=llm))
+    pa = result["pending_action"]
+    assert pa["action"] == "kube_operations" and len(llm.prompts) == 2 and "OPERATIONS_JSON" in llm.prompts[1]
+    changes = {c["path"].rsplit(".", 1)[-1]: c["after"] for c in pa["dry_run"][0]["diff"]["changes"]}
+    assert changes == {"failureThreshold": 30, "initialDelaySeconds": 0, "timeoutSeconds": 10}
+    # One field, or a time: still this action.
+    assert policy.asks_startup_change("set the startupProbe failureThreshold of checkout to 30")
+    spec = __import__("k8s_agent.actions", fromlist=["REGISTRY"]).REGISTRY["set_startup_probe"]
+    assert not spec.beyond.search("set the startupProbe failureThreshold of checkout to 30")
+    assert not spec.beyond.search("give checkout 10 minutes to start, its startup timed out")
+
+
+@pytest.mark.asyncio
 async def test_failure_threshold_stated_in_the_request(cluster):
     result = await ca._propose(
         "set the startupProbe failureThreshold of checkout to 30",
@@ -134,10 +162,22 @@ async def test_failure_threshold_stated_in_the_request(cluster):
 
 
 @pytest.mark.asyncio
-async def test_less_time_is_refused(cluster):
-    result = await ca._propose("give checkout 2 minutes to start", _time("2 minutes"))
-    assert "only gives a container more time to start, never less" in result["refusal"]["reason"]
-    assert not cluster.patches
+async def test_less_time_is_proposed_as_a_high_risk(cluster):
+    pa = (await ca._propose("give checkout 2 minutes to start", _time("2 minutes")))["pending_action"]
+    # (120 - initialDelaySeconds 60) / periodSeconds 10: written as asked, not raised back to what it was.
+    assert (pa["failure_threshold"], pa["period_seconds"]) == (6, 10)
+    [shortened] = [r for r in pa["risks"] if "shortens" in r["message"]]
+    assert shortened["level"] == "high" and "from 160s to 2 min (120s)" in shortened["message"]
+    assert pa["risk_tier"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_the_values_the_startup_probe_already_has_are_refused_as_nothing_to_change(cluster):
+    result = await ca._propose(
+        "set the startupProbe failureThreshold of checkout to 10",
+        _change(action="set_startup_probe", failure_threshold=10, failure_threshold_quote="failureThreshold of checkout to 10"),
+    )
+    assert "nothing to change" in result["refusal"]["reason"] and not cluster.patches
 
 
 @pytest.mark.asyncio
@@ -145,13 +185,16 @@ async def test_no_probe_to_copy_is_refused(cluster):
     _no_startup_probe(cluster, liveness=False)
     _container(cluster).pop("readinessProbe")
     result = await ca._propose("give checkout 20 minutes to start", _time("20 minutes"))
-    assert "never makes up a check" in result["refusal"]["reason"]
+    assert "no liveness or startup probe" in result["refusal"]["reason"]
 
 
 @pytest.mark.asyncio
-async def test_more_than_an_hour_is_refused(cluster):
-    result = await ca._propose("give checkout 2 hours to start", _time("2 hours"))
-    assert "more than this agent sets (60 min (3600s))" in result["refusal"]["reason"]
+async def test_more_than_an_hour_is_proposed_as_a_high_risk(cluster):
+    pa = (await ca._propose("give checkout 2 hours to start", _time("2 hours")))["pending_action"]
+    assert pa["failure_threshold"] == 714  # (7200 - initialDelaySeconds 60) / periodSeconds 10, as asked
+    [long] = [r for r in pa["risks"] if "over 60 min (3600s)" in r["message"]]
+    assert long["level"] == "high" and "120 min (7200s)" in long["message"] and "restarted only after that long" in long["message"]
+    assert pa["risk_tier"] == "high"
 
 
 @pytest.mark.asyncio
@@ -242,13 +285,14 @@ def test_stated_duration(quote, seconds):
 
 @pytest.mark.asyncio
 async def test_a_readiness_probe_alone_gets_no_startup_probe(cluster):
-    # No startup or liveness probe: nothing restarts the container while it starts, so more time changes nothing,
-    # and a copied readiness check would add restarts (user decision, 2026-11-27).
+    # No startup or liveness probe: nothing restarts the container while it starts today, so a startup probe gives
+    # it no more time and only adds restarts. Refused as ineffective.
     c = _no_startup_probe(cluster, liveness=False)
     c["readinessProbe"] = {"httpGet": {"path": "/ready", "port": 8080}, "periodSeconds": 10, "failureThreshold": 3}
     result = await ca._propose("give checkout 20 seconds to start", _time("20 seconds"))
-    assert "pending_action" not in result
-    assert "no liveness or startup probe" in result["refusal"]["reason"] and not cluster.patches
+    reason = result["refusal"]["reason"]
+    assert "no liveness or startup probe" in reason and "generic operation" in reason
+    assert not cluster.patches
 
 
 @pytest.mark.asyncio

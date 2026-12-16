@@ -72,6 +72,16 @@ async def test_respond_answers_directly_when_no_steps_ran():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("empty", ["", " \n"])
+async def test_an_empty_reply_is_an_error_so_the_caller_is_never_sent_a_blank_message(empty):
+    ctx = _ctx("are the pods healthy?", {"check_health": {"ok": True}}, {"pipeline_status": "completed"},
+               tools={"llm_complete": AsyncMock(return_value=empty)})
+
+    with pytest.raises(RuntimeError, match="empty reply"):
+        await respond.run(ctx)
+
+
+@pytest.mark.asyncio
 async def test_respond_synthesizes_full_pipeline_results():
     llm_complete = AsyncMock(return_value="Fixed a race condition and opened PR #1.")
     ctx = _ctx(
