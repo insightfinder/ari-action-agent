@@ -215,6 +215,20 @@ async def test_find_workload_a_name_the_cluster_lacks_gives_the_workloads_the_wo
 
 
 @pytest.mark.asyncio
+async def test_find_workload_a_workload_named_like_the_namespace_is_not_the_only_one_shown_to_the_model(cluster):
+    """With the Deployment shop alone in the list, the model could only pick that one for "the plain deployment"."""
+    cluster.objects["Deployment"] += [fx.deployment(name, namespace="shop") for name in ("shop", "e2e-plain")]
+    for quote in ("plain deployment", "the plain deployment in namespace shop"):
+        llm = ScriptedLLM('RESOLUTION_JSON: {"scope": "deployment", "namespace": "shop", "name": "e2e-plain", "quote": "%s", "confident": true}' % quote)
+        result = await find_workload.run(_ctx("find_workload", "Scale the plain deployment in namespace shop to 3 replicas.", llm=llm))
+        assert '"shop/e2e-plain"' in llm.prompts[0] and '"shop/shop"' in llm.prompts[0]
+        assert result["resolution"] == {"scope": "deployment", "namespace": "shop", "name": "e2e-plain"} and result["unique_in_request"] is True, quote
+    # Named as a workload too, it is the one meant: nothing to choose.
+    result = await find_workload.run(_ctx("find_workload", "Scale deployment shop in namespace shop to 3 replicas.", llm=ScriptedLLM('RESOLUTION_JSON: {"scope": "deployment", "namespace": "shop", "name": "shop", "quote": "deployment shop", "confident": true}')))
+    assert result["resolution"]["name"] == "shop"
+
+
+@pytest.mark.asyncio
 async def test_find_workload_cluster_scope(cluster):
     llm = ScriptedLLM('RESOLUTION_JSON: {"scope": "cluster"}')
     result = await find_workload.run(_ctx("find_workload", "is the cluster healthy?", llm=llm))

@@ -366,6 +366,26 @@ async def test_secret_refs_are_checked_and_completed(cluster):
 
 
 @pytest.mark.asyncio
+async def test_the_field_a_secret_ref_stands_in_sets_its_encoding(cluster):
+    """The model does not always write the form the field needs (a TokenReview: test_k8s_portforward_cp.py)."""
+    def ref(encoding=None):
+        return {"$secretRef": {"namespace": "shop", "name": "db-creds", "key": "password", **({"encoding": encoding} if encoding else {})}}
+
+    plain, encoded = ref(), ref("base64")
+    for written in (plain, encoded):
+        secret = await _normalized(cluster, {"verb": "create", "kind": "Secret", "namespace": "shop", "name": "copy", "body": {"data": {"a": written}, "stringData": {"b": written}}})
+        assert secret["body"]["data"]["a"] == encoded and secret["body"]["stringData"]["b"] == plain
+        config = await _normalized(cluster, {"verb": "create", "kind": "ConfigMap", "namespace": "shop", "name": "copy", "body": {"data": {"a": written}, "binaryData": {"b": written}}})
+        assert config["body"]["data"]["a"] == plain and config["body"]["binaryData"]["b"] == encoded
+        steps = [{"op": "add", "path": "/data/a", "value": written}, {"op": "add", "path": "/stringData", "value": {"b": written}}]
+        patch = await _normalized(cluster, {"verb": "patch", "kind": "Secret", "namespace": "shop", "name": "db-creds", "patch_type": "json", "body": steps})
+        assert patch["body"][0]["value"] == encoded and patch["body"][1]["value"] == {"b": plain}
+        # A field whose form Kubernetes does not fix keeps what was written.
+        note = await _normalized(cluster, {"verb": "patch", "kind": "Deployment", "namespace": "shop", "name": "checkout", "body": {"metadata": {"annotations": {"a": written}}}})
+        assert note["body"]["metadata"]["annotations"]["a"] == written
+
+
+@pytest.mark.asyncio
 async def test_the_risk_table_goes_by_verb_and_kind(cluster):
     async def tier(op):
         facts = operations.risk(await _normalized(cluster, op))
