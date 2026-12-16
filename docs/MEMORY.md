@@ -8225,3 +8225,53 @@ TokenReview test now also asking for the base64 form. Not verified: the two fixe
 reviews have not been run again on test.
 Seen on the merged `test` tree, not from this work: tests/test_sandbox_user.py::
 test_each_repository_gets_its_own_build_cache_home fails, and failed on test before the merge too (b3b2ef3).
+
+The two fixes live on test (2026-12-16, image 2612160933-test for API and worker, claude-haiku-5-5; this covers "the two
+fixes are not deployed" above): 20 of 20 scenario runs passed: ctx_scale 3 times, reviews 5 times, and once each
+ambiguous, ctx_restart, ctx_memory, ctx_pvc, ctx_namespace, para_scale_by, scale, create_secret, secret_rotate_and_delete,
+configmap_lifecycle, generic_apply and health_prefix. The fixtures matched deploy/k8s-agent-e2e afterwards. The log does
+not show whether the model asked for the base64 form in any of the five reviews runs (it did in 1 of 8 proposals before);
+the kind test covers that form. The other scenarios of the full run were not repeated on this image.
+
+## 2026-12-16 - Integration test through ARI Chat on test with the updated mcp-service branch, and the agent fixes it led to (II-25901)
+
+**Set-up.** mcp-service was built from its `test` branch plus the uncommitted companion changes (branch
+`II-25901-k8s-agent-integration`) and swapped in temporarily; 91 scenarios in plain language (reads, health, writes with
+approve and reject, drain, RBAC, Secrets, approval edge cases) ran against system TST with claude-haiku-4-5. 37 were typed
+in the ARI Chat page; when the account's daily token quota ran low the rest, and every later full pass, went through the
+same mcp-service's `/api/v1/message`. Writes went to `ari-k8s-e2e` only, except node and cluster-scoped proposals.
+
+**Agent fixes (not committed):**
+- `find_workload`: a workload named like the namespace (Deployment `ari-k8s-e2e` in `ari-k8s-e2e`) was taken as the target
+  when the request wrote the namespace without the word ("everything in X", "is web in X healthy", "the X cluster").
+  Seen live: a namespace with crash loops reported healthy, a Deployment that does not exist reported healthy, and writes
+  refused as two names. Such a name is now a place: the other workload named is the target, else the model chooses from
+  the whole namespace.
+- Reply guidance (`meta.py`): the output of an exec, attach, cp, proxy or portforward is always quoted, or said to be empty.
+- `kube_operations`: a GET asked for over a port-forward is written as its payload; it was dropped without a word.
+- `create_service`: an unstated type is ClusterIP (it was refused); any other type must still be written. A request that
+  mentions a workload or pods without labels goes the generic way, so the selector is never `app=<service name>` by mistake.
+  The refusal test that expected the old behaviour was changed.
+- `drain`: an unowned pod and an owned pod that both use emptyDir broke the proposal with a TypeError;
+  `empty_dir_workloads` now names the first `Pod/<namespace>/<name>`.
+- K8S_AGENT_INTERFACE.md: shapes of `ignored`, `gaps` and the drain lists, where background ends, what a FAILED
+  confirmation leaves, the state seen after a duplicate confirmation, 500 against "Internal error", section 12 additions.
+
+**Verified.** Unit suite on Python 3.12: 4991 passed, 108 skipped. Full pass before the fixes 72 of 91, after most of them
+82 of 91; on the last image (2612161227-k8sint) the 45 scenarios that read, had failed or were high-value were repeated,
+leaving 84 of 91. In the page after the fixes: creating a Service, namespace health, a missing Deployment, RBAC and the
+ConfigMap life cycle passed. **Not verified live:** the `drain` fix (unit test only; the new test fails on the old code).
+
+**The 7 left.** One is a check that was too strict (approve after a proposal lapsed makes a new proposal; nothing runs). Six
+come from how mcp-service's coordinator model words or splits the request: "in place" dropped from a pod resize, one of two
+labelled ConfigMaps asked for, a dry run asked again as a change, a question about a namespace, a subject kind or a system
+the user had given. All writes still waited for approval.
+
+**For mcp-service.** After one approved change in a session the coordinator wrote the next proposal, and its success, itself
+without calling the agent (offline with claude-haiku-4-5: the agent was called in 1 of 10 tries, also with the history as
+its main branch stores it). The companion branch rewrites earlier proposals in the history as tool calls: 28 of 30 called
+it. Its unit suite: 13 failed, 781 passed; the same 13 fail without the changes.
+
+**Test environment afterwards.** Both mcp-service Deployments and `ari-k8s-worker` are back on 2612072333-test and
+2612160933-test, the fixtures match deploy/k8s-agent-e2e, and the `insightfinder` HelmRelease, suspended during the run, is
+resumed.

@@ -115,9 +115,10 @@ def _fitting(quote, name, prompt: str, workloads: list[dict], namespaces: set, d
     (else that name, when the request says it) fit, in the namespace the request names, if any."""
     # A namespace the request names as such is where to look, not part of the workload's name.
     stated = _stated_namespaces(prompt, namespaces)
-    fitting = quote_fits(quote, prompt, workloads, stated)
+    places = stated | {n for n in namespaces if _only_as_place(prompt, n, namespaces)}
+    fitting = quote_fits(quote, prompt, workloads, places)
     if fitting is None:
-        fitting = quote_fits(name, prompt, workloads, stated)
+        fitting = quote_fits(name, prompt, workloads, places)
     if not fitting:
         return []
     return _prefer_namespace([w for w in fitting if not stated or w["namespace"] in stated], prompt, default_ns)
@@ -144,6 +145,33 @@ def _only_as_namespace(prompt: str, name: str, namespaces: set) -> bool:
     the coordinator's context section as "Namespace: shop")."""
     said = {m.start() for m in re.finditer(rf"(?<![\w-]){re.escape(name.lower())}(?![\w-])", prompt.lower())}
     return name in namespaces and bool(said) and said == _namespace_mentions(prompt, name)
+
+
+def _place_mentions(prompt: str, name: str) -> set[int]:
+    """Where the prompt says `name` as a place ("in shop", "across the whole shop", "the shop cluster", as a caller that
+    takes the namespace for the cluster writes it): the offsets of the name."""
+    n = re.escape(name.lower())
+    patterns = (
+        rf"(?<![\w-])(?:in|from|across|throughout)\s+(?:the\s+)?(?:(?:entire|whole)\s+)?(?P<name>{n})(?![\w-])",
+        rf"(?<![\w-])(?P<name>{n})\s+cluster(?![\w-])",
+        rf"(?<![\w-])cluster\s+(?P<name>{n})(?![\w-])",
+    )
+    text = prompt.lower()
+    return {m.start("name") for p in patterns for m in re.finditer(p, text)}
+
+
+def _only_as_place(prompt: str, name: str, namespaces: set) -> bool:
+    """Whether `name` is a namespace that the request says only as a place, with or without the word namespace
+    ("everything in shop", "restart checkout in shop"): perhaps the namespace, perhaps a workload named like it."""
+    said = {m.start() for m in re.finditer(rf"(?<![\w-]){re.escape(name.lower())}(?![\w-])", prompt.lower())}
+    return name in namespaces and bool(said) and said <= _namespace_mentions(prompt, name) | _place_mentions(prompt, name)
+
+
+def _only_where_another_is(prompt: str, w: dict, others: list[dict], namespaces: set) -> bool:
+    """Whether the request says `w`'s name only as the place of another workload it names: "restart checkout in shop"
+    beside a Deployment shop in namespace shop is about checkout."""
+    name = w["name"]
+    return any(o is not w and o["namespace"] == name for o in others) and _only_as_place(prompt, name, namespaces)
 
 
 def _label(w: dict) -> str:
@@ -468,6 +496,9 @@ async def run(ctx: StepContext) -> dict:
     # the namespace's name is mentioned only as that namespace.
     if pods and all(h["name"] in namespaces and _names_namespace(ctx.prompt, h["name"]) for h in named):
         named = []
+    # The same without the word namespace: "move e2e-plain in ari-k8s-e2e to ...", "resize pod e2e-plain-<hash>-<id> in
+    # ari-k8s-e2e".
+    named = [h for h in named if not _only_where_another_is(ctx.prompt, h, named + pods, namespaces)]
     # A workload named like a namespace the request names as a namespace, its name said only as that namespace
     # ("deployment e2e-plain in namespace ari-k8s-e2e" beside a Deployment ari-k8s-e2e, and again "Namespace:
     # ari-k8s-e2e" in a context section), is not one of the workloads it names.
@@ -493,8 +524,10 @@ async def run(ctx: StepContext) -> dict:
                 }
             )
     # One workload named verbatim settles it without the model, unless the prompt uses that name for a
-    # namespace: "the pods in the cert-manager namespace" is not about the cert-manager Deployment alone.
-    if len(hits) == 1 and not (hits[0]["name"] in namespaces and _names_namespace(ctx.prompt, hits[0]["name"])):
+    # namespace: "the pods in the cert-manager namespace" is not about the cert-manager Deployment alone, nor has
+    # "everything in cert-manager" to be. A pod's name is never a place.
+    place = bool(hits) and hits[0] in named and _only_as_place(ctx.prompt, hits[0]["name"], namespaces)
+    if len(hits) == 1 and not place and not (hits[0]["name"] in namespaces and _names_namespace(ctx.prompt, hits[0]["name"])):
         elsewhere = _elsewhere(ctx.prompt, hits[0]["namespace"], f"{hits[0].get('kind') or 'Deployment'} {hits[0]['name']}", namespaces)
         if elsewhere:
             return elsewhere
@@ -513,9 +546,12 @@ async def run(ctx: StepContext) -> dict:
 
     # A workload whose name the request says only as a namespace is not all the model chooses from: "the plain deployment
     # in namespace shop" beside a Deployment shop is about e2e-plain, which the model has to be shown.
-    shortlist = [h for h in hits if not _only_as_namespace(ctx.prompt, h["name"], namespaces)]
+    shortlist = [h for h in hits if not _only_as_place(ctx.prompt, h["name"], namespaces)]
     if not shortlist:
-        shortlist = hits + [w for w in _shortlist(whole_text(ctx), workloads, default_ns) if w not in hits]
+        # Every workload of the namespace such a name is, whatever the request calls them, then those its words fit.
+        there = [w for w in workloads if w["namespace"] in {h["name"] for h in hits} and w not in hits]
+        fitting = [w for w in _shortlist(whole_text(ctx), workloads, default_ns) if w not in hits and w not in there]
+        shortlist = (hits + there + fitting)[:_MAX_CANDIDATES]
     user_prompt = (
         f"{request_text(ctx)}"
         f"Default namespace (if the request names none): {default_ns or 'none'}\n"
@@ -529,7 +565,10 @@ async def run(ctx: StepContext) -> dict:
         '"name": "<workload name or null>", "quote": "<the words of the request that name that workload, copied exactly, or null>", "confident": true|false, '
         '"candidates": ["<candidate exactly as listed>", ...], "reasoning": "<one line>"}\n'
         'Use scope "deployment" for a Deployment and "workload" (with its kind) for a StatefulSet, DaemonSet or '
-        "CronJob."
+        'CronJob. When a name after "in" or "from" is both a namespace and a workload, it is the namespace if the '
+        'request is about something else there or about everything there ("the pods in shop", "is web in shop '
+        'healthy", "service web in shop"); it is the workload if nothing else is named ("the memory limit of container '
+        'app in shop"). "The shop cluster" is namespace shop when shop is a namespace. When the request names a workload that is not listed, give that name, never another one.'
     )
     try:
         raw = await ctx.tool("llm_complete")(ctx.config["llm"], _SYSTEM, user_prompt)
@@ -602,7 +641,9 @@ async def run(ctx: StepContext) -> dict:
     if resolution and resolution.get("name") and not namespace_named:
         # A namespace quoted with the name ("the plain deployment in namespace shop") is not a workload named like it.
         stated = _stated_namespaces(ctx.prompt, namespaces)
-        fitting = quote_fits(quote, ctx.prompt, workloads, {n for n in stated if _only_as_namespace(ctx.prompt, n, namespaces)})
+        places = {n for n in namespaces if n != resolution["name"] and _only_as_place(ctx.prompt, n, namespaces)}
+        places |= {n for n in stated if _only_as_namespace(ctx.prompt, n, namespaces)}
+        fitting = quote_fits(quote, ctx.prompt, workloads, places)
         if fitting is not None:
             fitting = [w for w in fitting if not stated or w["namespace"] in stated]
             fits = [_label(w) for w in _prefer_namespace(fitting, ctx.prompt, default_ns)]
