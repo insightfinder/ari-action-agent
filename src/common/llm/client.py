@@ -46,9 +46,18 @@ _MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "2"))
 MOONSHOT_PROVIDER = "moonshotai"
 MOONSHOT_BASE_URL = "https://api.moonshot.ai/v1"
 
+# The output cap of an Anthropic call when the request's `llm` names none. On models that think by default the
+# thinking counts toward it, so it leaves room for both. Only tokens actually written are billed. A much larger
+# cap needs streaming and a longer timeout.
+_MAX_OUTPUT_TOKENS = 16000
+
 
 class LLMProviderError(RuntimeError):
     """A provider's error response, worded so that it carries no part of the API key."""
+
+
+class LLMOutputTruncated(RuntimeError):
+    """The model's answer was cut off at its output limit: what came back is part of an answer, never used as one."""
 
 
 def _provider_error(provider: str, exc: openai.APIStatusError | anthropic.APIStatusError) -> LLMProviderError:
@@ -125,6 +134,8 @@ async def _openai_complete(llm: dict, system_prompt: str, user_prompt: str) -> t
         instructions=system_prompt,
         input=user_prompt,
     )
+    if getattr(getattr(response, "incomplete_details", None), "reason", None) == "max_output_tokens":
+        raise LLMOutputTruncated(f"the answer of {llm['model']} was cut off at its output limit")
     return response.output_text, _openai_usage(response)
 
 
@@ -135,12 +146,15 @@ async def _anthropic_complete(llm: dict, system_prompt: str, user_prompt: str) -
         timeout=_TIMEOUT_SECONDS,
         max_retries=_MAX_RETRIES,
     )
+    max_tokens = llm.get("max_tokens", _MAX_OUTPUT_TOKENS)
     response = await client.messages.create(
         model=llm["model"],
-        max_tokens=llm.get("max_tokens", 4096),
+        max_tokens=max_tokens,
         system=system_prompt,
         messages=[{"role": "user", "content": user_prompt}],
     )
+    if getattr(response, "stop_reason", None) == "max_tokens":
+        raise LLMOutputTruncated(f"the answer of {llm['model']} was cut off at its output limit of {max_tokens} tokens")
     text = "".join(block.text for block in response.content if block.type == "text")
     return text, _anthropic_usage(response)
 
