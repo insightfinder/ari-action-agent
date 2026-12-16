@@ -29,9 +29,10 @@ import re
 
 from common.llm_json import extract
 
+from ..stepkit import request_text
 from ..tools import policy
 from .base import artifact_int
-from .planned import PlannedAction, default_namespace, stated
+from .planned import PlannedAction, default_namespace, kind_words, stated
 
 _SENTINEL = "CHANGE_JSON:"
 _SYSTEM = (
@@ -57,6 +58,9 @@ async def propose(ctx, target: dict, specs: list) -> dict | None:
     spec = next((s for s in specs if s.name == change.get("action")), None)
     if spec is None:
         return None
+    if spec.beyond is not None and spec.beyond.search(ctx.prompt or ""):
+        # The request states something the action has no field for: it goes the generic way, which can write it.
+        return None
     params = change.get("params") if isinstance(change.get("params"), dict) else {}
     return await spec.propose_request(ctx, target, {"action": spec.name, "params": params})
 
@@ -73,7 +77,7 @@ async def _extract(ctx, target: dict, specs: list) -> dict:
         f"- {spec.name}: {spec.prompt_line} params: {{{spec.extract_fields.strip().rstrip(',')}}}\n" for spec in specs
     )
     user = (
-        f"Request:\n{ctx.prompt}\n\n" + ("\n".join(known) + "\n\n" if known else "")
+        request_text(ctx) + ("\n".join(known) + "\n\n" if known else "")
         + "Which one change does the request ask for?\n" + lines
         + "- other: a change none of the above is, or more than one change at once.\n"
         "- none: no concrete change is requested.\n"
@@ -107,9 +111,42 @@ def strings(value) -> list[str]:
     return [str(v) for v in value or [] if isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v).strip()]
 
 
-def asks_replace(prompt: str) -> bool:
-    """Whether the request asks to replace an object that already exists (`kubectl create` refuses one)."""
-    return policy._asks((re.compile(r"(?i)(?P<verb>\b(?:replace|overwrite|recreate)\b|--force\b|替换|覆盖)"),), prompt, reported=True)
+_REPLACE = r"(?:replac(?:e|ing)|overwrit(?:e|ing)|recreat(?:e|ing))"
+_THE = r"(?:\s+(?:a|an|the|any|my|our|existing|current|old|previous|whole|entire))*"
+_REPLACE_VERB = re.compile(rf"(?i)\b{_REPLACE}\b|替换|覆盖")
+_QUOTED = re.compile(r"\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`")
+
+
+def _texts(value) -> list[str]:
+    """Every string in an extraction's params, and each list of strings as the words of one command."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [t for v in value.values() for t in _texts(v)]
+    if isinstance(value, list):
+        return ([" ".join(value)] if value and all(isinstance(v, str) for v in value) else []) + [t for v in value for t in _texts(v)]
+    return []
+
+
+def asks_replace(prompt: str, kind: str, name: str, params: dict | None = None) -> bool:
+    """Whether the request asks to replace the object `kind` `name` that already exists (`kubectl create` refuses one):
+    the verb has the object as what it replaces ("replace the ConfigMap app-config", "overwrite it", "recreate the
+    existing one"). A value or a command's argument (`params`, a quoted text, what follows " -- ") is never the verb."""
+    text = re.split(r"\s--(?:\s|$)", prompt or "", maxsplit=1)[0]
+    text = _QUOTED.sub(lambda m: " " if _REPLACE_VERB.search(m.group()) else m.group(), text)
+    for value in sorted({t.strip() for t in _texts(params or {})}, key=len, reverse=True):
+        if _REPLACE_VERB.search(value) and value != name:
+            text = text.replace(value, " ")
+    words = "|".join(sorted((rf"{re.escape(w)}" for w in kind_words(kind)), key=len, reverse=True))
+    spaced = r"\s*".join(re.findall(r"[A-Z][a-z]+|[a-z]+", kind)) or re.escape(kind)
+    what = rf"(?:it|them|one|{words}|{spaced}s?|[\"'`]?{re.escape(name)})(?![\w-])"
+    return policy._asks((
+        re.compile(rf"(?i)(?P<verb>(?<![\w=:/-]){_REPLACE}\b){_THE}\s+{what}"),
+        # "overwrite if it exists"
+        re.compile(rf"(?i)(?P<verb>(?<![\w=:/-]){_REPLACE}\b)\s+(?:if|when|in\s+case)\s+(?:it|one)\b"),
+        re.compile(r"(?i)(?P<verb>\bkubectl\s+replace\b)"),
+        re.compile(rf"(?P<verb>替换|覆盖)(?:掉)?(?:已有的?|现有的?|原有的?|旧的?)?\s*(?:它|{re.escape(kind)}|{re.escape(name)})?"),
+    ), text, reported=True)
 
 
 # ---------------------------------------------------------------- base of this repository's request-level actions

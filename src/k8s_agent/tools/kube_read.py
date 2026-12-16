@@ -35,7 +35,8 @@ import json
 import re
 import time
 
-from . import discovery, operations
+from ..stepkit import cluster_message
+from . import discovery, operations, views
 from .client import (
     PodText,
     api_status,
@@ -263,18 +264,16 @@ async def _owners(kube, obj: dict, namespace: str | None) -> list:
     return chain
 
 
-def _event_time(event: dict) -> str:
-    series = event.get("series") if isinstance(event.get("series"), dict) else {}
-    return str(event.get("lastTimestamp") or series.get("lastObservedTime") or event.get("eventTime") or event.get("firstTimestamp")
-               or (event.get("metadata") or {}).get("creationTimestamp") or "")
-
-
 async def _events_of(kube, kind, obj: dict, text: PodText) -> dict:
     """The core events about the object, oldest first, the last MAX_DESCRIBE_EVENTS of them. A cluster-scoped
-    object's events are looked for in every namespace (a Node's land in default)."""
+    object's events are looked for in every namespace (a Node's land in default).
+
+    The kubelet's own events about its Node (disk pressure, a restart) carry no uid, or the node's name as one, so a
+    Node's are selected by name alone; the node controller's carry the real one."""
     meta = obj.get("metadata") or {}
     uid, name = meta.get("uid"), meta.get("name")
-    selector = ",".join(filter(None, [f"involvedObject.uid={uid}" if uid else None, f"involvedObject.name={name}", f"involvedObject.kind={kind.name}"]))
+    node = kind.name == "Node" and not kind.group
+    selector = ",".join(filter(None, [f"involvedObject.uid={uid}" if uid and not node else None, f"involvedObject.name={name}", f"involvedObject.kind={kind.name}"]))
     try:
         event_kind = await discovery.resolve(kube, "Event", "v1")
         items = await kube.list_clean(event_kind, meta.get("namespace") if kind.namespaced else None, None, selector, max_items=500)
@@ -287,19 +286,18 @@ async def _events_of(kube, kind, obj: dict, text: PodText) -> dict:
 
     def about(event: dict) -> bool:
         involved = event.get("involvedObject") if isinstance(event.get("involvedObject"), dict) else {}
-        if uid and involved.get("uid"):
+        if uid and involved.get("uid") and not (node and involved["uid"] == name):
             return involved["uid"] == uid
         return involved.get("name") == name and involved.get("kind") == kind.name
 
-    mine = sorted((e for e in items if isinstance(e, dict) and about(e)), key=_event_time)
+    mine = sorted((e for e in items if isinstance(e, dict) and about(e)), key=lambda e: str(views.event_time(e) or ""))
     rows = []
     for event in mine[-MAX_DESCRIBE_EVENTS:]:
-        series = event.get("series") if isinstance(event.get("series"), dict) else {}
         source = event.get("source") if isinstance(event.get("source"), dict) else {}
         rows.append({
-            "type": event.get("type"), "reason": event.get("reason"), "message": event.get("message"),
-            "count": event.get("count") or series.get("count") or 1,
-            "first": event.get("firstTimestamp") or event.get("eventTime"), "last": _event_time(event),
+            "type": event.get("type"), "reason": event.get("reason"), "message": cluster_message(event.get("message")),
+            "count": views.event_count(event),
+            "first": event.get("firstTimestamp") or event.get("eventTime"), "last": views.event_time(event),
             "from": event.get("reportingController") or source.get("component"),
             "field": (event.get("involvedObject") or {}).get("fieldPath"),
         })
@@ -474,12 +472,13 @@ def _as_text(value) -> str:
 
 
 def _rolled_out(kind_name: str, obj: dict) -> tuple[bool, str | None, dict]:
-    """(done, why it cannot finish, counts) as `kubectl rollout status` judges a workload."""
+    """(done, why it cannot finish, counts) as `kubectl rollout status` judges a workload. Until the controller has seen
+    the object as it is now (`observedGeneration`), its status is about the version before, a failed rollout included."""
     meta, spec, status = obj.get("metadata") or {}, obj.get("spec") or {}, obj.get("status") or {}
     seen = (status.get("observedGeneration") or 0) >= (meta.get("generation") or 0)
     strategy = ((spec.get("updateStrategy") or {}).get("type")) or "RollingUpdate"
     if kind_name == "Deployment":
-        for condition in status.get("conditions") or []:
+        for condition in (status.get("conditions") or []) if seen else []:
             if isinstance(condition, dict) and condition.get("type") == "Progressing" and condition.get("reason") == "ProgressDeadlineExceeded":
                 return False, "the rollout exceeded its progress deadline", {}
         want = spec.get("replicas", 1)
@@ -508,8 +507,13 @@ def _judge(condition: tuple, kind_name: str, obj: dict) -> tuple:
     if test == "delete":
         return False, None, "exists"
     if test == "condition":
-        for c in (obj.get("status") or {}).get("conditions") or []:
+        status, generation = obj.get("status") or {}, (obj.get("metadata") or {}).get("generation")
+        for c in status.get("conditions") or []:
             if isinstance(c, dict) and str(c.get("type", "")).lower() == condition[1].lower():
+                observed = c.get("observedGeneration") or status.get("observedGeneration")
+                if isinstance(observed, int) and isinstance(generation, int) and observed < generation:
+                    # Set for the object as it was before its last change, as kubectl wait judges it too.
+                    return False, None, f"{c.get('status')} (of generation {observed}; the object is at {generation})"
                 return str(c.get("status", "")).lower() == condition[2].lower(), None, c.get("status")
         return False, None, None
     if test == "jsonpath":

@@ -10,9 +10,9 @@ that costs), verified by its controller's counts and the values on its new pods 
 import math
 
 from ..stepkit import refusal
-from ..tools import capacity, governance, ownership, policy, quantities
+from ..tools import amounts, capacity, governance, ownership, policy, quantities
 from .base import DeploymentAction, Operation, with_uid
-from .rollout_restart import rollout_blocked, rollout_effects
+from .rollout_restart import not_ready_pods, rollout_blocked, rollout_effects, which_pods
 
 _FIELDS = (("requests", "cpu"), ("requests", "memory"), ("limits", "cpu"), ("limits", "memory"))
 
@@ -25,10 +25,13 @@ def _same_quantity(resource: str, have, want) -> bool:
 
 
 def surge_pods(dep: dict) -> int:
+    """How many pods a rollout of the workload runs beside the old ones (Recreate: how many it needs room for at once)."""
     if (dep.get("kind") or "Deployment") != "Deployment":
         # A StatefulSet replaces a pod in place of the old one and a DaemonSet one per node: no pod is added.
         return 0
-    replicas = max(dep["replicas"] or 0, 1)
+    replicas = dep["replicas"] or 0
+    if not replicas:
+        return 0
     surge = str(dep["strategy"].get("max_surge", "25%"))
     if dep["strategy"].get("type") == "Recreate":
         return replicas
@@ -73,13 +76,14 @@ class SetResources(DeploymentAction):
         pods = await ctx.tool("list_pods")(w["namespace"], w.get("label_selector") or w.get("selector") or None, True)
         own = [f"{p['namespace']}/{p['name']}" for p in pods if not p.get("deleting") and governance.owned_by(p, w.get("kind") or "Deployment", w["name"])]
         state["usage"] = await own_pod_usage(ctx, w["namespace"], own)
+        state["not_ready"] = await not_ready_pods(ctx, w)
         return state
 
     def target(self, action):
         return {"kind": _kind(action), "namespace": action.get("namespace"), "name": _name(action)}
 
     def plan(self, ctx, state, change, env):
-        return _plan_resources(ctx, state["workload"], change, env["nodes"], env["pods"], env["headroom"], state.get("usage"))
+        return _plan_resources(ctx, state["workload"], change, env["nodes"], env["pods"], env["headroom"], state.get("usage"), state.get("not_ready"))
 
     def operations(self, action):
         resources = {
@@ -218,10 +222,13 @@ _SIDE_WORDS = {"requests": ("request", "requests", "requested", "req"), "limits"
 _RESOURCE_WORDS = {"cpu": ("cpu", "cpus", "core", "cores", "millicore", "millicores", "vcpu", "vcpus"), "memory": ("memory", "mem", "ram")}
 
 
-def requested_values(ctx, change: dict) -> tuple[dict | None, dict | None]:
-    """`{(side, resource): units}` for every CPU/memory field the request states with a quoted value, or a
-    refusal. Shared by `set_resources` and `resize_pod`, so both accept exactly the same requests."""
+def requested_values(ctx, change: dict, current: dict | None) -> tuple[dict | None, dict | None]:
+    """`{(side, resource): amounts.Asked}` for every CPU/memory field the request states with a quoted value, or a
+    refusal. A change from the value now ("by 512Mi", "double") is worked out here from `current`, the container's
+    resources (a request left out is its limit). Shared by `set_resources` and `resize_pod`, so both accept exactly
+    the same requests."""
     requested_raw = change.get("resources") if isinstance(change.get("resources"), dict) else {}
+    now = {"requests": capacity.effective_requests(current), "limits": (current or {}).get("limits") or {}}
     requested: dict = {}
     quotes: dict = {}
     for side, resource in _FIELDS:
@@ -233,33 +240,53 @@ def requested_values(ctx, change: dict) -> tuple[dict | None, dict | None]:
             entry = {"value": str(entry), "quote": None}  # a bare value has no quote: refused below
         if not isinstance(entry, dict):
             return None, refusal(f"{resource} {side} was not given as a value; nothing was proposed.")
-        problem = quantities.memory_request_problem(entry.get("value")) if resource == "memory" else None
-        if problem:
-            return None, refusal(f"{resource} {side}: {problem}")
-        if not policy.quote_in_prompt(entry.get("quote"), ctx.prompt, entry.get("value"), resource):
+        value, quote = entry.get("value"), entry.get("quote")
+        if value is None and not quote:
+            continue
+        have = now[side].get(resource)
+        wanted, why = amounts.asked(
+            ctx.prompt, quote, value, quantities.to_units(resource, have) if have else None, resource, f"the {resource} {side[:-1]}"
+        )
+        if wanted is None or not wanted.relative:
+            problem = quantities.memory_request_problem(value) if resource == "memory" and value is not None else None
+            if problem:
+                return None, refusal(f"{resource} {side}: {problem}")
+        if wanted is None:
+            if why:
+                return None, refusal(f"{resource} {side}: {why} Nothing was proposed.")
+            if policy.quote_in_prompt(quote, ctx.prompt, value, resource):
+                return None, refusal(f"{resource} {side} value {value!r} is not a valid Kubernetes quantity.")
             return None, refusal(
                 f"{resource} {side} was not explicitly requested with a value; CPU and memory are changed only "
                 "when the request states the value for each field."
             )
-        try:
-            amount = quantities.to_units(resource, entry.get("value"))
-        except (ValueError, TypeError):
-            return None, refusal(f"{resource} {side} value {entry.get('value')!r} is not a valid Kubernetes quantity.")
-        if amount <= 0:
+        if wanted.units <= 0:
             return None, refusal(f"{resource} {side} must be greater than zero.")
-        requested[(side, resource)] = amount
-        quotes[(side, resource)] = entry.get("quote")
+        requested[(side, resource)] = wanted
+        quotes[(side, resource)] = quote
     if not requested:
         return None, refusal("No CPU or memory value was requested.")
     # Each value bound to its own field by the words it is quoted from: "memory limit to 1536Mi" never sets a request.
     for (side, resource), quote in quotes.items():
         other_side, other_resource = ("limits" if side == "requests" else "requests"), ("memory" if resource == "cpu" else "cpu")
-        same = requested.get((other_side, resource)) == requested[(side, resource)]
-        if not policy.quote_binds(quote, _SIDE_WORDS[side], _SIDE_WORDS[other_side], same):
+        wanted = requested[(side, resource)]
+        if not policy.quote_binds(quote, _SIDE_WORDS[side], _SIDE_WORDS[other_side], wanted.same_as(requested.get((other_side, resource)))):
             return None, refusal(f"{resource} {side}: the words it is quoted from ({quote!r}) set the {other_side[:-1]}, not the {side[:-1]}; nothing was proposed.")
-        if not policy.quote_binds(quote, _RESOURCE_WORDS[resource], _RESOURCE_WORDS[other_resource]):
+        # One factor for both ("double the CPU and memory limits") is each resource's own.
+        both = requested.get((side, other_resource))
+        if not policy.quote_binds(quote, _RESOURCE_WORDS[resource], _RESOURCE_WORDS[other_resource], bool(both and both.relative and wanted.relative and both.words == wanted.words)):
             return None, refusal(f"{resource} {side}: the words it is quoted from ({quote!r}) are about {other_resource}, not {resource}; nothing was proposed.")
     return requested, None
+
+
+def stated_values(requested: dict) -> tuple[dict, list[str]]:
+    """The proposal's `requested` (the value of each field; for one stated as a change from the value now, its words,
+    with the sums under `computed`) and the notes that say how each was read."""
+    shown = {f"{s}.{r}": a.words if a.relative else quantities.format_units(r, a.units) for (s, r), a in requested.items()}
+    sums = [f"{s}.{r}: {a.computed}" for (s, r), a in requested.items() if a.relative]
+    if sums:
+        shown["computed"] = "; ".join(sums)
+    return shown, list(dict.fromkeys(a.note for a in requested.values() if a.note))
 
 
 def request_over_limit(resource: str, current: dict, applied: dict) -> str | None:
@@ -384,7 +411,7 @@ async def own_pod_usage(ctx, namespace: str, pod_keys: list[str]) -> dict:
     return {"pods": pod_keys, **(await ctx.tool("get_pod_metrics")(namespace))}
 
 
-def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None):
+def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None, not_ready=None):
     # A paused Deployment, or a workload under OnDelete, would take the new template and replace no pod: ineffective.
     blocked = rollout_blocked(dep, "a CPU/memory change")
     if blocked:
@@ -393,9 +420,10 @@ def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None):
     name, refused = pick_container(change, containers)
     if refused:
         return None, refused
-    requested, refused = requested_values(ctx, change)
+    stated, refused = requested_values(ctx, change, containers[name]["resources"])
     if refused:
         return None, refused
+    requested = {field: asked.units for field, asked in stated.items()}
 
     wanted: dict = {}
     for (_side, resource), amount in requested.items():
@@ -435,12 +463,12 @@ def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None):
             return None, refusal(problem, clamped=clamped)
     risks = fit_risks + decrease_check(name, current, applied, usage)
     # Recreate stops every pod before the new ones start: the same `high` risk as a restart of it.
-    risks.extend(rollout_effects(dep)[0])
+    risks.extend(rollout_effects(dep, not_ready)[0])
 
     patch_resources: dict = {}
     for (side, resource), amount in applied.items():
         patch_resources.setdefault(side, {})[resource] = quantities.format_units(resource, amount)
-    requested_fmt = {f"{s}.{r}": quantities.format_units(r, a) for (s, r), a in requested.items()}
+    requested_fmt, notes = stated_values(stated)
     applied_fmt = {f"{s}.{r}": quantities.format_units(r, a) for (s, r), a in applied.items()}
     before = {f"{s}.{r}": current.get(s, {}).get(r) for (s, r) in applied}
     if all(before.get(k) and quantities.to_units(k.split(".")[1], before[k]) == applied[tuple(k.split("."))] for k in before):
@@ -456,12 +484,10 @@ def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None):
     }
     if kind != "Deployment":
         action.update(workload_kind=kind, workload=dep["name"])
-    new_requests = {r: patch_resources.get("requests", {}).get(r) for r in ("cpu", "memory") if patch_resources.get("requests", {}).get(r)}
-    raised = any(
-        applied[(s, r)] > quantities.to_units(r, current.get(s, {}).get(r)) if current.get(s, {}).get(r) else True
-        for (s, r) in applied
-        if s == "requests"
-    )
+    # What each pod reserves before and after: a raised limit raises it too where the container states no request.
+    reserved = capacity.effective_requests(current)
+    new_requests = capacity.effective_requests({side: {**(current.get(side) or {}), **patch_resources.get(side, {})} for side in ("requests", "limits")})
+    raised = any(quantities.to_units(r, v) > (quantities.to_units(r, reserved[r]) if r in reserved else 0) for r, v in new_requests.items())
     facts = {
         "before": before,
         "after": applied_fmt,
@@ -480,8 +506,9 @@ def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None):
         "high_replicas": False,
         "new_pods": _surge_pods(dep) if raised else 0,
         "rolls_pods": True,
-        "roll_message": f"Changing CPU/memory triggers a rolling restart of every pod of this {kind}.",
+        "roll_message": f"Changing CPU/memory triggers a rolling restart of {which_pods(dep)}.",
         "risks": risks,
+        "notes": notes,
         "per_pod_override": {"container": name, "requests": new_requests},
         "changed_object": {"kind": kind, "name": dep["name"], "labels": dep.get("labels") or {}, "annotations": dep.get("annotations") or {}},
         "rendered_changes": [

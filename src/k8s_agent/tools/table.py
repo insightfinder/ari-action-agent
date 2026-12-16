@@ -370,16 +370,52 @@ def _comparable(type_: str | None, value):
     return ("text", str(value).casefold())
 
 
+_FRACTION = re.compile(r"(\d+)/(\d+)")
+
+
+def fraction(cell) -> tuple[int, int] | None:
+    """A cell that counts part of a whole (`ready` "1/3") as both numbers."""
+    m = _FRACTION.fullmatch(cell.strip()) if isinstance(cell, str) else None
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _status_parts(cell) -> set[str]:
+    """What a status cell says: `NotReady,SchedulingDisabled` both, `Init:CrashLoopBackOff` the reason too."""
+    text = str(cell).casefold()
+    return {text, *text.split(","), text.removeprefix("init:")}
+
+
 def _matches(row: dict, f: dict, types: dict) -> bool:
+    """Whether the row meets the filter. `value_is_column`: its value is another column of the row. A `fraction` is true
+    when all of it is there, and compares with a number by its first one. A flag that is not set is false where the API
+    says so (`suspend`, `paused`, a condition not reported yet); a custom resource's own boolean column is then neither."""
     column, op, wanted = f["column"], f["op"], f.get("value")
     have = row.get(column)
+    part = fraction(have)
+    if isinstance(wanted, bool) and op in ("=", "!="):
+        if have in (None, "") and types.get(column) == "boolean" and _BY_COLUMN.get(column) != "boolean":
+            return op == "!="
+        is_true = part[0] >= part[1] if part else str(have).casefold() == "true"
+        return (is_true == wanted) == (op == "=")
+    if f.get("value_is_column"):
+        wanted_type, wanted = types.get(wanted), row.get(wanted)
+        whole = fraction(wanted)
+        wanted = whole[0] if whole else wanted
+        if have is None or wanted is None:
+            return False
+    else:
+        wanted_type = types.get(column)
+    if part and not isinstance(wanted, str):
+        have = part[0]
     if op in ("contains", "not_contains"):
         found = have is not None and str(wanted).casefold() in str(have).casefold()
         return found if op == "contains" else not found
-    a, b = _comparable(types.get(column), have), _comparable(types.get(column), wanted)
+    a, b = _comparable(types.get(column), have), _comparable(wanted_type, wanted)
     if op in ("=", "!="):
         if a is None or b is None:
             same = a is None and b is None
+        elif column == "status" and a[0] == b[0] == "text":
+            same = b[1] in _status_parts(have)
         elif a[0] != b[0]:
             same = str(have).casefold() == str(wanted).casefold()
         else:

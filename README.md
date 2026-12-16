@@ -172,10 +172,8 @@ function that sends only proposals the scenario's guard passed). Through a `kube
 proxy reaches the same cluster as `kubectl --context test`.
 `--allow-cluster-scope` adds the scenarios that touch a node or the agent's own
 switch ConfigMap. It checks that no canary (plain or base64) leaks into any
-artifact or reply. With key files in the environment (`E2E_JWT_PRIVATE_KEY_FILE`,
-`E2E_APPROVAL_PRIVATE_KEY_FILE`; `--make-keys DIR` writes throwaway Ed25519
-pairs) it signs every request and every approval as the agent's caller must
-(`docs/K8S_AGENT_INTERFACE.md` section 3); without them it sends the API key. Its settings
+artifact or reply. It authenticates with an API key, as every caller does
+(`docs/K8S_AGENT_INTERFACE.md` section 3). Its settings
 (`LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL`, `ARI_BASE_URL`, `ARI_API_KEY`)
 come from the environment or from a git-ignored `scripts/.env`. Its unit and workflow tests (`tests/test_k8s_*.py`) run
 against a fake API server and need no cluster.

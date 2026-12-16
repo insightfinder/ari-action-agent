@@ -11,6 +11,9 @@ loadbalancer, externalname), `create_ingress`, `create_cronjob`, `create_job` an
 - An object of the same name that exists already is refused, as `kubectl create` refuses it, unless the request
   asks to replace it: then the object is replaced whole (an update bound to the existing object's uid; `high`,
   not reversible).
+- What a request states and a generator has no field for (a container's env or limits, an annotation, session
+  affinity) is not dropped: the request goes the generic way, which can write it. So does one whose stated replicas,
+  port, selector or TLS the model did not read.
 - The exact object travels sealed (`request_level.RequestAction`); people see it through
   `operations.display`: a Secret's values as `[SET len<..]`, a `$secretRef` as the reference, read only when the
   approved change runs. A mask marker in a value is refused.
@@ -26,7 +29,7 @@ import json
 import re
 
 from ..tools import operations, policy
-from .planned import Refuse, default_namespace, stated
+from .planned import NotCovered, Refuse, default_namespace, stated, stated_word, writes_kind, written_beside
 from .request_level import RequestAction, asks_replace, stated_number, strings
 
 _RBAC_GROUP = "rbac.authorization.k8s.io"
@@ -49,6 +52,19 @@ def _replace_gate(words: str):
     """The request's words that ask to replace an object of `words` as a whole ("replace the ConfigMap app-config with
     ..."): the kind right after the verb, so "replace the image of deployment x" is not one."""
     return (re.compile(rf"(?i)(?P<verb>\b(?:replace|recreate|overwrite)\b){_ARTICLES}\s+(?:{words})\b"),)
+
+
+# What a pod template can state and the workload generators have no field for (kubectl's have none either): the generic
+# path writes the object. Not inside a hyphenated name ("memory-cache").
+_POD_FIELDS = (
+    r"env|environment\s+var(?:iable)?s?|limits?|requests?|cpu|memory|mem|volumes?|mount(?:s|ed|ing)?|(?:liveness|readiness|startup|health)\s+(?:probes?|checks?)|probes?|"
+    r"labels?|labell?ed|annotations?|annotated|service\s*accounts?|tolerat(?:es?|ions?)|node\s*selectors?|affinity|strategy|secrets?|config\s*maps?|"
+    r"pull\s+secrets?|privileged|security\s+context|sidecars?|init\s+containers?|run\s+as"
+)
+
+
+def _beyond(words: str) -> re.Pattern:
+    return re.compile(rf"(?i)(?<![\w./-])(?:{words})(?![\w/-])")
 
 
 def _account_in_words(prompt: str, account: str, namespace: str | None) -> bool:
@@ -120,6 +136,8 @@ class Generator(RequestAction):
     gate_next_not: str | None = None
     # A Secret's values or a credential: the proposal's `touches_secrets`.
     touches_secrets = False
+    # kubectl's own label on what it creates (`app=<name>`), for the kinds it sets it on.
+    labelled = False
     common_fields = '"name": "<the object name as written>", "namespace": "<as written, or null>", '
 
     def accepts(self, prompt):
@@ -140,7 +158,7 @@ class Generator(RequestAction):
         return {"risks": [], "notes": []}
 
     def _manifest(self, name: str, namespace: str | None, **rest) -> dict:
-        meta = {"name": name, **({"namespace": namespace} if namespace else {})}
+        meta = {"name": name, **({"namespace": namespace} if namespace else {}), **({"labels": {"app": name}} if self.labelled else {})}
         return {"apiVersion": self.api_version, "kind": self.kind, "metadata": meta, **rest}
 
     async def plan_request(self, ctx, target, params):
@@ -163,7 +181,7 @@ class Generator(RequestAction):
         op, replace = self.operation(body, name, namespace, exists)
         if op is None:
             raise Refuse(replace)
-        if replace and not asks_replace(prompt):
+        if replace and not asks_replace(prompt, self.kind, name, p):
             raise Refuse(f"{self.kind} {name} already exists{where}, and create does not change an existing object (as kubectl create refuses it). "
                          "Nothing was proposed. Ask to replace it to have it replaced whole.")
         extra = await self.analyse(ctx, body, namespace)
@@ -446,7 +464,21 @@ class CreateQuota(Generator):
     kind_words = r"quotas?|resourcequotas?|resource\s+quotas?"
     example = "quota team-a --hard=pods=10,requests.cpu=4 -n team-a"
     prompt_line = "create a ResourceQuota (kubectl create quota) with the hard limits written in the request."
-    fields = '"hard": [{"resource": "<as written, e.g. pods, requests.cpu>", "value": "<as written>"}]'
+    fields = '"hard": [{"resource": "<the quota\'s resource name, e.g. pods, cpu, requests.cpu (\\"cpu requests\\"), limits.memory (\\"memory limits\\")>", "value": "<as written>"}]'
+
+    @staticmethod
+    def _names(resource: str) -> tuple[str, ...]:
+        """How a request may write a quota's resource: its name, its singular or plural, and "cpu requests" for
+        requests.cpu. A bare "cpu" is the resource cpu only."""
+        part, dot, what = resource.partition(".")
+        if dot and part in ("requests", "limits"):
+            return (resource, f"{what} {part}", f"{what} {part[:-1]}", f"{part} {what}", f"{part[:-1]} {what}")
+        return (resource, resource[:-1] if resource.endswith("s") else f"{resource}s", *(("pvc", "pvcs") if resource == "persistentvolumeclaims" else ()))
+
+    def _beside(self, prompt: str, resource: str, value: str) -> bool:
+        if resource in ("cpu", "memory") and re.search(rf"(?i)(?<![\w.]){re.escape(value)}\s+{resource}\s+(?:limits?|requests?)\b", prompt):
+            return False  # "4 cpu limits" is limits.cpu
+        return policy.labelled(prompt, self._names(resource), value, number_first=True)
 
     async def build(self, ctx, p, prompt, name, namespace):
         hard = {}
@@ -454,10 +486,10 @@ class CreateQuota(Generator):
             if not isinstance(entry, dict):
                 continue
             resource, value = str(entry.get("resource") or ""), str(entry.get("value") or "")
-            if _unstated([resource, value], prompt):
+            if not resource or _unstated([value], prompt) or not any(stated_word(prompt, word) for word in self._names(resource)):
                 raise Refuse(f"The limit {resource}={value} is not written in the request as it is. Nothing was proposed.")
-            # "configmaps=500", "configmaps: 500", or in words "500 configmaps".
-            if not policy.labelled(prompt, (resource,), value, number_first=True):
+            # "configmaps=500", "configmaps: 500", or in words "500 configmaps", "4 CPUs", "cpu requests to 4".
+            if not self._beside(prompt, resource, value):
                 raise Refuse(f"The value {value} is not written beside {resource} in the request ({resource}={value}). Nothing was proposed.")
             hard[resource] = value
         if not hard:
@@ -555,6 +587,8 @@ class CreateDeployment(Generator):
     api_version = "apps/v1"
     kind_words = r"deployments?|deploy"
     example = "deployment web --image=nginx:1.27 --replicas=2 -n shop"
+    labelled = True
+    beyond = _beyond(_POD_FIELDS)
     prompt_line = "create a Deployment (kubectl create deployment) from images, replicas, a port and a command written in the request."
     fields = '"image": ["<full image reference as written>"], "replicas": <int or null>, "port": <int or null>, "command": ["<each word as written>"]'
 
@@ -571,6 +605,10 @@ class CreateDeployment(Generator):
             port = None
         if replicas is None or (p.get("port") is not None and port is None):
             raise Refuse("The replicas or the port is not written in the request. Nothing was proposed.")
+        if p.get("replicas") is None and re.search(r"(?i)(?<![\w.-])\d+\s+replicas?\b|\breplicas?\s*(?:[=:]|\bto\b|\bof\b)?\s*\d", prompt):
+            raise NotCovered("a replica count that was not read")
+        if p.get("port") is None and re.search(r"(?i)\bports?\s*(?:[=:]|\bto\b)?\s*\d", prompt):
+            raise NotCovered("a port that was not read")
         containers = [{"name": _container_name(image), "image": image} for image in images]
         if command:
             containers[0]["command"] = command
@@ -587,14 +625,20 @@ class CreateService(Generator):
     kind_words = r"services?|svc"
     gate_next_not = r"\s+accounts?\b"
     example = "service clusterip web --tcp=80:8080 -n shop"
-    prompt_line = "create a Service (kubectl create service clusterip / nodeport / loadbalancer / externalname) selecting pods labelled app=<name>."
-    fields = ('"service_type": "clusterip" | "nodeport" | "loadbalancer" | "externalname", "tcp": ["<port:targetPort as written>"], '
+    prompt_line = "create a Service (kubectl create service clusterip / nodeport / loadbalancer / externalname) selecting pods labelled app=<name>, or by the labels the request gives."
+    labelled = True
+    beyond = re.compile(
+        r"(?i)\bsession\s*affinity\b|\bsticky\b|\b(?:external|internal)\s*traffic\s*policy\b|\bsource\s*ranges?\b|\bexternal\s*ips?\b|\bannotat(?:ed|ions?)\b"
+        r"|(?<![\w-])(?:udp|sctp)(?![\w-])|\bload\s*balancer\s*ip\b"
+    )
+    fields = ('"selector": "<the labels of the pods it selects as k=v[,k2=v2], only when the request gives them, or null>", '
+              '"service_type": "clusterip" | "nodeport" | "loadbalancer" | "externalname", "tcp": ["<port:targetPort as written>"], '
               '"node_port": <int or null>, "external_name": "<as written or null>", "headless": <true only when the request asks for clusterip None>')
     _TYPES = {"clusterip": "ClusterIP", "nodeport": "NodePort", "loadbalancer": "LoadBalancer", "externalname": "ExternalName"}
 
     async def build(self, ctx, p, prompt, name, namespace):
         kind = str(p.get("service_type") or "").lower()
-        if kind not in self._TYPES or not re.search(rf"(?i)\b{kind}\b|\b{self._TYPES.get(kind, '-')}\b", prompt):
+        if kind not in self._TYPES or not writes_kind(prompt, self._TYPES[kind]):
             raise Refuse("The Service type is not written in the request as clusterip, nodeport, loadbalancer or externalname. Nothing was proposed.")
         spec: dict = {"type": self._TYPES[kind]}
         if kind == "externalname":
@@ -619,22 +663,45 @@ class CreateService(Generator):
             raise Refuse(f"The node port {node_port} is not written beside the node port in the request (--node-port={node_port}). Nothing was proposed.")
         if node_port:
             ports[0]["nodePort"] = node_port
+        elif re.search(r"(?i)\bnode[\s-]?port\s*(?:[=:]|\bis\b|\bof\b|\bto\b)?\s*\d", prompt):
+            raise NotCovered("a node port that was not read")
+        if not headless and re.search(r"(?i)(?<![\w-])headless(?![\w-])", prompt):
+            raise NotCovered("a headless Service that was not read as one")
         if ports:
             spec["ports"] = ports
         if kind != "externalname":
-            spec["selector"] = {"app": name}
+            spec["selector"] = self._selector(str(p.get("selector") or "").strip(), prompt, name)
         if headless:
             spec["clusterIP"] = "None"
         return self._manifest(name, namespace, spec=spec)
 
+    @staticmethod
+    def _selector(asked: str, prompt: str, name: str) -> dict:
+        """The labels the request gives, each value written beside its key; `app=<name>`, as kubectl writes it, when it gives
+        none. A request that says which pods or which workload in a way that was not read goes the generic way."""
+        if not asked:
+            if re.search(r"(?i)\bselect(?:s|or|ors|ing)?\b|(?<![\w-])labell?(?:s|ed)?(?![\w-])"
+                         r"|\b(?:for|in\s+front\s+of|of|exposing)\s+(?:the\s+)?(?:[\w.-]+\s+)?(?:deployment|deploy|statefulset|daemonset|replicaset|pods?)\b", prompt):
+                raise NotCovered("which pods the Service selects")
+            return {"app": name}
+        labels = _labels(asked)
+        if not labels or not all(written_beside(prompt, k, v, "label") for k, v in labels.items()):
+            raise Refuse(f"The selector {asked} is not written in the request as labels (key=value). Nothing was proposed.")
+        return labels
+
     async def analyse(self, ctx, body, namespace):
         kind, risks = body["spec"]["type"], []
+        chosen = ",".join(f"{k}={v}" for k, v in (body["spec"].get("selector") or {}).items())
         if kind == "LoadBalancer":
-            risks.append({"level": "high", "message": "A LoadBalancer gets an address reachable from outside the cluster (often the internet) for the pods labelled app=" + body["metadata"]["name"] + "."})
+            risks.append({"level": "high", "message": f"A LoadBalancer gets an address reachable from outside the cluster (often the internet) for the pods labelled {chosen}."})
         elif kind == "NodePort":
-            risks.append({"level": "high", "message": "A NodePort opens the port on every node of the cluster for the pods labelled app=" + body["metadata"]["name"] + "."})
-        notes = [] if kind == "ExternalName" else [f"It selects the pods labelled app={body['metadata']['name']}, as kubectl create service does."]
+            risks.append({"level": "high", "message": f"A NodePort opens the port on every node of the cluster for the pods labelled {chosen}."})
+        by_name = chosen == f"app={body['metadata']['name']}"
+        notes = [] if kind == "ExternalName" else [f"It selects the pods labelled {chosen}" + (", as kubectl create service does." if by_name else ".")]
         return {"risks": risks, "notes": notes}
+
+
+_TLS_WORDS = re.compile(r"(?i)(?<![\w-])(?:tls|https|ssl|certificates?|certs?)(?![\w-])")
 
 
 class CreateIngress(Generator):
@@ -647,7 +714,8 @@ class CreateIngress(Generator):
     fields = ('"ingress_class": "<as written or null>", "rules": ["<each rule exactly as written in kubectl form host/path=service:port, '
               'only when the request writes it so>"], "routes": [{"host": "<as written or null>", "path": "<as written, or null for every '
               'path>", "service": "<service name as written>", "port": "<port number or name as written>"}] (a rule the request says in '
-              'words), "default_backend": "<service:port as written or null>"')
+              'words), "default_backend": "<service:port as written or null>", "tls_secret": "<the Secret with the TLS certificate for its hosts, as written, or null>"')
+    beyond = re.compile(r"(?i)\bannotat(?:ed|ions?)\b|\bcert-?\s?manager\b|\b(?:cluster[\s-]?)?issuer\b|\brewrit(?:e|ing)\b|\bredirect(?:s|ed|ing)?\b")
 
     @staticmethod
     def _backend(text: str) -> dict | None:
@@ -738,6 +806,16 @@ class CreateIngress(Generator):
             spec["ingressClassName"] = ingress_class
         if rules:
             spec["rules"] = rules
+        secret = str(p.get("tls_secret") or "").strip()
+        if secret:
+            if not stated(prompt, secret) or not _TLS_WORDS.search(prompt):
+                raise Refuse("The TLS Secret is not written in the request as it is. Nothing was proposed.")
+            covered = {h for hosts in tls.values() for h in hosts}
+            hosts = list(dict.fromkeys(r["host"] for r in rules if r.get("host") and r["host"] not in covered))
+            if hosts or secret not in tls:
+                tls.setdefault(secret, []).extend(hosts)
+        elif not tls and _TLS_WORDS.search(prompt):
+            raise NotCovered("TLS that was not read")
         if tls:
             spec["tls"] = [{"hosts": [h for h in hosts if h], **({"secretName": secret} if secret else {})} for secret, hosts in tls.items()]
         return self._manifest(name, namespace, spec=spec)
@@ -753,6 +831,7 @@ class CreateCronJob(Generator):
     api_version = "batch/v1"
     kind_words = r"cronjobs?|cron\s*jobs?|cj"
     example = "cronjob report --image=busybox:1.36 --schedule=\"0 2 * * *\" -n shop -- date"
+    beyond = _beyond(_POD_FIELDS + r"|time\s*zone|concurren(?:cy|t)|suspend(?:ed)?|history|deadline|back\s*off|parallelism|completions|ttl")
     prompt_line = "create a CronJob (kubectl create cronjob) from an image, a schedule and a command written in the request."
     fields = '"image": ["<full image reference as written>"], "schedule": "<cron schedule exactly as written>", "command": ["<each word as written>"], "restart": "OnFailure" | "Never" | null'
 
@@ -778,6 +857,7 @@ class CreateJob(Generator):
     # A created Job runs its command at once; deleting the Job does not undo what it did.
     reversible = False
     example = "job once --image=busybox:1.36 -n shop -- date"
+    beyond = _beyond(_POD_FIELDS + r"|deadline|back\s*off|parallelism|completions|ttl|suspend(?:ed)?")
     prompt_line = "create a Job (kubectl create job) from an image and a command written in the request (not a run of a CronJob)."
     fields = '"image": ["<full image reference as written>"], "command": ["<each word as written>"]'
 

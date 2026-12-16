@@ -1,6 +1,6 @@
 """`set_selector`: replace a Service's selector (`kubectl set selector`).
 
-Every `key=value` comes from the request as written, and the new selector is exactly those pairs (keys the old
+Every pair comes from the request, the value beside its key ("app=web", "app: web", "label app with value web"), and the new selector is exactly those pairs (keys the old
 selector had and the request does not name are removed, as kubectl does). A Deployment's, StatefulSet's, DaemonSet's
 or Job's selector cannot be changed after it is created, so only a Service is offered.
 
@@ -13,11 +13,11 @@ import re
 
 from ..tools import policy
 from . import planned
-from .planned import PlannedAction, Refuse, meta, selects, stated
+from .planned import PlannedAction, Refuse, meta, selects
 
 _SELECTOR_WORDS = (
     re.compile(
-        r"(?i)(?P<verb>\bkubectl\s+set\s+selector\b|\b(?:set|change|update|replace|point)\s+(?:the\s+|its\s+)?(?:service(?:'s)?\s+)?selector\b)"
+        r"(?i)(?P<verb>\bkubectl\s+set\s+selector\b|\b(?:set|change|update|replace|point)\s+(?:the\s+|its\s+)?(?:service(?:'s)?\s+)?(?:label\s+)?selector\b)"
     ),
     re.compile(r"(?P<verb>(?:设置|修改|更换)(?:服务的?)?选择器)"),
 )
@@ -52,7 +52,7 @@ class SetSelector(PlannedAction):
             key, value = (pair or {}).get("key"), (pair or {}).get("value")
             if not planned.qualified_key(key) or not isinstance(value, str) or not planned.label_value(value):
                 raise Refuse(f"{key}={value} is not a valid selector pair.")
-            if not stated(prompt, f"{key}={value}"):
+            if not planned.written_beside(prompt, key, value, "label"):
                 raise Refuse(f"The request does not state the selector pair {key}={value} as written.")
             new[key] = value
         old = dict(spec.get("selector") or {})

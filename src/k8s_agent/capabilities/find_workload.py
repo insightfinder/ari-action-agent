@@ -35,7 +35,7 @@ import re
 from common.capabilities_base import StepContext
 from common.llm_json import extract
 
-from ..stepkit import finish, options, scrubbed_errors
+from ..stepkit import finish, options, request_only, request_text, scrubbed_errors, whole_text
 from ..tools import policy
 
 _SENTINEL = "RESOLUTION_JSON:"
@@ -450,6 +450,7 @@ async def _flux_resolution(ctx: StepContext, default_ns: str | None) -> dict | N
 
 @scrubbed_errors
 async def run(ctx: StepContext) -> dict:
+    ctx = request_only(ctx)
     default_ns = ctx.params.get("namespace") or options(ctx).get("namespace")
     pvc = await _pvc_resolution(ctx, default_ns)
     if pvc is not None:
@@ -473,6 +474,24 @@ async def run(ctx: StepContext) -> dict:
     if len(named) > 1:
         named = [h for h in named if not _only_as_namespace(ctx.prompt, h["name"], namespaces)] or named
     hits = _prefer_namespace(named or pods, ctx.prompt, default_ns)
+    if len(hits) > 1 and not _stated_namespaces(ctx.prompt, namespaces):
+        # The request gives the name and no namespace, and several namespaces have it: the one namespace the
+        # background names is where a read looks. A change is refused with the candidates (`propose_change`): the
+        # request itself does not single one out.
+        around = _stated_namespaces(getattr(ctx, "background", ""), namespaces)
+        there = [h for h in hits if h["namespace"] in around]
+        if len(around & namespaces) == 1 and len(there) == 1:
+            return finish(
+                {
+                    "resolution": _resolution(there[0]),
+                    "candidates": [_label(h) for h in hits][:20],
+                    "reasoning": "several workloads have the name in the request; the background sent with it names this one's namespace",
+                    "named_by": "model",
+                    "quote_fits": [_label(h) for h in hits][:20],
+                    "unique_in_request": False,
+                    "namespace_named": False,
+                }
+            )
     # One workload named verbatim settles it without the model, unless the prompt uses that name for a
     # namespace: "the pods in the cert-manager namespace" is not about the cert-manager Deployment alone.
     if len(hits) == 1 and not (hits[0]["name"] in namespaces and _names_namespace(ctx.prompt, hits[0]["name"])):
@@ -492,9 +511,9 @@ async def run(ctx: StepContext) -> dict:
     # node match.
     nodes_read = asyncio.ensure_future(ctx.tool("list_nodes")())
 
-    shortlist = hits or _shortlist(ctx.prompt, workloads, default_ns)
+    shortlist = hits or _shortlist(whole_text(ctx), workloads, default_ns)
     user_prompt = (
-        f"Request:\n{ctx.prompt}\n\n"
+        f"{request_text(ctx)}"
         f"Default namespace (if the request names none): {default_ns or 'none'}\n"
         f"Namespaces that have workloads: {json.dumps(sorted(namespaces))}\n"
         "Candidate workloads (namespace/name; a StatefulSet, DaemonSet or CronJob has its kind in parentheses): "

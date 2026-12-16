@@ -23,6 +23,9 @@ _TARGET_PORT_WORDS = ("target-port", "targetport", "target port", "targetPort", 
 _EXPOSE_WORDS = (
     re.compile(
         r"(?i)(?P<verb>\bkubectl\s+expose\b|\bexpose\b|\b(?:create|add|make)\s+(?:an?\s+|the\s+)?(?:new\s+)?service\s+(?:for|in\s+front\s+of|that\s+exposes)\b"
+        # "create a ClusterIP service on port 80 for deployment web", "add a service named web-svc in front of the web deployment"
+        rf"|\b(?:create|add|make)\s+(?:an?\s+|the\s+)?(?:new\s+)?(?:(?:cluster\s*ip|node\s*port|load\s*balancer|internal|external)\s+)?service\b(?!\s+accounts?\b)"
+        rf"(?={policy._IN}{{0,160}}\b(?:for|in\s+front\s+of|that\s+exposes|exposing|to\s+expose)\s+(?:the\s+)?(?:[\w.-]+\s+)?(?:deployment|deploy|statefulset|sts|daemonset|ds|replicaset|rs|pods?)\b)"
         # "make deployment web reachable inside the cluster as the service web-svc"
         r"|\bmake\b(?=[^\n]{0,80}\breachable\b[^\n]{0,60}\b(?:as|through|via)\s+(?:an?\s+|the\s+)?service\b))"
     ),
@@ -52,6 +55,11 @@ class Expose(PlannedAction):
         '"service_type": "ClusterIP" | "NodePort" | "LoadBalancer" | null, '
     )
     not_asked = "The request does not ask to expose {kind} {name}."
+    # What a Service can state and this action has no field for: the generic path writes it.
+    beyond = re.compile(
+        r"(?i)\bnode[\s-]?port\s*(?:[=:]|\bis\b|\bof\b|\bto\b)?\s*\d|\bheadless\b|\bsession\s*affinity\b|\bsticky\b|\b(?:external|internal)\s*traffic\s*policy\b"
+        r"|\bsource\s*ranges?\b|\bexternal\s*ips?\b|\b(?:load\s*balancer|cluster)\s*ip\s+(?:address\s+)?\d|\bannotat(?:ed|ions?)\b|\bselect(?:s|or|ing)\b"
+    )
 
     def accepts(self, prompt: str) -> bool:
         return policy._asks(_EXPOSE_WORDS, prompt, reported=True)
@@ -102,6 +110,9 @@ class Expose(PlannedAction):
                     raise Refuse(f"The request gives {target_port} as the Service's port, not the target port.")
                 entry["targetPort"] = number if number is not None else str(target_port)
             ports.append(entry)
+        unread = [p for p in ("UDP", "SCTP") if stated_word(prompt, p) and p not in [e["protocol"] for e in ports]]
+        if unread and ports:
+            raise Refuse(f"The request writes the protocol {', '.join(unread)}, which none of the ports read from it has. State each port with its protocol (53/UDP).")
         if not ports and kind == "Service":
             ports = [{k: v for k, v in p.items() if k in ("name", "port", "targetPort", "protocol")} for p in (obj.get("spec") or {}).get("ports") or []]
         if not ports:
@@ -122,8 +133,11 @@ class Expose(PlannedAction):
             raise Refuse(f"{service_type!r} is not a Service type ({', '.join(TYPES)}).")
         # ClusterIP is what an unstated type is anyway ("reachable inside the cluster"); a type that reaches outside the
         # cluster must be written.
-        if service_type != "ClusterIP" and not stated_word(prompt, service_type):
+        if service_type != "ClusterIP" and not planned.writes_kind(prompt, service_type):
             raise Refuse(f"The request does not ask for a {service_type} Service as written.")
+        written = [t for t in ("NodePort", "LoadBalancer") if planned.writes_kind(prompt, t)]
+        if service_type == "ClusterIP" and written and not planned.writes_kind(prompt, "ClusterIP"):
+            raise Refuse(f"The request writes the Service type {', '.join(written)}, which was not read from it. State the type, e.g. \"expose ... as a {written[0]} service\".")
         if await planned.read(ctx, "Service", namespace, service) is not None:
             raise Refuse(f"A Service named {service} already exists in namespace {namespace}.")
 

@@ -6,7 +6,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from a2a.server.tasks import InMemoryTaskStore  # noqa: E402
-from a2a.types import Task  # noqa: E402
+from a2a.types import Artifact, ListTasksRequest, Message, Task, TaskState  # noqa: E402
 
 from common.a2a_server.task_store import FileTaskStore, build_task_store  # noqa: E402
 
@@ -84,6 +84,112 @@ async def test_a_corrupt_file_is_ignored_rather_than_raising(tmp_path):
         path.write_bytes(b"not a protobuf at all")
 
     assert await FileTaskStore(str(tmp_path)).get("t-4", ctx) is None
+
+
+def _finished(task_id: str, second: int, state=TaskState.TASK_STATE_COMPLETED) -> Task:
+    task = _task(task_id)
+    task.status.state = state
+    task.status.timestamp.FromSeconds(second)
+    task.artifacts.append(Artifact(artifact_id="a", name="resources"))
+    task.history.append(Message(message_id="m"))
+    return task
+
+
+def _disk_full(*args, **kwargs):
+    raise OSError(28, "No space left on device")
+
+
+def _held_in_memory(store) -> int:
+    """Tasks reachable from the store itself, wherever it might keep them."""
+    import gc
+
+    seen, queue, found = set(), [store.__dict__], 0
+    while queue:
+        item = queue.pop()
+        if id(item) in seen or isinstance(item, type):
+            continue
+        seen.add(id(item))
+        found += isinstance(item, Task)
+        queue.extend(r for r in gc.get_referents(item) if not callable(r) and type(r).__name__ != "module")
+    return found
+
+
+@pytest.mark.asyncio
+async def test_tasks_leave_memory_once_they_are_on_disk_and_listing_does_not_bring_them_back(tmp_path):
+    ctx = _Ctx()
+    store = FileTaskStore(str(tmp_path))
+    for i in range(30):
+        await store.save(_finished(f"t-{i}", i), ctx)
+    assert _held_in_memory(store) == 0
+
+    page = await store.list(ListTasksRequest(), ctx)
+
+    assert page.total_size == 30 and _held_in_memory(store) == 0
+    assert (await store.get("t-7", ctx)).artifacts[0].name == "resources"
+
+
+@pytest.mark.asyncio
+async def test_listing_filters_orders_and_pages_and_returns_whole_tasks(tmp_path):
+    ctx = _Ctx()
+    store = FileTaskStore(str(tmp_path))
+    for i in range(5):
+        await store.save(_finished(f"t-{i}", i), ctx)
+    await store.save(_finished("failed", 9, TaskState.TASK_STATE_FAILED), ctx)
+    await store.save(_finished("somebody else's", 9), _Ctx("bob"))
+
+    first = await store.list(ListTasksRequest(status=TaskState.TASK_STATE_COMPLETED, page_size=2), ctx)
+    second = await store.list(ListTasksRequest(status=TaskState.TASK_STATE_COMPLETED, page_size=2, page_token=first.next_page_token), ctx)
+
+    assert [t.id for t in first.tasks] == ["t-4", "t-3"] and [t.id for t in second.tasks] == ["t-2", "t-1"]
+    assert first.total_size == 5
+    assert all(len(t.artifacts) == 1 and len(t.history) == 1 for t in first.tasks)
+    assert (await store.list(ListTasksRequest(context_id="ctx-failed"), ctx)).tasks[0].id == "failed"
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_could_not_be_written_is_kept_until_it_can_be(tmp_path, monkeypatch):
+    ctx = _Ctx()
+    store = FileTaskStore(str(tmp_path))
+    await store.save(_finished("t-1", 1, TaskState.TASK_STATE_WORKING), ctx)
+    assert store.on_disk("t-1", ctx)
+
+    with monkeypatch.context() as full:
+        full.setattr(store, "_write", _disk_full)
+        await store.save(_finished("t-1", 2), ctx)
+
+    # The process answers with the latest state and knows that the next process would not.
+    assert (await store.get("t-1", ctx)).status.state == TaskState.TASK_STATE_COMPLETED and not store.on_disk("t-1", ctx)
+    assert (await store.list(ListTasksRequest(), ctx)).tasks[0].status.state == TaskState.TASK_STATE_COMPLETED
+    assert (await FileTaskStore(str(tmp_path)).get("t-1", ctx)).status.state == TaskState.TASK_STATE_WORKING
+
+    await store.save(_finished("t-1", 3), ctx)
+
+    assert store.on_disk("t-1", ctx) and _held_in_memory(store) == 0
+    assert not store.on_disk("never-saved", ctx)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", ["CANCELED", "COMPLETED", "FAILED", "REJECTED"])
+async def test_a_task_that_has_ended_keeps_its_state_whoever_writes_next(tmp_path, ended):
+    ctx = _Ctx()
+    state = TaskState.Value(f"TASK_STATE_{ended}")
+    store = FileTaskStore(str(tmp_path))
+    await store.save(_finished("t-1", 1, TaskState.TASK_STATE_WORKING), ctx)
+    await store.save(_finished("t-1", 2, state), ctx)
+
+    for late in ("WORKING", "INPUT_REQUIRED", "COMPLETED", "CANCELED"):
+        await store.save(_finished("t-1", 3, TaskState.Value(f"TASK_STATE_{late}")), ctx)
+
+    assert (await store.get("t-1", ctx)).status.state == state
+
+
+@pytest.mark.asyncio
+async def test_a_paused_task_still_moves_on(tmp_path):
+    ctx = _Ctx()
+    store = FileTaskStore(str(tmp_path))
+    for state in ("WORKING", "INPUT_REQUIRED", "WORKING", "COMPLETED"):
+        await store.save(_finished("t-1", 1, TaskState.Value(f"TASK_STATE_{state}")), ctx)
+        assert (await store.get("t-1", ctx)).status.state == TaskState.Value(f"TASK_STATE_{state}")
 
 
 def test_an_unset_root_keeps_the_in_memory_store():

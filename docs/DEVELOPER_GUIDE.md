@@ -344,9 +344,9 @@ prompt. See `docs/design.md` §7 for how that's implemented.
 
 **Multi-turn conversations**: send follow-up messages with the same
 `context_id` (and, to continue the same task rather than start a new one,
-the same `task_id`) — this agent has no database, but the SDK's in-memory
-task store gives you history within that task's lifetime. Don't rely on
-this surviving a restart of the agent process.
+the same `task_id`) — the task store gives you history within that task's
+lifetime. It survives a restart of the agent process only when
+`TASK_STORE_ROOT` is set.
 
 ## 6. Cancelling a task
 
@@ -354,8 +354,9 @@ this surviving a restart of the agent process.
 POST /tasks/{id}:cancel
 ```
 
-Cancels the underlying Temporal workflow and marks the task
-`TASK_STATE_CANCELED`.
+Cancels the underlying Temporal workflow, also after a restart of the API,
+and marks the task `TASK_STATE_CANCELED`. If Temporal cannot be reached the
+call fails and the task is unchanged: cancel again.
 
 ## 7. Errors
 
@@ -628,9 +629,10 @@ the API restarts. With several replicas a client gets
 progress ends. The failure table holds at most 50,000 addresses; past that
 the oldest entries are dropped. A confirmation's single use is recorded on
 the task, which closes that gap for a
-single API replica (what the charts run) and across its restarts; several
-replicas would each keep their own copy of a task in memory, so run one, or
-give them a task store they all read through before relying on it.
+single API replica (what the charts run) and, with `TASK_STORE_ROOT`, across
+its restarts. Several replicas on one volume share the task files but not the
+per-process claim, so two confirmations arriving at the same moment could both
+run: run one.
 
 **Behind an ingress, set `AGENT_TRUSTED_PROXY_CIDRS` before turning the
 lockout on.** Without it every caller is seen at the proxy's address, and one
@@ -663,11 +665,11 @@ same moment: the first counts, the second is refused as already confirmed. If th
 `TASK_STATE_FAILED` and a fresh proposal is needed: that confirmation was
 valid, and it is spent.
 
-A confirmation that arrives **while the task is already running** (a repeat
-sent to another API process, or after a restart) is a duplicate: nothing is
-started, the task is not failed, and the answer is the task as it is, so the
-result of the run in flight is still published on it (audit outcome
-`duplicate_confirmation`). The exception is a confirmation recorded as used
+A message that arrives **while the task is already running** (sent to another
+API process, or after a restart) starts nothing: the task is not failed, and
+the answer is the task as it is, so the result of the run in flight is still
+published on it (audit outcome `duplicate_confirmation` for a confirmation,
+`task_running` for any other message). The exception is a confirmation recorded as used
 whose run was never started (the API stopped between writing the record and
 starting the workflow): when the record is more than 60 s old and the latest
 run of the task's workflow is still the one that made the proposal, the repeat
@@ -677,7 +679,7 @@ Ask again ..." (audit outcome `confirmation_not_started`). The task
 reconciler makes the same check for every unfinished task when the API
 starts.
 
-A message with no data part is answered with an invalid-params error (HTTP
+A message with no data part, or whose data part is not a JSON object, is answered with an invalid-params error (HTTP
 400 on REST, `-32602` on JSON-RPC) and touches no task.
 
 ### The writes switch
@@ -695,14 +697,16 @@ already confirmed is not stopped by it.
 ### The audit log
 
 With `AGENT_AUDIT_LOG=true` the API writes structured `a2a_audit` events
-(structlog, like the rest of its logs). Two per message: one when the request
-is authenticated, one when the executor has read it and decided.
+(structlog, like the rest of its logs), whatever `LOG_LEVEL` is. Two per
+message: one when the request is authenticated, one when the executor has read
+it and decided. Every cancel of an unfinished task, declining a proposal
+included, is also a `task` event (`tasks/cancel`).
 
 | Field | In | Meaning |
 |---|---|---|
 | `time` | both | UTC, ISO 8601 |
 | `phase` | both | `request` or `task` |
-| `outcome` | both | `request`: `accepted`, `auth_failed`, `rate_limited`. `task`: `accepted`, `writes_disabled`, `approval_not_recorded`, `pending_action_not_found`, `already_confirmed`, `duplicate_confirmation`, `confirmation_not_started` |
+| `outcome` | both | `request`: `accepted`, `auth_failed`, `rate_limited`. `task`: `accepted`, `writes_disabled`, `approval_not_recorded`, `pending_action_not_found`, `already_confirmed`, `duplicate_confirmation`, `confirmation_not_started`, `task_running` |
 | `reason` | failures | A fixed code: `invalid_api_key`, `missing_credentials`, `disabled_by_switch_file`, ... |
 | `caller` | both | The API key's id (`api-key-<position>` without key ids); `anonymous` when authentication failed |
 | `auth_method` | both | `api_key`, or `none` |
@@ -754,10 +758,10 @@ Kubernetes card), then remove the old key.
   refused by the A2A SDK (HTTP 400, "terminal state") before the executor
   runs, so the audit log shows only the request-phase `accepted` event for
   it and no task-phase decision. Nothing is applied in that case.
-- What these controls do not cover: any authenticated caller can still read
-  tasks and cancel them (cancelling a paused task declines its proposal, and
+- What these controls do not cover: any authenticated caller can still list
+  (`GET /tasks`), read and cancel every task (cancelling a paused task declines its proposal, and
   cancelling a running one stops its verification), and any caller with a key
-  can confirm a pending action whose id it knows.
+  can confirm any pending action.
 
 ### Local full-stack tests
 

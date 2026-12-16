@@ -214,6 +214,8 @@ def pod_template_view(template: dict) -> dict:
         "required_node_affinity": _required_node_affinity(spec),
         "tolerations": _tolerations(spec),
         "containers": [_container(c) for c in spec.get("containers") or []],
+        # They run for as long as the pod does, so a new pod takes their requests as well.
+        "sidecars": [_container(c) for c in spec.get("initContainers") or [] if c.get("restartPolicy") == "Always"],
         "pvc_claims": [
             (v.get("persistentVolumeClaim") or {}).get("claimName")
             for v in spec.get("volumes") or []
@@ -283,6 +285,16 @@ def _container_state(state: dict | None) -> dict | None:
     return None
 
 
+def _container_status(status: dict) -> dict:
+    return {
+        "name": status.get("name"),
+        "ready": status.get("ready", False),
+        "restart_count": status.get("restartCount", 0),
+        "state": _container_state(status.get("state")),
+        "last_state": _container_state(status.get("lastState")),
+    }
+
+
 def pod_view(raw: dict) -> dict:
     meta = _meta(raw)
     spec = raw.get("spec") or {}
@@ -290,6 +302,10 @@ def pod_view(raw: dict) -> dict:
     owners = meta.get("ownerReferences") or []
     owner = owners[0] if owners else {}
     statuses = status.get("containerStatuses") or []
+    init = spec.get("initContainers") or []
+    # An init container that keeps running beside the others (a native sidecar): its requests count like theirs.
+    sidecars = [c for c in init if c.get("restartPolicy") == "Always"]
+    sidecar_names = {c.get("name") for c in sidecars}
     return {
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
@@ -305,19 +321,15 @@ def pod_view(raw: dict) -> dict:
         "phase": status.get("phase"),
         "reason": status.get("reason"),
         "conditions": _conditions(status),
-        "containers": [
-            {
-                "name": cs.get("name"),
-                "ready": cs.get("ready", False),
-                "restart_count": cs.get("restartCount", 0),
-                "state": _container_state(cs.get("state")),
-                "last_state": _container_state(cs.get("lastState")),
-            }
-            for cs in status.get("containerStatuses") or []
+        "containers": [_container_status(cs) for cs in statuses],
+        # In the order they run; the pod's containers start once the last one has succeeded (a sidecar: started).
+        "init_containers": [
+            {**_container_status(cs), **({"sidecar": True} if cs.get("name") in sidecar_names else {})}
+            for cs in status.get("initContainerStatuses") or []
         ],
         "images": {c.get("name"): c.get("image") for c in spec.get("containers") or []},
-        "requests": [_resources(c)["requests"] for c in spec.get("containers") or []],
-        "limits": {c.get("name"): _resources(c)["limits"] for c in spec.get("containers") or []},
+        "requests": [_resources(c)["requests"] for c in [*(spec.get("containers") or []), *sidecars]],
+        "limits": {c.get("name"): _resources(c)["limits"] for c in [*(spec.get("containers") or []), *init]},
         "resources": {c.get("name"): _resources(c) for c in spec.get("containers") or []},
         # In-place resize (pods/resize): per container, what a cpu/memory resize does to it ("NotRequired" is
         # Kubernetes' default when the field is unset), and the resources the kubelet actually applied.
@@ -325,7 +337,7 @@ def pod_view(raw: dict) -> dict:
         "status_resources": {cs.get("name"): _resources(cs) for cs in statuses if cs.get("resources") is not None},
         # What a restart's cause is judged against: how long each probe lets a container run before the kubelet
         # restarts it, and how long a stop may take (SIGTERM, then SIGKILL).
-        "probes": {c.get("name"): _probes(c) for c in spec.get("containers") or []},
+        "probes": {c.get("name"): _probes(c) for c in [*(spec.get("containers") or []), *sidecars]},
         "termination_grace_seconds": spec.get("terminationGracePeriodSeconds", 30),
     }
 
@@ -371,14 +383,32 @@ def node_view(raw: dict) -> dict:
     }
 
 
+def event_series(raw: dict) -> dict:
+    """An Event's `series`: how often it has been seen and when last. A writer of the events.k8s.io API keeps an ongoing
+    event there and leaves `eventTime` at the first time."""
+    return raw["series"] if isinstance(raw.get("series"), dict) else {}
+
+
+def event_time(raw: dict) -> str | None:
+    """When an Event was last seen."""
+    return (
+        event_series(raw).get("lastObservedTime") or raw.get("lastTimestamp") or raw.get("eventTime") or raw.get("firstTimestamp")
+        or _meta(raw).get("creationTimestamp")
+    )
+
+
+def event_count(raw: dict) -> int:
+    return event_series(raw).get("count") or raw.get("count") or 1
+
+
 def event_view(raw: dict) -> dict:
     involved = raw.get("involvedObject") or raw.get("regarding") or {}
     return {
         "type": raw.get("type"),
         "reason": raw.get("reason"),
         "message": _message(raw.get("message") or raw.get("note")),
-        "count": raw.get("count") or ((raw.get("series") or {}).get("count")) or 1,
-        "last_seen": raw.get("lastTimestamp") or raw.get("eventTime") or _meta(raw).get("creationTimestamp"),
+        "count": event_count(raw),
+        "last_seen": event_time(raw),
         "involved": {
             "kind": involved.get("kind"),
             "name": involved.get("name"),

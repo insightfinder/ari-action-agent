@@ -226,7 +226,7 @@ def _ready(pod: dict) -> bool:
     return pod.get("phase") == "Running" and not pod.get("deleting") and bool(containers) and all(c.get("ready") for c in containers)
 
 
-def _covers(budget: dict, labels: dict) -> bool:
+def covers(budget: dict, labels: dict) -> bool:
     """Whether the PodDisruptionBudget's selector selects a pod with these labels: as the API reads a LabelSelector
     (matchLabels and matchExpressions; an empty selector selects every pod of the namespace, a missing one none)."""
     if "label_selector" not in budget:
@@ -315,7 +315,7 @@ class Drain(_NodeAction):
         # Disruption budgets, per evicted pod.
         held, refused_pdb = set(), set()
         for pod in evict:
-            covering = [b for b in (state.get("pdbs") or {}).get(pod.get("namespace")) or [] if _covers(b, pod.get("labels") or {})]
+            covering = [b for b in (state.get("pdbs") or {}).get(pod.get("namespace")) or [] if covers(b, pod.get("labels") or {})]
             if len(covering) > 1:
                 refused_pdb.add(f"{pod['namespace']}/{pod['name']} ({', '.join(b['name'] for b in covering)})")
             elif covering and covering[0].get("disruptions_allowed") == 0:

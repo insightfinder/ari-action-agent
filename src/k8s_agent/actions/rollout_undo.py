@@ -3,7 +3,8 @@ the template of that revision's ReplicaSet replaces the Deployment's (JSON patch
 controller rolls the pods to it.
 
 - Proposed only when the request itself asks for a rollback (`policy.asks_rollout_undo`). The revision is the
-  previous one, or the number the request states (quoted, like every other value).
+  previous one, the number the request states (quoted, like every other value), a number of revisions back, or the
+  newest earlier one that runs the version the request names; which, the request's words say, not the model.
 - The proposal carries identifiers only (revisions, the ReplicaSet's name and uid) and the images, never the
   template: a template holds env values, and a proposal is published as an artifact. The patch is built from the
   ReplicaSet inside the write tools (`build_operations`), for the dry run and the write alike, and starts with
@@ -20,10 +21,12 @@ controller rolls the pods to it.
   `reverted` when it happens while watched, and the persistence hint names the images to pin in Git.
 """
 
+import re
+
 from common.capabilities_base import StepRefused
 
 from ..stepkit import refusal
-from ..tools import policy, views
+from ..tools import amounts, policy, views
 from .base import DeploymentAction, Operation, artifact_int, extracted_int, run_scrubbed, template_literals
 
 REVISION = "deployment.kubernetes.io/revision"
@@ -37,6 +40,10 @@ def revision_of(obj: dict) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+# "roll back to 1.4.2", "to version v1.4": an image version, not a revision number.
+_VERSION_ASKED = re.compile(r"(?i)(?<!upgraded )(?<!updated )(?<!changed )(?<!bumped )(?<!moved )\bto\s+(?:the\s+)?(?:(?:image|version|release|tag)\s+)*(v?\d+(?:\.\d+)+[\w-]*(?:\.[\w-]+)*)(?![\w:/])")
 
 
 def _images(template: dict | None) -> dict:
@@ -83,9 +90,34 @@ class RolloutUndo(DeploymentAction):
             return None, refusal(f"The current revision of {ref} could not be determined from its ReplicaSets; nothing was proposed.")
         available = sorted(r for r in by_revision if r != current_revision)
 
-        wanted = extracted_int(change.get("revision"))
-        if wanted is not None:
-            if not policy.quote_in_prompt(change.get("revision_quote"), ctx.prompt, wanted):
+        older = [r for r in available if r < current_revision]
+        named, back, version = amounts.revision_named(ctx.prompt), amounts.revisions_back(ctx.prompt), _VERSION_ASKED.search(ctx.prompt or "")
+        wanted, quote = extracted_int(change.get("revision")), change.get("revision_quote")
+        if back is not None or named is not None or not amounts.HAS_NUMBER.search(str(quote or "")):
+            # The request's own words decide: a number the model gives for "the previous version", or for "2 revisions
+            # back", is its own sum.
+            wanted, quote = named, f"revision {named}"
+        read_as = None
+        if back is not None and named is None:
+            if len(older) < back:
+                return None, refusal(
+                    f"{ref} keeps {len(older)} revision(s) older than the current one ({current_revision}), so it cannot go back {back}; "
+                    f"revisions available: {', '.join(map(str, available)) or 'none'}.",
+                    revisions=available,
+                )
+            to_revision = older[-back]
+            read_as = f"The request asks to go back {back} revision(s): of the revisions kept before {current_revision} ({', '.join(map(str, older))}), that is {to_revision}."
+        elif version and wanted is None and version.group(1) not in {policy.split_image(i or "")[1] for i in _images(dep.get("template")).values()}:
+            running = [r for r in older if version.group(1) in {policy.split_image(i or "")[1] for i in _images(by_revision[r].get("template")).values()}]
+            if not running:
+                kept = "; ".join(f"{r}: {', '.join(str(i) for i in _images(by_revision[r].get('template')).values())}" for r in older)
+                return None, refusal(f"No earlier revision of {ref} that is still kept runs version {version.group(1)}. Earlier revisions: {kept or 'none'}.", revisions=available)
+            to_revision = running[-1]
+            read_as = f"The request asks for version {version.group(1)}: revision {to_revision} is the newest earlier one that runs it."
+        elif wanted is not None:
+            if back is not None and (len(older) < back or older[-back] != wanted):
+                return None, refusal(f"The request asks for revision {wanted} and for {back} revision(s) back, which is not the same one; name only the revision.", revisions=available)
+            if named is None and not policy.quote_in_prompt(quote, ctx.prompt, wanted):
                 return None, refusal("The request does not state the revision to roll back to explicitly enough to act on.")
             if wanted == current_revision:
                 return None, refusal(f"{ref} already runs revision {wanted}; nothing to roll back.")
@@ -97,7 +129,6 @@ class RolloutUndo(DeploymentAction):
                 )
             to_revision = wanted
         else:
-            older = [r for r in available if r < current_revision]
             if not older:
                 return None, refusal(f"{ref} has no earlier revision to roll back to (current revision {current_revision}).")
             to_revision = older[-1]
@@ -132,6 +163,7 @@ class RolloutUndo(DeploymentAction):
             }
         ]
         notes = [
+            *([read_as] if read_as else []),
             (
                 "Only the pod template goes back: ConfigMaps, Secrets, the replica count and everything else outside "
                 f"the template keep their current values, and revision {to_revision} must still work with them and "

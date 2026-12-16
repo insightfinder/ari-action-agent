@@ -1,8 +1,8 @@
 """`set_env` and `set_service_account`: the pod template of a Deployment, StatefulSet, DaemonSet or CronJob
 (`kubectl set env`, `kubectl set serviceaccount`).
 
-`set_env` adds, changes or removes environment variables of the template's containers (all of them, or the one
-the request names). A value is either a literal the request writes, a reference to a Secret key (`secretKeyRef`,
+`set_env` adds, changes or removes environment variables of the template's containers (all of them, init containers
+included, or the one the request names). A value is either a literal the request writes, a reference to a Secret key (`secretKeyRef`,
 the value never leaves the cluster), a reference to a ConfigMap key, or a Secret key's value copied in when the
 approved change runs (`$secretRef`). A literal that looks like a credential is refused by the generic layer (it
 could not be shown to the approver as it is): such a value comes from a Secret. The write is a strategic merge
@@ -30,6 +30,8 @@ _SECRET_WORDS = ("secret", "secretKeyRef")
 _CONFIGMAP_WORDS = ("configmap", "config map", "configMapKeyRef", "cm")
 _COPY_WORDS = re.compile(r"(?i)\bcop(?:y|ied|ies)\b|\binline\b|复制|拷贝")
 _ENV_NOUN = r"(?:the\s+|an?\s+|its\s+)?(?:env(?:ironment)?\s+var(?:iable)?s?|env)\b"
+_VARIABLE = r"(?:env(?:ironment)?\s+var(?:iable)?s?)\b"
+_VARIABLE_NAME = r"(?!(?:the|an?|its|new|all|every|any|some|this|that|these|those|following)\b)[A-Za-z_][A-Za-z0-9_.-]*"
 _ENV_WORDS = (
     # Setting needs a NAME=value, a NAME- or a Secret or ConfigMap to take it from, so "set env" alone is not a request
     # for this action.
@@ -43,12 +45,26 @@ _ENV_WORDS = (
     re.compile(r"(?P<verb>\b(?i:set|change|update))\s+[A-Z][A-Z0-9]*_[A-Z0-9_]+\s+to\b"),
     re.compile(rf"(?i)(?P<verb>\b(?:copy|put)\b)(?=[^\n]{{0,80}}\binto\s+(?:the\s+)?{_ENV_NOUN})"),
     re.compile(rf"(?i)(?P<verb>\b(?:remove|delete|drop|unset)\s+{_ENV_NOUN})(?=\s+[A-Za-z_])"),
+    # "add the environment variable LOG_LEVEL with value debug", "set the LOG_LEVEL environment variable to debug", "remove
+    # the LOG_LEVEL environment variable", "give deployment web the environment variable LOG_LEVEL=debug".
+    re.compile(
+        rf"(?i)(?P<verb>\b(?:add|set|put|create|define|change|update)\s+{_ENV_NOUN})\s+(?:called\s+|named\s+)?{_VARIABLE_NAME}\s*,?\s+(?:and\s+)?(?:with\s+|its\s+)?"
+        r"(?:the\s+|a\s+)?(?:value|set\s+to|to|as)\b"
+    ),
+    re.compile(
+        rf"(?i)(?P<verb>\b(?:add|set|put|change|update)\b)\s+(?:the\s+|an?\s+|its\s+)?{_VARIABLE_NAME}\s+{_VARIABLE}(?={policy._IN}{{0,80}}(?:\bto\b|=|\bvalue\b|\bas\b))"
+    ),
+    re.compile(rf"(?i)(?P<verb>\b(?:remove|delete|drop|unset|clear)\b)\s+(?:the\s+|its\s+)?{_VARIABLE_NAME}\s+{_VARIABLE}"),
+    re.compile(rf"(?i)(?P<verb>\bgive\b)(?!\s+(?:me|us)\b)(?={policy._IN}{{0,160}}\s(?:the|an?)\s+{_VARIABLE}\s+{_VARIABLE_NAME})"),
     re.compile(r"(?P<verb>(?:设置|添加|增加|修改|删除|去掉)(?:一个|个)?环境变量)"),
 )
 _SA_WORDS = (
     re.compile(
         r"(?i)(?P<verb>\bkubectl\s+set\s+(?:serviceaccount|sa)\b|\bset\s+(?:the\s+)?(?:serviceaccount|service\s+account|sa)\b"
-        r"|\b(?:change|switch|update|use)\s+(?:the\s+|its\s+)?(?:serviceaccount|service\s+account)\b|\brun\s+as\s+(?:the\s+)?(?:serviceaccount|service\s+account)\b)"
+        r"|\b(?:change|switch|update|use)\s+(?:the\s+|its\s+)?(?:serviceaccount|service\s+account)\b|\brun\s+as\s+(?:the\s+)?(?:serviceaccount|service\s+account)\b"
+        # "switch deployment web to the service account builder", "have deployment web use the service account builder"
+        rf"|\b(?:switch|change|move|set|update)\b(?={policy._IN}{{0,160}}\bto\s+(?:use\s+|run\s+as\s+)?(?:the\s+)?(?:serviceaccount|service\s+account)\b)(?!{policy._IN}{{0,80}}\bbindings?\b)"
+        rf"|\b(?:have|make|let)\b(?={policy._IN}{{0,160}}\b(?:use|run\s+(?:as|with|under))\s+(?:the\s+)?(?:serviceaccount|service\s+account)\b))"
     ),
     re.compile(r"(?P<verb>(?:设置|修改|更换|切换)(?:成|为)?服务账号)"),
 )
@@ -66,6 +82,12 @@ def _ref_text(entry: dict) -> str:
         ref = entry["value"].get("$secretRef") or {}
         return f"the value of Secret {ref.get('name')} key {ref.get('key')}, copied in when it runs"
     return planned.shown(entry.get("value"), str(entry.get("name") or "value"))
+
+
+def _containers(pod_spec: dict) -> list[tuple[str, dict]]:
+    """Every container whose environment the template sets, with the list it is in: the app's and the init containers, as
+    `kubectl set env` takes them."""
+    return [(group, c) for group in ("containers", "initContainers") for c in pod_spec.get(group) or [] if isinstance(c, dict)]
 
 
 def _replacing(entry: dict, was: dict | None) -> dict:
@@ -120,7 +142,7 @@ def parse_env(prompt: str, asked: list, namespace: str) -> tuple[list[dict], boo
             raise Refuse(f"The request does not give a value for {name} (a literal, or a Secret or ConfigMap key).")
         value = str(value)
         # Beside its own variable (NAME=value, "NAME to value"): a value the request gives another variable is not this one's.
-        if not policy.labelled(prompt, (name,), value):
+        if not planned.written_beside(prompt, name, value, _VARIABLE):
             raise Refuse(f"The request does not state the value of {name} as written.")
         entries.append({"name": name, "value": value})
     return entries, secrets_read
@@ -172,22 +194,22 @@ class SetEnv(_TemplateAction):
         prompt = ctx.prompt
         obj, where = await self._workload(ctx, target, params)
         path = pod_spec_path(where["kind"])
-        containers = [c for c in nested(obj, path).get("containers") or [] if isinstance(c, dict)]
+        containers = _containers(nested(obj, path))
         container = params.get("container")
         if container:
             if not stated(prompt, container):
                 raise Refuse(f"The request does not name the container {container!r} as written.")
-            if container not in [c.get("name") for c in containers]:
-                raise Refuse(f"{planned.ref(where['kind'], where['namespace'], where['name'])} has no container {container} (it has: {', '.join(c.get('name') for c in containers)}).")
-            chosen = [c for c in containers if c.get("name") == container]
+            if container not in [c.get("name") for _, c in containers]:
+                raise Refuse(f"{planned.ref(where['kind'], where['namespace'], where['name'])} has no container {container} (it has: {', '.join(c.get('name') for _, c in containers)}).")
+            chosen = [(group, c) for group, c in containers if c.get("name") == container]
         else:
             chosen = containers
         asked = params.get("env")
         if not isinstance(asked, list) or not asked:
             raise Refuse("The request does not say which environment variable to set or remove.")
         entries, secrets_read = parse_env(prompt, asked, where["namespace"])
-        patch_containers, done, before, after = [], [], {}, {}
-        for c in chosen:
+        patch, done, before, after = {}, [], {}, {}
+        for group, c in chosen:
             current = {e.get("name"): e for e in c.get("env") or [] if isinstance(e, dict)}
             changes = []
             for entry in entries:
@@ -199,7 +221,7 @@ class SetEnv(_TemplateAction):
                     changes.append(_replacing(entry, was))
             if not changes:
                 continue
-            patch_containers.append({"name": c.get("name"), "env": changes})
+            patch.setdefault(group, []).append({"name": c.get("name"), "env": changes})
             for entry in changes:
                 label = f"{c.get('name')}.{entry['name']}"
                 if entry["name"] in current:
@@ -207,7 +229,7 @@ class SetEnv(_TemplateAction):
                 after[label] = None if entry.get("$patch") == "delete" else _ref_text(entry)
                 done.append(f"{entry['name']}-" if entry.get("$patch") == "delete" else f"{entry['name']}={after[label]}")
         what = planned.ref(where["kind"], where["namespace"], where["name"])
-        if not patch_containers:
+        if not patch:
             raise Refuse(f"{what} already has the environment the request asks for: there is nothing to change.")
         level, roll = self._rolls(where["kind"])
         risks = [{"level": level, "message": roll}]
@@ -215,7 +237,7 @@ class SetEnv(_TemplateAction):
             if isinstance(entry.get("value"), dict):
                 risks.append({"level": "high", "message": f"{entry['name']} gets the Secret's value itself, written into the pod template where anyone who can read the {where['kind']} sees it; a secretKeyRef keeps it in the Secret."})
         return {
-            "operations": [planned.operation(where, "patch", wrap(path, {"containers": patch_containers}), "strategic")],
+            "operations": [planned.operation(where, "patch", wrap(path, patch), "strategic")],
             "action_name": f"set env on {what}: {', '.join(dict.fromkeys(done))}",
             "before": {"env": before},
             "after": {"env": after},

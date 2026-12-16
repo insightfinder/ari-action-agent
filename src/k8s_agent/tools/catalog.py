@@ -98,20 +98,73 @@ def _images(template: dict | None) -> str:
     return ", ".join(sorted({c.get("image") or "" for c in (template or {}).get("containers") or []}))
 
 
+def _ended(state: dict) -> str:
+    return state.get("reason") or f"ExitCode:{state.get('exit_code')}"
+
+
+def _starting_status(v: dict) -> str | None:
+    """What `kubectl get` prints while a pod's init containers run (`Init:0/2`, `Init:CrashLoopBackOff`), or None once
+    they are done."""
+    init = v.get("init_containers") or []
+    for i, c in enumerate(init):
+        state = c.get("state") or {}
+        if state.get("state") == "terminated" and not state.get("exit_code"):
+            continue
+        if c.get("sidecar") and state.get("state") == "running":
+            continue
+        if state.get("state") == "terminated":
+            return f"Init:{_ended(state)}"
+        if state.get("state") == "waiting" and state.get("reason") not in (None, "PodInitializing"):
+            return f"Init:{state['reason']}"
+        return f"Init:{i}/{len(init)}"
+    return None
+
+
+def pod_status(v: dict) -> str | None:
+    """A pod's STATUS as `kubectl get` prints it: why its first container in trouble waits or ended, else its phase."""
+    conditions = {c.get("type"): c.get("status") for c in v.get("conditions") or []}
+    over = v.get("phase") in ("Succeeded", "Failed")
+    if v.get("deleting") and not over:
+        return "Unknown" if v.get("reason") == "NodeLost" else "Terminating"
+    starting = _starting_status(v)
+    if starting and conditions.get("Initialized") != "True":
+        return starting
+    status, running = v.get("reason") or v.get("phase"), False
+    for c in reversed(v.get("containers") or []):
+        state = c.get("state") or {}
+        if state.get("state") == "waiting" and state.get("reason"):
+            status = state["reason"]
+        elif state.get("state") == "terminated":
+            status = _ended(state)
+        elif state.get("state") == "running" and c.get("ready"):
+            running = True
+    if status == "Completed" and running:
+        return "Running" if conditions.get("Ready") == "True" else "NotReady"
+    return status
+
+
+def pod_containers(v: dict) -> dict:
+    """`{ready, total, restarts}` of a pod as `kubectl get` counts them: its containers and its sidecars, and the restarts
+    of its init containers as long as they run."""
+    long_running = [*(v.get("containers") or []), *(c for c in v.get("init_containers") or [] if c.get("sidecar"))]
+    sidecars = len(long_running) - len(v.get("containers") or [])
+    counted = (v.get("init_containers") or []) if _starting_status(v) else long_running
+    return {
+        "ready": sum(1 for c in long_running if c.get("ready")),
+        "total": len(v.get("images") or v.get("containers") or []) + sidecars,
+        "restarts": sum(int(c.get("restart_count") or 0) for c in counted),
+    }
+
+
 def _pod_row(v: dict) -> dict:
-    containers = v.get("containers") or []
-    ready = sum(1 for c in containers if c.get("ready"))
-    waiting = next(
-        ((c.get("state") or {}).get("reason") for c in containers if (c.get("state") or {}).get("state") == "waiting"),
-        None,
-    )
+    containers = pod_containers(v)
     return {
         "namespace": v.get("namespace"),
         "name": v.get("name"),
-        "status": waiting or ("Terminating" if v.get("deleting") else v.get("reason") or v.get("phase")),
+        "status": pod_status(v),
         "phase": v.get("phase"),
-        "ready": f"{ready}/{len(v.get('images') or containers)}",
-        "restarts": sum(c.get("restart_count") or 0 for c in containers),
+        "ready": f"{containers['ready']}/{containers['total']}",
+        "restarts": containers["restarts"],
         "node": v.get("node_name"),
         "owner_kind": v.get("owner_kind"),
         "owner": v.get("owner_name"),

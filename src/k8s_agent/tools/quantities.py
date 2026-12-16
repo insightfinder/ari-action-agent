@@ -66,6 +66,10 @@ def format_memory(num_bytes: int) -> str:
         return f"{num_bytes // GI}Gi"
     if num_bytes % MI == 0:
         return f"{num_bytes // MI}Mi"
+    # A value stated in powers of 1000 ("512 MB") reads as it was stated, not as the odd number of Ki it comes to.
+    for suffix, factor in (("G", 10**9), ("M", 10**6)):
+        if num_bytes and num_bytes % factor == 0:
+            return f"{num_bytes // factor}{suffix}"
     if num_bytes % 2**10 == 0:
         return f"{num_bytes // 2**10}Ki"
     return str(num_bytes)

@@ -240,12 +240,12 @@ looks at it — see `docs/design.md` §5b).
   (`{"url": ..., "branch": ...}`); k8s and jenkins add an `action_result`
   artifact.
   The proposal's own artifacts stay on the task.
-- **The id doesn't resolve** (typo, wrong task_id, already handled) →
-  the Task goes straight to `TASK_STATE_FAILED` with a message
-  explaining why, rather than silently falling through to normal
-  planning. That failure is terminal, so the real proposal on the same
-  task can no longer be confirmed either. Don't retry the same confirm
-  blindly — ask the agent to propose the change fresh instead.
+- **The id doesn't resolve** (a typo, or an id of another task) → the
+  confirmation is refused with a message explaining why; nothing runs, and
+  the task stays at `TASK_STATE_INPUT_REQUIRED` with its proposal
+  unchanged. A task the server no longer has (an in-memory task store after
+  a process restart) is HTTP 404 `TASK_NOT_FOUND`. Don't retry the same
+  confirm blindly — if it didn't resolve once, it won't resolve again.
 - **The proposal no longer holds** → the confirm capability refuses and
   the Task ends `TASK_STATE_FAILED`, with the same "ask again" recovery.
   `publish_pr` refuses a proposal that is not an `open_pull_request`
@@ -264,23 +264,17 @@ looks at it — see `docs/design.md` §5b).
   `apply_approved_change` or `execute_action`, the k8s kind drops them
   from any plan, and all three refuse to run unless the step came from
   the confirmation bypass.
-  A free-text reply on the paused task just runs an ordinary new turn
-  (§7).
+  A free-text reply on the paused task runs an ordinary new turn; when
+  that run ends, the proposal can no longer be confirmed (§7).
 
 ## 6. Declining
 
 Use the standard A2A operation: `POST /tasks/{id}:cancel` (already
 documented in `docs/DEVELOPER_GUIDE.md` §6) — this *is* the decline
-signal, no new field or endpoint needed. Verified live against a real
-Temporal dev server, using the actual `AriAgentExecutor.cancel()` code
-(not just the raw Temporal client): calling it against a task_id whose
-run already completed with `needs_approval` produces a clean
-`TASK_STATE_CANCELED` status update, with no exception — even though the
-underlying Temporal workflow execution itself finished normally rather
-than being "still running and blocked" (an earlier version of this
-section assumed cancelling that would fail; it doesn't, and the earlier
-claim that there's no decline signal at all was simply wrong — worth
-saying plainly rather than quietly editing away).
+signal, no new field or endpoint needed. The paused task becomes
+`TASK_STATE_CANCELED`, although the underlying Temporal workflow execution
+has already finished normally (with `needs_approval`) and has nothing left
+to stop.
 
 ```
 POST /tasks/{task_id}:cancel
@@ -296,17 +290,8 @@ cancel). These are two independent state machines by design — the A2A
 Task's status is what any caller actually observes, and that's the one
 `:cancel` updates.
 
-**One real edge case, also verified live:** cancelling a `task_id` that
-was **never started at all** (a typo, or the wrong id entirely) behaves
-differently — it raises rather than silently succeeding
-(`temporalio.service.RPCError: workflow not found for ID: ...`). Since
-`AriAgentExecutor.cancel()` has no try/except around this, a bogus
-`task_id` will surface as an error rather than a clean cancellation.
-This is pre-existing behavior of the general `:cancel` operation (not
-specific to the confirm-gate work), and only matters if your integration
-might call cancel against an id it never actually got back from a real
-`message/send` — the ids you'd use for a real decline always came from
-a real paused task, so this shouldn't come up in normal use.
+Cancelling a `task_id` the server does not know (a typo, or the wrong id
+entirely) is HTTP 404 `TASK_NOT_FOUND`.
 
 ## 7. Edge cases worth knowing about
 

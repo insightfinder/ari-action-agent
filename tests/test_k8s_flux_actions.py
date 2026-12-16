@@ -27,7 +27,7 @@ from common.capabilities_base import StepRefused  # noqa: E402
 from k8s_agent import actions  # noqa: E402
 from k8s_agent.actions import flux as flux_actions  # noqa: E402
 from k8s_agent.capabilities import check_health, find_workload, propose_change  # noqa: E402
-from k8s_agent.tools import discovery, policy  # noqa: E402
+from k8s_agent.tools import discovery, policy, typed_objects  # noqa: E402
 from k8s_agent.tools import flux as fluxtools  # noqa: E402
 
 _KS_LABELS = {"kustomize.toolkit.fluxcd.io/name": "apps", "kustomize.toolkit.fluxcd.io/namespace": "flux-system"}
@@ -73,6 +73,7 @@ def cluster(monkeypatch):
     fake.objects["Bucket"] = []
     fake.flux_controller = {"*": {"ready": "True"}}
     monkeypatch.setattr(flux_actions, "SOURCE_WAIT_SECONDS", 0)
+    monkeypatch.setattr(typed_objects, "get_client", lambda: fake)
     return fake
 
 
@@ -710,3 +711,131 @@ async def test_a_flux_listing_past_its_cap_is_not_taken_for_all_of_them(cluster,
     monkeypatch.setattr(fluxtools, "MAX_LISTED", 1)
     with pytest.raises(RuntimeError, match="more than 1 HelmRelease"):
         await fluxtools.list_flux_objects()
+
+
+# ---------------------------------------------------------------- plain wording
+
+
+@pytest.mark.parametrize("gate,prompt", [
+    ("asks_flux_reconcile", "Trigger a reconciliation of helmrelease podinfo"),
+    ("asks_flux_reconcile", "Force reconciliation of helmrelease podinfo"),
+    ("asks_flux_reconcile", "Please request an immediate reconciliation of kustomization apps"),
+    ("asks_flux_reconcile", "Force a Helm upgrade of helmrelease podinfo"),
+    ("asks_flux_suspend", "Disable reconciliation of helmrelease podinfo"),
+    ("asks_flux_suspend", "Stop Flux from reconciling the kustomization apps in namespace flux-system"),
+    ("asks_flux_resume", "Re-enable reconciliation of helmrelease podinfo"),
+    ("asks_flux_resume", "Turn reconciliation of podinfo back on"),
+    ("asks_flux_resume", "Enable kustomization apps again"),
+    ("asks_flux_resume", "Let Flux reconcile helmrelease podinfo again"),
+    ("asks_flux_resume", "Restart reconciliation of kustomization apps"),
+    ("asks_flux_resume", "Start reconciling helmrelease podinfo again"),
+])
+def test_plain_words_that_ask_pass_their_gate(gate, prompt):
+    assert getattr(policy, gate)(prompt)
+
+
+@pytest.mark.parametrize("gate,prompt", [
+    ("asks_flux_reconcile", "Do not trigger a reconciliation of helmrelease podinfo"),
+    ("asks_flux_reconcile", "Why did it trigger a reconciliation?"),
+    ("asks_flux_reconcile", "Disable reconciliation of helmrelease podinfo"),
+    ("asks_flux_reconcile", "the last reconciliation of podinfo failed"),
+    ("asks_flux_suspend", "Re-enable reconciliation of helmrelease podinfo"),
+    ("asks_flux_suspend", "Don't disable reconciliation of helmrelease podinfo"),
+    ("asks_flux_resume", "Never enable reconciliation of helmrelease podinfo"),
+    ("asks_flux_resume", "Disable reconciliation of helmrelease podinfo"),
+    ("asks_flux_resume", "Trigger a reconciliation of helmrelease podinfo"),
+    ("asks_flux_resume", "Restart the reconciliation controller"),
+    ("asks_flux_resume", "Don't enable kustomization apps again"),
+    ("asks_flux_resume", "Turn off reconciliation of kustomization apps"),
+])
+def test_plain_words_that_do_not_ask_fail_their_gate(gate, prompt):
+    assert not getattr(policy, gate)(prompt)
+
+
+# ---------------------------------------------------------------- a source is rated by what uses it
+
+
+_GIT = _flux("GitRepository", "fleet", "flux-system")
+
+
+@pytest.mark.asyncio
+async def test_reconciling_a_source_is_rated_by_the_kustomization_that_prunes(cluster):
+    pa = (await _propose("Reconcile gitrepository fleet", "flux_reconcile", _GIT))["pending_action"]
+    assert pa["risk_tier"] == "high" and pa["reversible"] is False
+    text = " ".join(r["message"] for r in pa["risks"])
+    assert "applied at once by what uses it" in text and "Kustomization flux-system/apps" in text and "spec.prune is on" in text
+    cluster.objects["Kustomization"][0]["spec"]["prune"] = False
+    pa = (await _propose("Reconcile gitrepository fleet", "flux_reconcile", _GIT))["pending_action"]
+    assert pa["risk_tier"] == "medium" and pa["reversible"] is True
+    # What is suspended, or uses another source, applies nothing.
+    cluster.objects["Kustomization"][0]["spec"]["suspend"] = True
+    other = _apps()
+    other["metadata"]["name"] = "other"
+    other["spec"]["sourceRef"]["name"] = "another"
+    cluster.objects["Kustomization"].append(other)
+    pa = (await _propose("Reconcile gitrepository fleet", "flux_reconcile", _GIT))["pending_action"]
+    assert pa["risk_tier"] == "low" and pa["risks"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind, name", [("HelmRepository", "charts"), ("HelmChart", "flux-apps-podinfo")])
+async def test_reconciling_a_helm_source_names_the_release_behind_its_chart(cluster, kind, name):
+    pa = (await _propose(f"Reconcile {kind.lower()} {name} in namespace flux-apps", "flux_reconcile", _flux(kind, name)))["pending_action"]
+    assert pa["risk_tier"] == "medium" and any("HelmRelease flux-apps/podinfo" in r["message"] for r in pa["risks"])
+
+
+@pytest.mark.asyncio
+async def test_a_source_whose_users_cannot_be_read_is_not_rated_low(cluster):
+    cluster.forbidden = {*getattr(cluster, "forbidden", ()), "Kustomization"}
+    pa = (await _propose("Reconcile gitrepository fleet", "flux_reconcile", _GIT))["pending_action"]
+    assert pa["risk_tier"] == "medium" and "could not be read in full" in pa["risks"][0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_source_the_agents_own_kustomization_uses_is_high(cluster, monkeypatch):
+    monkeypatch.setenv("K8S_AGENT_NAMESPACE", "shop")
+    ks = cluster.objects["Kustomization"][0]
+    ks["spec"]["prune"] = False
+    monkeypatch.setattr(flux_actions.operations, "self_identity", lambda: {"namespace": "shop", "names": ["obj1"]})
+    pa = (await _propose("Reconcile gitrepository fleet", "flux_reconcile", _GIT))["pending_action"]
+    assert pa["risk_tier"] == "high" and any("Kustomization flux-system/apps manages the agent itself" in r["message"] for r in pa["risks"])
+
+
+@pytest.mark.asyncio
+async def test_resuming_a_source_is_rated_by_what_uses_it(cluster):
+    cluster.objects["GitRepository"][0]["spec"]["suspend"] = True
+    pa = (await _propose("Resume gitrepository fleet", "flux_resume", _GIT))["pending_action"]
+    assert pa["risk_tier"] == "high" and pa["reversible"] is False and any("spec.prune is on" in r["message"] for r in pa["risks"])
+
+
+# ---------------------------------------------------------------- a chart from an OCIRepository
+
+
+_DIGEST = "0123456789abcdef" * 4
+
+
+@pytest.mark.parametrize("artifact, revisions, same", [
+    (f"6.5.0@sha256:{_DIGEST}", {"applied": "6.5.0+0123456789ab"}, True),
+    (f"latest@sha256:{_DIGEST}", {"applied": "6.5.0+build.0123456789ab"}, True),
+    (f"6.5.0@sha256:{_DIGEST}", {"applied": "6.5.0", "applied_digest": f"sha256:{_DIGEST}"}, True),
+    (f"6.5.0@sha256:{_DIGEST}", {"applied": "6.5.0+ba9876543210"}, False),
+    (f"6.5.0@sha256:{_DIGEST}", {"applied": "6.5.0+0123"}, False),
+    (f"6.5.0@sha256:{_DIGEST}", {"applied": "6.5.0"}, False),
+    (f"6.5.0@sha256:{_DIGEST}", {"applied": None}, False),
+    ("6.5.1", {"applied": "6.5.0"}, False),
+    ("6.5.0", {"applied": "6.5.0"}, True),
+])
+def test_the_applied_revision_of_an_oci_chart(artifact, revisions, same):
+    assert flux_actions._same_revision(artifact, revisions) is same
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("digest, pending", [(_DIGEST, False), ("f" * 64, True)])
+async def test_an_up_to_date_oci_release_has_nothing_pending(cluster, digest, pending):
+    cluster.objects["OCIRepository"] = [fx.flux_object("OCIRepository", "podinfo", spec={"url": "oci://charts.example.invalid/podinfo"}, status={"artifact": {"revision": f"6.5.0@sha256:{digest}"}})]
+    release = cluster.objects["HelmRelease"][0]
+    del release["spec"]["chart"]
+    release["spec"]["chartRef"] = {"kind": "OCIRepository", "name": "podinfo"}
+    release["status"]["history"] = [{"chartVersion": "6.5.0+0123456789ab", "ociDigest": f"sha256:{_DIGEST}"}]
+    pa = (await _propose("reconcile helmrelease podinfo", "flux_reconcile", _HR))["pending_action"]
+    assert (pa["risk_tier"] == "medium") is pending and any("pending now" in r["message"] for r in pa["risks"]) is pending

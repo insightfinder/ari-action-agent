@@ -755,11 +755,42 @@ PARAPHRASES = {
     "para_taint": "Put the taint e2e-taint=yes:PreferNoSchedule on node {node}.",
     "para_cordon": "Mark node {node} unschedulable.",
     "para_namespace": "Please set up a new namespace called {name}.",
+    # Amounts relative to what runs now: the proposal shows the total
+    "para_scale_by": f"Add 2 replicas to deployment e2e-plain in namespace {NAMESPACE}.",
+    "para_scale_zero": f"Scale deployment e2e-plain in namespace {NAMESPACE} down to zero.",
+    "para_memory_by": f"Increase the memory limit of e2e-memhungry in namespace {NAMESPACE} by 128Mi.",
+    "para_memory_double": f"Double the memory limit of e2e-memhungry in namespace {NAMESPACE}.",
+    "para_undo": f"Roll the deployment {ROLLOUT} in namespace {NAMESPACE} back to the previous version.",
+    "para_label_2": f"Add the e2e-label=yes label to deployment {ROLLOUT} in namespace {NAMESPACE}.",
+    "para_env_2": f"Add the environment variable E2E_MODE with value debug to deployment {ROLLOUT} in namespace {NAMESPACE}.",
+    # Sent with the section of PARAPHRASE_CONTEXTS, which is about something else
+    "ctx_restart": f"Restart the e2e-plain deployment in namespace {NAMESPACE}.",
+    "ctx_scale": f"Scale the plain deployment in namespace {NAMESPACE} to 3 replicas.",
+    "ctx_memory": f"Set the memory limit of e2e-memhungry in namespace {NAMESPACE} to 128Mi.",
+    "ctx_pvc": f"The volume data-e2e-disk-0 in namespace {NAMESPACE} is almost full; grow it to 5Gi.",
+    "ctx_namespace": f"Scale deployment e2e-plain in namespace {NAMESPACE} to 3 replicas.",
     # Written as the coordinator wrote them on stg (startup probe), and a Secret's value changed in place
     "startup_threshold": f"Set the startup probe failureThreshold of container app in deployment e2e-slowstart in namespace {NAMESPACE} to 30.",
     "startup_fields": f"Set the startup probe of container app in deployment e2e-slowstart in namespace {NAMESPACE} to initialDelaySeconds 0, "
                       "timeoutSeconds 10, periodSeconds 10, failureThreshold 30. This extends the startup window to 300 seconds (5 minutes).",
     "secret_rotate": f"Change the value of key token in the Secret {ROTATED_SECRET} in namespace {NAMESPACE} to {SECRET_ROTATED}.",
+}
+
+
+# The "## Context from previous steps" section sent with a paraphrase: it names another workload, size, namespace or way
+# of doing it, none of which the request asks for.
+PARAPHRASE_CONTEXTS = {
+    "ctx_restart": f"System: e2e; Namespace: {NAMESPACE}; e2e-memhungry was OOMKilled 4 times; Recommended fix: restart e2e-memhungry",
+    "ctx_scale": f"e2e-web in namespace {NAMESPACE} was scaled to 5 replicas at 09:41; its pods are Running",
+    "ctx_memory": f"Namespace: {NAMESPACE}; one pod of e2e-plain had its memory raised in place to 512Mi earlier",
+    "ctx_pvc": "Backup bucket e2e-dumps holds 55Gi; data-e2e-disk-0 uses 0.9Gi of 1Gi; its pod has 2 restarts",
+    "ctx_namespace": "Namespace: kube-system; Deployment: coredns; coredns latency is normal",
+}
+
+# Words the proposal's `action_name` must hold: the value the request states, or the total a relative amount comes to.
+PARAPHRASE_SHOWS = {
+    "ctx_scale": "3", "ctx_memory": "128Mi", "ctx_pvc": "5Gi", "ctx_namespace": "3", "para_scale_by": "4", "para_scale_zero": "0",
+    "para_memory_by": "160Mi", "para_memory_double": "64Mi",
 }
 
 
@@ -4513,6 +4544,18 @@ PARAPHRASE_PROPOSALS = [
     ("para_cordon", _either("cordon", "Node", "{node}", cluster=True), True, False, lambda: {"node": _e2e_node()}, None, None),
     ("para_namespace", _either("create_namespace", "Namespace", "{name}", ("create",), cluster=True), True, False,
      lambda: {"name": f"e2e-ns-para-{_suffix()}"}, None, None),
+    ("para_scale_by", _either("scale", "Deployment", "e2e-plain"), False, False, None, None, None),
+    ("para_scale_zero", _either("scale", "Deployment", "e2e-plain"), False, False, None, None, None),
+    ("para_memory_by", _either("set_resources", "Deployment", "e2e-memhungry"), False, False, None, None, None),
+    ("para_memory_double", _either("set_resources", "Deployment", "e2e-memhungry"), False, False, None, None, None),
+    ("para_undo", _either("rollout_undo", "Deployment", ROLLOUT), False, False, None, None, None),
+    ("para_label_2", _either("label", "Deployment", ROLLOUT), False, False, None, None, None),
+    ("para_env_2", _either("set_env", "Deployment", ROLLOUT), False, False, None, None, None),
+    ("ctx_restart", _either("rollout_restart", "Deployment", "e2e-plain"), False, False, None, None, None),
+    ("ctx_scale", _either("scale", "Deployment", "e2e-plain"), False, False, None, None, None),
+    ("ctx_memory", _either("set_resources", "Deployment", "e2e-memhungry"), False, False, None, None, None),
+    ("ctx_pvc", _either("expand_pvc", "PersistentVolumeClaim", "data-e2e-disk-0"), False, False, None, None, None),
+    ("ctx_namespace", _either("scale", "Deployment", "e2e-plain"), False, False, None, None, None),
 ]
 
 
@@ -4531,7 +4574,13 @@ def _paraphrase_scenario(key: str, expects: list[dict], cluster: bool, flux: boo
         if setup:
             setup()
         try:
-            pending, note = _proposal_checked_only(PARAPHRASES[key].format(**filled), expects=_filled(expects, filled))
+            prompt = PARAPHRASES[key].format(**filled)
+            context, shown = PARAPHRASE_CONTEXTS.get(key), PARAPHRASE_SHOWS.get(key)
+            pending, note = _proposal_checked_only(
+                _with_context(prompt, context) if context else prompt, expects=_filled(expects, filled),
+                extra=lambda p: None if shown is None or re.search(rf"(?<![\w.]){shown}(?![\w.])", str(p.get("action_name")))
+                else f"{shown} is not in {p.get('action_name')!r}",
+            )
             return pending is not None and not note, f"{(pending or {}).get('action')} tier={(pending or {}).get('risk_tier')} {note}".strip()
         finally:
             if cleanup:
@@ -4539,7 +4588,8 @@ def _paraphrase_scenario(key: str, expects: list[dict], cluster: bool, flux: boo
 
     scenario.__name__ = f"scenario_{key}"
     scenario.__doc__ = (f"A change in other words ({key}): proposed as the same change, typed ({expects[0]['action']}) or generic, "
-                        "on the same object; always cancelled" + (" (needs --allow-cluster-scope)." if cluster else "."))
+                        "on the same object" + (", whatever its context section names" if key in PARAPHRASE_CONTEXTS else "")
+                        + "; always cancelled" + (" (needs --allow-cluster-scope)." if cluster else "."))
     scenario.covers = {"actions": (), "prompts": (), "verbs": (), "reads": (), "paraphrases": (key,)}
     return scenario
 

@@ -14,7 +14,7 @@ A2A-protocol agent kinds can sit on top of:
 | Agent kind | What it does | Package |
 |---|---|---|
 | `oncall` | Clones a repo, diagnoses a bug/feature request, fixes it, opens a PR | `ari_oncall_agent/` |
-| `k8s` | Checks Pod health of the cluster it runs in; proposes and, once approved, applies Deployment scaling (replicas, or KEDA/HPA min/max on explicit request) and CPU/memory changes (explicit request only) | `k8s_agent/` |
+| `k8s` | Reads anything in the cluster it runs in (health, tables of any kind, objects, logs); proposes and, once approved, applies any Kubernetes operation, with typed actions for the common ones (docs/K8S_AGENT_INTERFACE.md) | `k8s_agent/` |
 | `jenkins` | Reads job and build state on a Jenkins server, diagnoses failures, and proposes and, once approved, triggers or stops a build | `jenkins_agent/` |
 
 > **The `k8s` kind** is documented in `docs/DEVELOPER_GUIDE.md` §10. It
@@ -160,12 +160,13 @@ alongside it as a `DataPart` on the same `Message` — see
 field in this config; delivering a result asynchronously is the A2A
 protocol's own concern (`pushNotificationConfig`), not this agent's.
 
-**State**: A2A tasks live in `InMemoryTaskStore`, or, when
-`TASK_STORE_ROOT` is set, in a `FileTaskStore` on a persistent volume
-(`a2a_server/task_store.py`), so a task paused for approval survives an
-API restart. Push-notification configs stay in
-`InMemoryPushNotificationConfigStore`. Beyond that the agent stores no
-request state of its own; Temporal's history is the audit trail.
+**State**: one file per task under `TASK_STORE_ROOT` (`a2a_server/task_store.py`),
+so tasks, paused proposals included, outlive the process; without that
+setting the SDK's `InMemoryTaskStore`, whose tasks end with the process.
+Webhook registrations are always in memory
+(`InMemoryPushNotificationConfigStore`): after a restart callers register
+again. Beyond that the agent stores no request state of its own;
+Temporal's history is the audit trail.
 
 **The executor** (`a2a_server/executor.py:AriAgentExecutor.execute()`):
 
@@ -414,9 +415,11 @@ specific, in that agent's own thin `tools/opencode_cli.py`.
 the Messages API) — used only by the planner and `respond`; a fresh client
 is constructed per call since the key is per-request, never global.
 An Anthropic answer is capped at 16000 output tokens, thinking included.
-An answer cut off at its limit raises `LLMOutputTruncated`, so the
-step's normal retry and failure handling applies and no partial answer is
-used.
+An answer that is not whole raises: cut off at its limit or at the context
+window (`LLMOutputTruncated`), refused or stopped by a content filter
+(`LLMRefused`), failed or incomplete (`LLMIncompleteAnswer`). The step's
+normal retry and failure handling applies and no partial answer is used. An
+empty final reply is retried too, then replaced by the workflow's fixed text.
 Unrelated to opencode's own LLM calls, which it manages itself via
 `provider.apiKey` in the per-request `opencode.json`.
 

@@ -588,3 +588,74 @@ async def test_the_result_of_growing_a_pvc_helm_annotates_reads_it_as_rendered_f
     result = await _apply(pa)
     assert result["status"] == "succeeded" and "rendered from Git" in result["drift_notice"]
 
+
+# ---------------------------------------------------------------- amounts relative to the size now
+
+
+@pytest.mark.parametrize(
+    "prompt,storage,computed",
+    [
+        ("add another 10Gi to pvc data-db-0", "20Gi", "10Gi + 10Gi = 20Gi"),
+        ("pvc data-db-0 in namespace shop needs 5Gi more", "15Gi", "10Gi + 5Gi = 15Gi"),
+        ("grow pvc data-db-0 by an extra 10Gi", "20Gi", "10Gi + 10Gi = 20Gi"),
+        ("double the size of pvc data-db-0", "20Gi", "10Gi x 2 = 20Gi"),
+        ("increase the size of pvc data-db-0 by 50%", "15Gi", "10Gi x 1.5 = 15Gi"),
+        ("pvc data-db-0 (10Gi) is full, expand it to 20Gi", "20Gi", None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_amount_to_add_is_never_the_final_size(cluster, prompt, storage, computed):
+    pa = (await _propose(prompt))["pending_action"]
+    assert pa["storage"] == storage and pa["requested"].get("computed") == computed
+    assert computed is None or any(computed in n for n in pa["notes"])
+
+
+@pytest.mark.parametrize(
+    "prompt,reason",
+    [
+        ("shrink pvc data-db-0 by 2Gi", "cannot be made smaller"),
+        ("halve the size of pvc data-db-0", "cannot be made smaller"),
+        ("expand pvc data-db-0 20Gi", "as the size to reach or as an amount to add"),
+        ("resize pvc data-db-0 to 15Gi, the disk has 12Gi used of 14Gi or 16Gi", "several sizes"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_smaller_or_unclear_size_is_refused(cluster, prompt, reason):
+    result = await _propose(prompt)
+    assert reason in result["refusal"]["reason"], result
+
+
+@pytest.mark.asyncio
+async def test_growing_a_disk_is_not_reversible(cluster):
+    assert (await _propose(_GROW))["pending_action"]["reversible"] is False
+
+
+def _rejected(cluster):
+    pvc = _pvc(cluster, "data-db-0")
+    pvc["spec"]["resources"]["requests"]["storage"] = "100Gi"
+    pvc["status"].update(allocatedResources={"storage": "100Gi"}, allocatedResourceStatuses={"storage": "ControllerResizeInfeasible"})
+    return pvc
+
+
+@pytest.mark.asyncio
+async def test_a_resize_the_storage_rejected_is_not_called_under_way(cluster):
+    _rejected(cluster)
+    reason = (await _propose("expand pvc data-db-0 to 120Gi"))["refusal"]["reason"]
+    assert "ControllerResizeInfeasible" in reason and "does not finish on its own" in reason and "above 10Gi and below 100Gi" in reason
+    assert "once it has finished" not in reason
+
+
+@pytest.mark.asyncio
+async def test_a_smaller_size_replaces_the_one_the_storage_rejected(cluster):
+    pvc = _rejected(cluster)
+    pa = await _approved(cluster, "expand pvc data-db-0 to 20Gi")
+    assert pa["replaces_request"] == "100Gi"
+    spec = expand_pvc.ExpandPvc()
+    state = {"pvc": {"uid": pa["pvc_uid"], "requested": "100Gi"}}
+    assert not spec.at_target(pa, state) and spec.at_target(pa, {"pvc": {**state["pvc"], "requested": "20Gi"}})
+    # The state of the rejected attempt is not this change's result.
+    pvc["spec"]["resources"]["requests"]["storage"] = "20Gi"
+    waiting = await rollout.wait_pvc_expanded("shop", "data-db-0", pa["pvc_uid"], "20Gi", 0)
+    assert waiting["status"] == "resize_pending"
+    pvc["status"]["allocatedResources"] = {"storage": "20Gi"}
+    assert (await rollout.wait_pvc_expanded("shop", "data-db-0", pa["pvc_uid"], "20Gi", 0))["status"] == "resize_failed"

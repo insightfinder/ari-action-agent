@@ -31,7 +31,8 @@ capabilities:
     module: k8s_agent.capabilities.check_health
     description: >
       Pod-level health for the resolved Deployment (or StatefulSet,
-      DaemonSet or CronJob), node, namespace or cluster:
+      DaemonSet or CronJob), node, namespace or cluster (its Deployments,
+      StatefulSets and DaemonSets), init containers included:
       pending/unschedulable pods, crash loops with the previous container's
       termination reason and what killed it (OOMKilled, a startup or liveness
       probe, with how long the probe lets it run; for an OOM kill a suggested

@@ -28,8 +28,8 @@ import re
 from common.capabilities_base import StepContext
 from common.llm_json import extract
 
-from ..stepkit import finish, options, refusal, scrubbed_errors
-from ..tools import catalog, discovery, read, table
+from ..stepkit import finish, options, refusal, request_only, request_text, scrubbed_errors, whole_text
+from ..tools import catalog, discovery, read, table, table_filters
 
 _SENTINEL = "QUERY_JSON:"
 _SYSTEM = (
@@ -48,7 +48,7 @@ def _kinds_prompt() -> str:
 
 async def _extract(ctx: StepContext) -> dict:
     user_prompt = (
-        f"Request:\n{ctx.prompt}\n\n"
+        f"{request_text(ctx)}"
         "Kinds you can list, with their columns:\n"
         f"{_kinds_prompt()}\n\n"
         "Use `Container` for per-container CPU/memory requests, limits and usage (one row per container of "
@@ -61,10 +61,20 @@ async def _extract(ctx: StepContext) -> dict:
         '{"kind": "<a kind above, or any other kind the request names>", "namespace": "<namespace the request names, or null for all>", '
         '"label_selector": "<k=v[,k2=v2] exactly as written in the request, or null>", '
         '"filters": [{"column": "<column or header>", "op": "= | != | > | >= | < | <= | contains | not_contains", '
-        '"value": "<value as written in the request>"}], '
+        '"value": "<see below>"}], '
         '"sort": [{"column": "<column or header>", "desc": true|false}], '
         '"columns": ["<column or header>", ...] or null for all, "limit": <int the request states, or null>, '
-        '"reasoning": "<one line>"}'
+        '"reasoning": "<one line>"}\n'
+        "A filter's value is what the request says, unit included (\"1GB\", \"500 millicores\", \"10 minutes\", \"90%\"); code "
+        "converts it. It can also be: null for a field that is not set (no memory limit: memory_limit = null); true or "
+        "false for a yes/no column and for a pod's or workload's `ready` (not ready: ready = false; suspended: suspend = "
+        "true); 0 for none or any (restarted at all: restarts > 0); the name of another column to compare the two in "
+        "each row (usage above the request: memory_usage > memory_request; fewer available than wanted: available < "
+        "replicas; fewer ready than desired: ready < desired). For a duration use the age or time column and the "
+        "duration itself, > for older and < for newer (older than 10 minutes: created_at > \"10 minutes\"). A Pod's "
+        "`status` is what `kubectl get pods` prints (Running, Completed, CrashLoopBackOff, OOMKilled, Error, "
+        "Terminating), its `phase` is Pending, Running, Succeeded or Failed. Give every condition the request states as a "
+        "filter."
     )
     raw = await ctx.tool("llm_complete")(ctx.config["llm"], _SYSTEM, user_prompt)
     try:
@@ -76,12 +86,6 @@ async def _extract(ctx: StepContext) -> dict:
 def _in_prompt(value, prompt: str) -> bool:
     text = str(value if value is not None else "").strip()
     return bool(text) and re.sub(r"\s+", " ", text).casefold() in re.sub(r"\s+", " ", prompt or "").casefold()
-
-
-def _word_in_prompt(word: str, prompt: str) -> bool:
-    """Whether `word` stands in the request on its own: "in" is not stated by "running", nor 5 by "top 50"."""
-    text = re.sub(r"\s+", " ", str(word or "")).strip().lower()
-    return bool(text) and re.search(rf"(?<![\w.-]){re.escape(text)}(?![\w-]|\.\d)", re.sub(r"\s+", " ", prompt or "").lower()) is not None
 
 
 def _number_text(value) -> str:
@@ -130,8 +134,27 @@ _ALL_NAMESPACES = re.compile(
 )
 
 
+async def _views(ctx: StepContext, kind: str, namespace: str | None, selector: str | None) -> tuple[list, dict | None]:
+    """`(views, None)` of a catalog kind, or `([], discovered kind)` when the cluster serves it only in another version
+    than the one the catalog reads: it is then listed as the API server prints it."""
+    try:
+        return await ctx.tool("list_views")(kind, namespace, selector), None
+    except read.KindNotServed:
+        k = catalog.get(kind)
+        try:
+            found = await ctx.tool("resolve_kind")(f"{k.plural}.{k.group}" if k.group else k.plural)
+        except (discovery.UnknownKind, RuntimeError):
+            found = None
+        if found is None or found["api_version"] == k.api_version or "list" not in found["verbs"]:
+            raise
+        return [], found
+
+
 @scrubbed_errors
 async def run(ctx: StepContext) -> dict:
+    ctx = request_only(ctx)
+    # A read may take a namespace or a value the background states ("Namespace: shop"); it changes nothing.
+    stated_in = whole_text(ctx)
     query = await _extract(ctx)
     kind, found, refused = await _find_kind(ctx, query.get("kind"))
     if refused:
@@ -153,7 +176,7 @@ async def run(ctx: StepContext) -> dict:
         for candidate in (query.get("namespace"), ctx.params.get("namespace")):
             if not candidate or namespace:
                 continue
-            if _word_in_prompt(str(candidate), ctx.prompt):
+            if table_filters.word_in(str(candidate), stated_in):
                 namespace = str(candidate)
             elif f"namespace {candidate!r} (not stated in the request)" not in ignored:
                 ignored.append(f"namespace {candidate!r} (not stated in the request)")
@@ -178,7 +201,7 @@ async def run(ctx: StepContext) -> dict:
 
     # ---- label selector: only as written in the request
     selector = query.get("label_selector")
-    if selector and not (re.fullmatch(r"[\w./-]+(!?=[\w./-]*)?(,[\w./-]+(!?=[\w./-]*)?)*", str(selector)) and _in_prompt(selector, ctx.prompt)):
+    if selector and not (re.fullmatch(r"[\w./-]+(!?=[\w./-]*)?(,[\w./-]+(!?=[\w./-]*)?)*", str(selector)) and _in_prompt(selector, stated_in)):
         ignored.append(f"label selector {selector!r} (not written that way in the request)")
         selector = None
 
@@ -186,7 +209,7 @@ async def run(ctx: StepContext) -> dict:
     limit = table.MAX_ROWS
     raw_limit = query.get("limit")
     if isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool) and raw_limit >= 1:
-        if _word_in_prompt(_number_text(raw_limit), ctx.prompt):
+        if table_filters.word_in(_number_text(raw_limit), ctx.prompt):
             limit = min(int(raw_limit), table.MAX_ROWS)
         else:
             ignored.append(f"limit {raw_limit} (not stated in the request)")
@@ -194,11 +217,20 @@ async def run(ctx: StepContext) -> dict:
     # ---- read
     source, types, count, incomplete = "catalog", None, 0, False
     rows: list = []
+
+    async def read_table() -> None:
+        nonlocal source, cols, types, rows, count, incomplete
+        listed = await ctx.tool("list_table")(found["plural"], found["api_version"], namespace, selector)
+        source, cols, types, rows = listed["source"], listed["columns"], listed["types"], listed["rows"]
+        count, incomplete = len(rows), listed["incomplete"]
+
     try:
+        if not found and kind != catalog.CONTAINER:
+            listed, found = await _views(ctx, kind, namespace, selector)
         if found:
-            listed = await ctx.tool("list_table")(found["plural"], found["api_version"], namespace, selector)
-            source, cols, types, rows = listed["source"], listed["columns"], listed["types"], listed["rows"]
-            count, incomplete = len(rows), listed["incomplete"]
+            await read_table()
+            if kind:
+                notes.append(f"this cluster serves {display} as {found['api_version']}, not as {catalog.get(kind).api_version}")
             if source == "fields":
                 notes.append(f"the API server prints no table for {display}: the rows show name, namespace, age and the top-level scalar fields of spec and status")
             else:
@@ -211,7 +243,6 @@ async def run(ctx: StepContext) -> dict:
             rows = table.container_rows(listed, metrics.get("usage"))
             notes.append("one row per container of each pod that is not Succeeded/Failed")
         else:
-            listed = await ctx.tool("list_views")(kind, namespace, selector)
             count, incomplete = len(listed), getattr(listed, "incomplete", False)
             rows = table.rows_from_views(kind, listed)
     except (read.ReadForbidden, read.KindNotServed) as exc:
@@ -222,17 +253,20 @@ async def run(ctx: StepContext) -> dict:
 
     # ---- filters, sort, columns: checked against the columns the read found
     available = f"; columns: {', '.join(cols[:table.MAX_COLUMNS])}" if found else ""
+    column_types = types or {c: table.column_type(display, c) for c in cols}
     filters = []
     for f in query.get("filters") or []:
         if not isinstance(f, dict):
             continue
-        column, op, value = _column(f.get("column"), cols), f.get("op"), f.get("value")
-        if column is None or op not in table.OPS:
-            ignored.append(f"filter {f.get('column')} {op} {value!r} (unknown column or operator{available})")
-        elif not _word_in_prompt(_number_text(value), ctx.prompt):
-            ignored.append(f"filter {f.get('column')} {op} {value!r} (the value is not stated in the request)")
-        else:
-            filters.append({"column": column, "op": op, "value": value})
+        try:
+            applied, note = table_filters.prepare(display, f, lambda name: _column(name, cols), column_types, rows, stated_in)
+        except table_filters.NotApplied as exc:
+            why = f"{exc}{available}" if _column(f.get("column"), cols) is None else str(exc)
+            ignored.append(f"filter {f.get('column')} {f.get('op')} {f.get('value')!r} ({why})")
+            continue
+        filters.append(applied)
+        if note:
+            notes.append(note)
     sort = []
     for s in query.get("sort") or []:
         column = _column(s.get("column"), cols) if isinstance(s, dict) else None

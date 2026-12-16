@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 import common.a2a_server.executor as executor_module  # noqa: E402
@@ -55,12 +56,23 @@ class _Handle:
         return self._result
 
 
+class _RunHandle:
+    """A run looked up by its id, as an API process that did not start it does."""
+
+    def __init__(self, temporal: "FakeTemporal", workflow_id: str):
+        self._temporal, self._id = temporal, workflow_id
+
+    async def cancel(self) -> None:
+        self._temporal.cancelled.append(self._id)
+
+
 class FakeTemporal:
     """Each started workflow gets the next scripted result; by default a proposal first, then a
     completed change for every confirmation."""
 
     def __init__(self, confirmed_results: list[dict] | None = None):
         self.started: list[dict] = []
+        self.cancelled: list[str] = []
         self._confirmed_results = list(confirmed_results or [])
 
     async def start_workflow(self, _run, workflow_input, id, task_queue):  # noqa: A002 - Temporal's own name
@@ -70,6 +82,9 @@ class FakeTemporal:
                 return _Handle(self._confirmed_results.pop(0))
             return _Handle({"status": "completed", "message": "applied", "action_result": {"ran": True}})
         return _Handle({"status": "needs_approval", "message": "please approve", "pending_action": dict(PENDING)})
+
+    def get_workflow_handle(self, workflow_id):
+        return _RunHandle(self, workflow_id)
 
     @property
     def confirmations(self) -> list[dict]:
@@ -96,6 +111,14 @@ def make_client(monkeypatch, temporal: FakeTemporal | None = None, peer=PEER, **
     return TestClient(create_app(), raise_server_exceptions=False, client=peer)
 
 
+def make_async_client(monkeypatch, temporal: FakeTemporal, **env) -> httpx.AsyncClient:
+    """The same app on the test's own event loop, as under uvicorn: a task stays with the SDK from one request to the
+    next. (`TestClient` runs each request on a loop of its own, which ends whatever the request left running.)"""
+    app = make_client(monkeypatch, temporal, **env).app
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False, client=PEER)
+    return httpx.AsyncClient(transport=transport, base_url="http://agent.test", headers=KEY_HEADERS, timeout=20)
+
+
 def headers(**extra) -> dict:
     return {"A2A-Version": "1.0", **extra}
 
@@ -103,16 +126,23 @@ def headers(**extra) -> dict:
 KEY_HEADERS = headers(**{"x-api-key": API_KEY})
 
 
-def send(client: TestClient, data: dict, task: dict | None = None, auth: dict | None = None):
+def message_body(data, task: dict | None = None, **configuration) -> dict:
+    """The body of a send. `data` is the data part; an object also gets the caller's `llm` block."""
+    if isinstance(data, dict):
+        data = {"llm": {"provider": "anthropic", "api_key": LLM_KEY}, **data}
     message = {
         "role": "ROLE_USER",
         "messageId": uuid.uuid4().hex,
-        "parts": [{"text": PROMPT}, {"data": {"llm": {"provider": "anthropic", "api_key": LLM_KEY}, **data}}],
+        "parts": [{"text": PROMPT}, {"data": data}],
     }
     if task:
         message["taskId"] = task["id"]
         message["contextId"] = task["contextId"]
-    return client.post("/message:send", json={"message": message}, headers=auth or KEY_HEADERS)
+    return {"message": message, **({"configuration": configuration} if configuration else {})}
+
+
+def send(client: TestClient, data: dict, task: dict | None = None, auth: dict | None = None):
+    return client.post("/message:send", json=message_body(data, task), headers=auth or KEY_HEADERS)
 
 
 def propose(client: TestClient, auth: dict | None = None) -> dict:

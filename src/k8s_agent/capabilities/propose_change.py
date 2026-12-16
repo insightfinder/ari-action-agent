@@ -15,6 +15,9 @@ what is allowed):
   Y"), the model is asked once which one and to copy out its values, and
   code plans it; when they do not, or the model answers "other", nothing
   changes.
+- A request for more than one change to a workload ("set the image to X and
+  scale to 5") takes the generic path whole: a typed action makes one
+  change, and the other would be lost.
 - Everything else takes the generic path (`actions/kube_operations.py`): a
   change no typed action covers ("other"), a target no typed action is
   offered for (a namespace, the cluster), or a request that is about no
@@ -60,8 +63,9 @@ from common.llm_json import extract
 from .. import actions
 from ..actions import kube_operations, planned, request_level
 from ..actions.base import API_VERSIONS, CLUSTER_SCOPED
-from ..stepkit import finish, options, refusal, resolved_target, scrubbed_errors
-from ..tools import capacity, operations, persistence, policy, quantities, sealing
+from ..actions.node import covers
+from ..stepkit import finish, options, refusal, request_only, request_text, resolved_target, scrubbed_errors
+from ..tools import capacity, governance, operations, persistence, policy, quantities, sealing
 from ..tools.client import api_status, safe_error
 from ..tools.flux import FLUX_KINDS
 
@@ -75,6 +79,41 @@ _SYSTEM = (
 )
 # What the model answers when the request asks for a change none of the typed actions is: the generic path.
 _OTHER = "other"
+
+# The changes to a workload that a request's own words can ask for, each with what reads them, and which of them each
+# typed action makes or brings with it (an image change replaces the pods, so it is the restart asked for beside it).
+# One of these asked for beside the action the model chose, and not among that action's, would be lost.
+_ASKED = {
+    "replicas": policy.asks_replicas,
+    "resources": policy.asks_resources,
+    "image": policy.asks_new_image,
+    "restart": policy.asks_restart,
+    "rollback": policy.asks_rollout_undo,
+    "pod": policy.asks_delete_pod,
+    "pause": policy.asks_rollout_pause,
+    "resume": policy.asks_rollout_resume,
+}
+_COVERED = {
+    "scale": {"replicas"},
+    "set_autoscaler_bounds": {"replicas"},
+    "set_resources": {"resources", "restart", "pod"},
+    "resize_pod": {"resources", "restart", "pod"},
+    "set_image": {"image", "restart", "rollback"},
+    "set_startup_probe": {"restart"},
+    "rollout_restart": {"restart", "pod"},
+    "rollout_undo": {"rollback", "image", "restart"},
+    "delete_pod": {"pod", "restart"},
+    "rollout_pause": {"pause"},
+    "rollout_resume": {"resume", "restart"},
+}
+
+
+def _left_out(action: str | None, prompt: str) -> list[str]:
+    """The changes to the workload the request asks for that `action` (None: no typed action) does not make."""
+    covered = _COVERED.get(action) if action else set()
+    return [] if covered is None else [name for name, asks in _ASKED.items() if name not in covered and asks(prompt)]
+
+
 def _container_summary(workload: dict) -> list[dict]:
     return [{"name": c["name"], "resources": c["resources"]} for c in (workload.get("template") or {}).get("containers") or []]
 
@@ -129,11 +168,12 @@ async def _extract(ctx: StepContext, workload: dict, autoscaler: dict | None) ->
         ),
     }
     user_prompt = (
-        f"Request:\n{ctx.prompt}\n\nCurrent state:\n{context}\n\n"
+        f"{request_text(ctx)}Current state:\n{context}\n\n"
         "Which change does the request ask for?\n"
         + "".join(f"- {spec.name}: {spec.prompt_line}\n" for spec in offered)
         + f"- {_OTHER}: a concrete change that none of the above is, to this workload or to anything else in the "
-        "cluster (another field or kind of object, creating or deleting something, running a command in a pod, ...).\n"
+        "cluster (another field or kind of object, creating or deleting something, running a command in a pod, ...), "
+        "or more than one of the changes above at once.\n"
         + "- none: no concrete change is requested.\n"
         f"End your response with a line reading exactly '{_SENTINEL}' followed by ONLY a JSON object:\n"
         '{"action": ' + " | ".join(f'"{n}"' for n in (*(spec.name for spec in offered), _OTHER, "none")) + ', '
@@ -149,6 +189,9 @@ async def _extract(ctx: StepContext, workload: dict, autoscaler: dict | None) ->
         '"revision": <int or null>, "revision_quote": "<verbatim or null>", '
         + planned.extraction_fields([spec.extract_fields for spec in offered if spec.extract_fields], _BASE_FIELDS)
         + '"reasoning": "<one line>"}\n'
+        "A change from the value now (\"add 2 replicas\", \"up by 2\", \"increase the memory limit by 512Mi\", \"double the memory limit\", \"back 2 "
+        "revisions\") is a concrete change: report the amount as the request writes it, or the value it comes to, and quote the words that state it "
+        "whole, with the word that makes it a change from the value now (\"add 2 replicas\", \"by 512Mi\", \"double the memory limit\").\n"
         "Omit resource fields the request does not name. Quantities use Kubernetes units (e.g. 500m, 2, 4Gi, 512Mi)."
     )
     raw = await ctx.tool("llm_complete")(ctx.config["llm"], _SYSTEM, user_prompt)
@@ -160,8 +203,8 @@ async def _extract(ctx: StepContext, workload: dict, autoscaler: dict | None) ->
 
 def _per_pod_requests(template: dict, override: dict | None = None) -> dict:
     total = {"cpu": 0, "memory": 0}
-    for container in template["containers"]:
-        requests = dict(container["resources"].get("requests") or {})
+    for container in [*template["containers"], *(template.get("sidecars") or [])]:
+        requests = capacity.effective_requests(container["resources"])
         if override and container["name"] == override.get("container"):
             requests.update(override.get("requests") or {})
         for resource in total:
@@ -193,8 +236,7 @@ _SCALE_DOWN_PDB = (
 def _pdb_risks(pdbs: list[dict], pod_labels: dict, message: str) -> list[dict]:
     risks = []
     for pdb in pdbs:
-        selector = pdb.get("selector") or {}
-        if selector and all(pod_labels.get(k) == v for k, v in selector.items()):
+        if covers(pdb, pod_labels):
             risks.append(
                 {
                     "level": "info",
@@ -269,6 +311,21 @@ async def _generic_or_request_level(ctx: StepContext, target: dict, candidates: 
     return planned if planned is not None else await kube_operations.propose(ctx, target, candidates)
 
 
+async def _in_place_generic(ctx: StepContext, target: dict) -> dict:
+    """An in-place change of a pod no typed action resizes (a StatefulSet's or DaemonSet's): written out as operations,
+    and refused when those change the workload's template instead, which would replace the pods."""
+    kind, name = target["kind"], target["name"]
+    result = await _generic_or_request_level(ctx, target, [], exclude=_offered(kind))
+    made = (result.get("pending_action") or {}).get("categories") or []
+    if not any(f"{verb}:{k}" in made for verb in ("patch", "update", "replace", "apply") for k in governance.WORKLOAD_KINDS):
+        return result
+    return refusal(
+        f"The request asks for a running pod of {kind} {target['namespace']}/{name} to be changed in place, and the change written for it "
+        f"would set the {kind}'s pod template, which replaces its pods. Nothing was proposed. Name the pod to resize in place, or ask for "
+        f"the {kind}'s CPU/memory to be changed (that replaces its pods one after another)."
+    )
+
+
 async def propose_pod_delete(ctx: StepContext, namespace: str, name: str) -> dict:
     """`delete_pod` for a pod a request-level delete names, when a Deployment, StatefulSet or DaemonSet owns it: the
     pod is planned as that action plans it, its controller's replacement verified."""
@@ -307,6 +364,7 @@ def _unclear_target(ctx: StepContext, target: dict) -> dict | None:
 
 @scrubbed_errors
 async def run(ctx: StepContext) -> dict:
+    ctx = request_only(ctx)
     target = resolved_target(ctx)
     found = ctx.results.get("find_workload") or {}
     if found.get("named_by") == "model" and found.get("namespace_named") and target.get("namespace"):
@@ -340,12 +398,21 @@ async def run(ctx: StepContext) -> dict:
     if spec is None and change.get("action") not in (None, "", "none"):
         # A change the request asks for that no typed action is ("other", or a name the model made up for it). The
         # request-level actions the model was just offered for this kind are not offered again.
+        if kind in governance.WORKLOAD_KINDS and _left_out(None, ctx.prompt):
+            # One of several changes may be a request-level action's, which would make that one alone.
+            return await kube_operations.propose(ctx, target, [])
         return await _generic_or_request_level(ctx, target, [], exclude=_offered(kind))
     if spec is not None and spec.name == "set_resources" and policy.asks_in_place(ctx.prompt) and kind in actions.REGISTRY["resize_pod"].workload_kinds:
         # Found in ARI chat (2026-11-27): "resize pod X ... in place: cpu limit 100m" extracted as set_resources
         # rolled every pod. A request that asks for an in-place change is never a template change.
         spec = actions.REGISTRY["resize_pod"]
+    elif spec is not None and spec.name == "set_resources" and policy.asks_in_place(ctx.prompt):
+        return await _in_place_generic(ctx, target)
     if spec is not None and not spec.accepts(ctx.prompt):
+        if not spec.fallback and spec.planned_for(kind):
+            # A change that states its values, checked against the request's words whoever plans it: the model may have
+            # named the wrong action for a request the generic path can write out.
+            return await _generic_or_request_level(ctx, target, [], exclude=_offered(kind))
         if not spec.fallback:
             # The model's choice alone never proposes a change the request's own words do not ask for.
             return refusal(spec.not_asked.format(kind=kind, name=name, namespace=namespace or ""), asked_for=spec.name)
@@ -353,6 +420,10 @@ async def run(ctx: StepContext) -> dict:
     if spec is not None and spec.beyond is not None and spec.beyond.search(ctx.prompt):
         # The request states fields this action does not set: written out as operations, every value as stated.
         return await _generic_or_request_level(ctx, target, [], exclude=_offered(kind))
+    if spec is not None and kind in governance.WORKLOAD_KINDS and _left_out(spec.name, ctx.prompt):
+        # The request asks for another change too ("set the image to X and scale to 5"): all of it is written out as
+        # operations of one proposal, so none is dropped unsaid.
+        return await kube_operations.propose(ctx, target, [])
     if spec is None:
         # Nothing is proposed without a value the requester chose; hand back what is configured now
         # so a caller (an engineer, or the on-call coordinator) can ask again with one.
@@ -375,7 +446,11 @@ async def run(ctx: StepContext) -> dict:
 
     if spec.planned_for(kind):
         # Planned as exact operations (`actions/planned.py`): the resolved object is the target.
-        return await spec.propose_request(ctx, {"kind": kind, "namespace": namespace, "name": name}, {"action": spec.name, "params": change})
+        planned_result = await spec.propose_request(ctx, {"kind": kind, "namespace": namespace, "name": name}, {"action": spec.name, "params": change})
+        if planned_result is not None:
+            return planned_result
+        # The action has no field for something the request states: the generic path writes all of it out.
+        return await _generic_or_request_level(ctx, target, [], exclude=_offered(kind))
     target_obj, refused = await spec.resolve_target(ctx, workload, change)
     if refused:
         return refused

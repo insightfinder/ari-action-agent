@@ -9,17 +9,19 @@
   data.
 - Refused when an autoscaler (HPA or KEDA) scales the workload, or when another object controls a StatefulSet (an
   operator's custom resource): either would put its own count back within seconds, so the change would be
-  silently undone. The same holds for any other kind (`scaling_autoscaler`, `refusal.autoscaler` alike).
+  silently undone. The same holds for any other kind (`scaling_autoscaler`, `refusal.autoscaler` alike). An HPA
+  is off while the count is 0, so a scale to 0, or up from 0, is proposed under one (`beside_hpa`).
+- A count stated as a change ("add 2 replicas", "double it") is worked out here from the count now
+  (`amounts.asked`); the proposal shows both.
 - Verified from the workload's own counts: a Deployment's rollout (`wait_rollout`), a StatefulSet's
   `spec.replicas`, `status.replicas` and ready pods all at the target (`rollout.replicas_reached`).
 
 Proposals that carry only `deployment` (every Deployment scale) read as a Deployment scale.
 """
 
-import re
-
 from ..stepkit import options, refusal
-from ..tools import governance, policy
+from ..tools import amounts, governance, policy
+from ..tools.rollout import wanted_replicas
 from . import planned
 from .base import DeploymentAction, Operation, artifact_int, extracted_int as _int, with_uid
 
@@ -41,11 +43,6 @@ def _name(action: dict) -> str | None:
     return action.get("workload") or action.get("deployment")
 
 
-# The request-level gate: "scale <something> to N" or --replicas=N.
-_SCALE_WORDS = (
-    re.compile(r"(?i)(?P<verb>\bscale\b)(?=[^.\n]{0,80}(?:\bto\s+\d+\b|--replicas[= ]\d+|\b\d+\s+replicas?\b))"),
-    re.compile(r"(?P<verb>扩容|缩容|扩到|缩到|副本数)"),
-)
 # What a request calls the kinds the typed plan above covers.
 _TYPED_NAMES = {"deployment", "deployments", "deploy", "statefulset", "statefulsets", "sts"}
 
@@ -64,7 +61,7 @@ class Scale(DeploymentAction, planned.PlannedAction):
     extract_fields = planned.OBJECT_FIELDS + '"replicas": <int or null>, "replicas_quote": "<verbatim words or null>", '
 
     def request_accepts(self, prompt: str) -> bool:
-        return policy._asks(_SCALE_WORDS, prompt, reported=True)
+        return policy.asks_replicas(prompt)
 
     def planned_for(self, kind: str) -> bool:
         return kind not in _KINDS
@@ -77,7 +74,6 @@ class Scale(DeploymentAction, planned.PlannedAction):
         return await planned.propose(ctx, self, target, params)
 
     async def plan_request(self, ctx, target, params):
-        prompt = ctx.prompt
         obj, where = await planned.named_object(ctx, target, params)
         if where["kind"] in _KINDS:
             raise planned.Refuse(f"Ask to scale the {where['kind']} {where['name']} by name in its namespace.")
@@ -92,17 +88,15 @@ class Scale(DeploymentAction, planned.PlannedAction):
         if owner:
             # A Deployment sets its ReplicaSets' counts (an operator its resources') back at once.
             raise planned.Refuse(f"{owner.get('kind')} {owner.get('name')} controls {what} and sets its replica count back: scale the {owner.get('kind')} instead.")
-        autoscaler = await scaling_autoscaler(ctx, where)
-        if autoscaler:
-            return {"result": _autoscaled(where["kind"], where, autoscaler)}
-        replicas = _int(params.get("replicas"))
-        if replicas is None or not policy.quote_in_prompt(params.get("replicas_quote"), prompt, replicas):
-            raise planned.Refuse(f"The request does not state the replica count for {what}.")
-        if replicas < 0:
-            raise planned.Refuse("A replica count cannot be negative.")
         current = (scale.get("spec") or {}).get("replicas")
-        if current == replicas:
-            raise planned.Refuse(f"{what} already has {replicas} replicas: there is nothing to change.")
+        wanted, refused = _requested(ctx, params, what, current)
+        autoscaler = await scaling_autoscaler(ctx, where)
+        beside = beside_hpa(autoscaler, what, current, wanted.units) if autoscaler and wanted else None
+        if autoscaler and beside is None:
+            return {"result": _autoscaled(where["kind"], where, autoscaler)}
+        if refused:
+            return {"result": refused}
+        replicas = wanted.units
         threshold = policy.high_replica_threshold(options(ctx))
         risks = []
         if replicas == 0:
@@ -116,10 +110,13 @@ class Scale(DeploymentAction, planned.PlannedAction):
             "action_name": f"scale {what} to {replicas}",
             "before": {"replicas": current},
             "after": {"replicas": replicas},
+            "fields": {"requested": _stated(wanted)},
+            "notes": [n for n in (wanted.note, beside) if n],
             "risks": risks,
             "risk_tier": "low",
             "target": {"kind": where["kind"], "namespace": where["namespace"], "name": where["name"]},
-            "check": {"kind": where["kind"], "apiVersion": where.get("apiVersion"), "namespace": where["namespace"], "name": where["name"], "replicas": replicas},
+            "check": {"kind": where["kind"], "apiVersion": where.get("apiVersion"), "namespace": where["namespace"], "name": where["name"], "replicas": replicas,
+                      **({"autoscaler": _bounds(autoscaler)} if autoscaler else {})},
             "objects": [obj],
         }
 
@@ -131,6 +128,11 @@ class Scale(DeploymentAction, planned.PlannedAction):
         autoscaler = await scaling_autoscaler(ctx, where)
         if not autoscaler:
             return []
+        if wanted.get("autoscaler"):
+            # Proposed beside an HPA, which is off at 0: still so when the count to reach, or the count now, is 0.
+            scale = await planned.read(ctx, where["kind"], where["namespace"], where["name"], where.get("apiVersion"), "scale") or {}
+            if beside_hpa(autoscaler, "", (scale.get("spec") or {}).get("replicas"), artifact_int(wanted.get("replicas"))):
+                return []
         return [f"{autoscaler.get('kind')} {autoscaler.get('name')} now scales {planned.ref(where['kind'], where['namespace'], where['name'])}, "
                 "and would overwrite a direct replica change within seconds"]
 
@@ -140,7 +142,7 @@ class Scale(DeploymentAction, planned.PlannedAction):
         async def probe():
             scale = await planned.read(ctx, wanted["kind"], wanted.get("namespace"), wanted["name"], wanted.get("apiVersion"), "scale") or {}
             now = (scale.get("status") or {}).get("replicas")
-            return now == wanted["replicas"], now
+            return now == wanted_replicas({"replicas": now}, wanted), now
 
         reached, now = await planned.wait_for(deadline, probe)
         if reached:
@@ -210,11 +212,13 @@ class Scale(DeploymentAction, planned.PlannedAction):
                 **{k: proposal.get(k) for k in ("action", "namespace", "deployment", "workload")},
                 "workload_kind": "StatefulSet",
                 "replicas": artifact_int(proposal["replicas"]),
+                **({"autoscaler": proposal["autoscaler"]} if proposal.get("autoscaler") else {}),
                 "uid": (proposal.get("snapshot") or {}).get("uid"),
             }
         return {
             **{k: proposal.get(k) for k in ("action", "namespace", "deployment")},
             "replicas": artifact_int(proposal["replicas"]),
+            **({"autoscaler": proposal["autoscaler"]} if proposal.get("autoscaler") else {}),
             "uid": (proposal.get("snapshot") or {}).get("deployment_uid"),
         }
 
@@ -261,7 +265,7 @@ class Scale(DeploymentAction, planned.PlannedAction):
         return {"kind": _kind(action), "namespace": action.get("namespace"), "name": _name(action), "paths": [["f:spec", "f:replicas"]]}
 
     def verify_target(self, action):
-        return {"kind": "replicas", "replicas": action["replicas"]}
+        return {"kind": "replicas", "replicas": action["replicas"], **({"autoscaler": action["autoscaler"]} if action.get("autoscaler") else {})}
 
     async def verify(self, ctx, action, proposal, before, applied_at, max_wait):
         if _kind(action) != "StatefulSet":
@@ -284,6 +288,28 @@ _ZERO_RISK = {
     "level": "critical",
     "message": "Scaling to 0 replicas stops every pod of this Deployment: it serves nothing until it is scaled up again.",
 }
+
+
+def beside_hpa(autoscaler: dict, ref: str, current: int | None, replicas: int) -> str | None:
+    """What an HPA does with a scale to 0 or up from 0, for the proposal; None when the autoscaler would overwrite the
+    count. An HPA with a minimum of 1 or more does nothing while the count is 0; KEDA scales from and to 0 itself."""
+    if autoscaler.get("kind") != "HorizontalPodAutoscaler" or str(autoscaler.get("name") or "").startswith(governance.KEDA_GENERATED_HPA_PREFIX):
+        return None
+    if autoscaler.get("min") == 0 or (replicas != 0 and current != 0):
+        return None
+    hpa, bounds = f"HorizontalPodAutoscaler {autoscaler.get('name')}", f"min {autoscaler.get('min') or 1}, max {autoscaler.get('max')}"
+    if replicas == 0:
+        return f"{hpa} ({bounds}) is off while the replica count is 0: {ref} stays at 0 until it is scaled up again, and the HPA takes over from then on."
+    return f"{hpa} ({bounds}) was off at 0 replicas and takes over once there are pods: it then moves the count of {ref} within its bounds as the load asks."
+
+
+def _bounds(autoscaler: dict) -> dict:
+    return {k: autoscaler.get(k) for k in ("kind", "name", "min", "max")}
+
+
+def _stated(wanted: amounts.Asked) -> dict | None:
+    """The proposal's `requested`: the words of a relative request and the sum, or None when it states the count itself."""
+    return {"replicas": wanted.words, "computed": wanted.computed} if wanted.relative else None
 
 
 def _autoscaled(kind: str, w: dict, autoscaler: dict) -> dict:
@@ -332,27 +358,35 @@ async def scaling_autoscaler(ctx, where: dict) -> dict | None:
     return None
 
 
-def _requested(ctx, change, ref: str, current) -> tuple[int | None, dict | None]:
-    replicas = _int(change.get("replicas"))
-    if replicas is None or not policy.quote_in_prompt(change.get("replicas_quote"), ctx.prompt, replicas):
-        return None, refusal("The request does not state a replica count explicitly enough to act on.")
-    if replicas < 0:
-        return None, refusal(f"A replica count cannot be negative (requested {replicas}).")
-    if replicas == current:
-        return None, refusal(f"{ref} already runs {replicas} replica(s); nothing to change.")
-    return replicas, None
+def _requested(ctx, change, ref: str, current) -> tuple[amounts.Asked | None, dict | None]:
+    stated = _int(change.get("replicas"))
+    if stated is not None and stated < 0:
+        return None, refusal(f"A replica count cannot be negative (requested {stated}).")
+    wanted, problem = amounts.asked(ctx.prompt, change.get("replicas_quote"), change.get("replicas"), current, None, f"the replica count of {ref}")
+    if wanted is None:
+        return None, refusal(problem or f"The request does not state the replica count for {ref} explicitly enough to act on.")
+    if wanted.units == current:
+        return None, refusal(f"{ref} already has {current} replicas; nothing to change.")
+    return wanted, None
 
 
 def _plan_scale(ctx, dep, autoscaler, change, threshold):
-    if autoscaler:
+    ref = f"{dep['namespace']}/{dep['name']}"
+    wanted, refused = _requested(ctx, change, ref, dep["replicas"])
+    beside = beside_hpa(autoscaler, ref, dep["replicas"], wanted.units) if autoscaler and wanted else None
+    if autoscaler and beside is None:
         return None, _autoscaled("Deployment", dep, autoscaler)
-    replicas, refused = _requested(ctx, change, f"{dep['namespace']}/{dep['name']}", dep["replicas"])
     if refused:
         return None, refused
+    replicas = wanted.units
     action = {"action": "scale", "namespace": dep["namespace"], "deployment": dep["name"], "replicas": replicas}
+    if beside and replicas:
+        action["autoscaler"] = _bounds(autoscaler)  # its verification accepts the count the HPA then picks
     facts = {
         "before": {"replicas": dep["replicas"]},
         "after": {"replicas": replicas},
+        "requested": _stated(wanted),
+        "notes": [n for n in (wanted.note, beside) if n],
         "scale_down": replicas < dep["replicas"],
         "high_replicas": replicas > threshold,
         "risks": [_ZERO_RISK] if replicas == 0 else [],
@@ -367,8 +401,6 @@ def _plan_scale(ctx, dep, autoscaler, change, threshold):
 def _plan_statefulset(ctx, state, change, env):
     w = state["workload"]
     ref = f"{w['namespace']}/{w['name']}"
-    if state.get("autoscaler"):
-        return None, _autoscaled("StatefulSet", w, state["autoscaler"])
     if w.get("controller"):
         owner = w["controller"]
         return None, refusal(
@@ -377,10 +409,14 @@ def _plan_statefulset(ctx, state, change, env):
             f"the {owner.get('kind')} instead.",
             controller=owner,
         )
-    current = w["replicas"]
-    replicas, refused = _requested(ctx, change, ref, current)
+    current, autoscaler = w["replicas"], state.get("autoscaler")
+    wanted, refused = _requested(ctx, change, ref, current)
+    beside = beside_hpa(autoscaler, ref, current, wanted.units) if autoscaler and wanted else None
+    if autoscaler and beside is None:
+        return None, _autoscaled("StatefulSet", w, autoscaler)
     if refused:
         return None, refused
+    replicas = wanted.units
     action = {
         "action": "scale",
         "namespace": w["namespace"],
@@ -389,16 +425,19 @@ def _plan_statefulset(ctx, state, change, env):
         "workload": w["name"],
         "replicas": replicas,
     }
+    if beside and replicas:
+        action["autoscaler"] = _bounds(autoscaler)
     risks, notes = _statefulset_effects(w, current, replicas, state)
     facts = {
         "kind": "StatefulSet",
         "before": {"replicas": current},
         "after": {"replicas": replicas},
+        "requested": _stated(wanted),
         "scale_down": replicas < current,
         "high_replicas": replicas > env["threshold"],
         "new_pods": max(0, replicas - current),
         "risks": risks,
-        "notes": notes,
+        "notes": [n for n in (wanted.note, beside) if n] + notes,
         "changed_object": {"kind": "StatefulSet", "name": w["name"], "labels": w.get("labels") or {}, "annotations": w.get("annotations") or {}},
         "rendered_changes": [{"object": f"StatefulSet {ref}", "field": "spec.replicas", "from": current, "to": replicas}],
         "action_name": f"Scale StatefulSet {ref} from {current} to {replicas} replicas",

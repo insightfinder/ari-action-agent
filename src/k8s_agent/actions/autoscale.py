@@ -1,15 +1,16 @@
 """`autoscale`: create a HorizontalPodAutoscaler for a workload (`kubectl autoscale`).
 
 The bounds come from the request, each backed by its own words: the maximum always, the minimum when it gives one
-(the HPA's default, 1, otherwise), the CPU utilization target when it gives one (the HPA controller's default, 80%,
-otherwise). The HPA takes the workload's name unless the request names it.
+(the HPA's default, 1, otherwise), the CPU and memory utilization targets it gives (with neither, the HPA
+controller's default, 80% CPU). Another metric, or an absolute amount, goes the generic way. The HPA takes the workload's name unless the request names it.
 
 Refused when it could not work or is not asked: the workload has no scale subresource; another object controls it
 (a Deployment's ReplicaSet, an operator's StatefulSet: its controller sets the replica count back; as for `scale`, a
 Deployment is not judged by its owner); an HPA or a KEDA
 ScaledObject already scales it (change its bounds with `set_autoscaler_bounds`, or delete it, instead); an HPA of
-that name exists; a container of the pod template has no CPU request (CPU utilization is a share of the request, so
-the HPA could never compute it); min above max. Not having a metrics API is a risk: the HPA is created and waits
+that name exists; a container's pods have no request for the resource a target is about (utilization is a share of the
+request, so the HPA could never compute it; a limit, or a LimitRange of the namespace, gives pods a request too); min
+above max. Not having a metrics API is a risk: the HPA is created and waits
 for one. The check after the write reads the HPA's conditions.
 """
 
@@ -26,10 +27,53 @@ _HPA_VERSION = "autoscaling/v2"
 _AUTOSCALE_WORDS = (
     re.compile(
         r"(?i)(?P<verb>\bkubectl\s+autoscale\b|\bautoscale\b|\b(?:add|create|put|attach|set\s+up|enable|turn\s+on|configure)\s+(?:an?\s+|the\s+)?"
-        r"(?:hpa|horizontal\s*pod\s*autoscaler|autoscal(?:er|ing))\b)"
+        r"(?:hpa|horizontal\s*pod\s*autoscaler|autoscal(?:er|ing))\b"
+        # "give deployment web an autoscaler with min 2 and max 6", "scale deployment web automatically between 2 and 6"
+        rf"|\bgive\b(?!\s+(?:me|us)\b)(?={policy._IN}{{0,160}}\s(?:an?|the)\s+(?:[\w-]+\s+)?(?:hpa|horizontal\s*pod\s*autoscaler|autoscal(?:er|ing))\b)"
+        rf"|\bscale\b(?={policy._IN}{{0,160}}\bautomatically\b))"
     ),
     re.compile(r"(?P<verb>(?:开启|启用|配置|添加|创建)(?:水平)?自动扩缩容|(?:创建|添加)\s*hpa)"),
 )
+
+
+# "from 2 to 6", "between 2 and 6", "2 to 6 replicas": the bounds of a new autoscaler. There is no current value the first
+# number could be, as there is in a request to change a count.
+_RANGE = re.compile(
+    r"(?i)(?:\b(?:from|between)\s+(\d+)\s*(?:to|and|-|–)\s*(\d+)(?![\w.]|\s*(?:%|percent))"
+    r"|(?<![\w.-])(\d+)\s*(?:to|-|–)\s*(\d+)\s+(?:replicas?|pods?|instances?)\b)"
+)
+_MINIMUM = re.compile(r"(?i)(?:(?<![\w])min(?:imum)?(?:[\s-]*replicas?)?|\bat\s+least)\s*(?:[=:]|\bof\b|\bis\b|\bto\b)?\s*(\d+)(?![\w.%])")
+_PERCENT = re.compile(r"(?i)(?<![\w.])(\d{1,3})\s*(?:%|percent\b)")
+_RESOURCE = re.compile(r"(?i)(?<![\w-])(?:(cpu)|(memory|mem))(?![\w-])")
+
+
+def _range(prompt: str) -> tuple[int, int] | None:
+    m = _RANGE.search(prompt or "")
+    return (int(m.group(1) or m.group(3)), int(m.group(2) or m.group(4))) if m else None
+
+
+def _percents(prompt: str) -> tuple[dict, set[int]]:
+    """`(targets, every percentage written)`: `targets` is the percentage the request writes for "cpu" and "memory", from the
+    parts of it that name one of them and one percentage ("70% cpu and memory at 80%")."""
+    targets: dict[str, int] = {}
+    for part in re.split(r"(?i)[,;\n]|\.(?:\s|$)|\b(?:and|plus|or)\b", prompt or ""):
+        named = {"cpu" if m.group(1) else "memory" for m in _RESOURCE.finditer(part)}
+        numbers = {int(m.group(1)) for m in _PERCENT.finditer(part)}
+        if len(named) == 1 and len(numbers) == 1:
+            targets[named.pop()] = numbers.pop()
+    return targets, {int(m.group(1)) for m in _PERCENT.finditer(prompt or "")}
+
+
+async def _unrequested(ctx, namespace: str, containers: list[dict], resource: str) -> list[str]:
+    """The containers whose pods have no request for `resource`. The API server gives a pod's container the limit as its
+    request when it states only that, and a LimitRange of the namespace gives one to a container that states neither."""
+    missing = [c.get("name") for c in containers if not any(((c.get("resources") or {}).get(part) or {}).get(resource) for part in ("requests", "limits"))]
+    if missing:
+        for found in await planned.listing(ctx, "LimitRange", namespace, quiet=True):
+            for item in (found.get("spec") or {}).get("limits") or []:
+                if item.get("type") == "Container" and any((item.get(part) or {}).get(resource) for part in ("defaultRequest", "default")):
+                    return []
+    return missing
 
 
 def _targets(ref: dict, kind: str, name: str) -> bool:
@@ -41,10 +85,16 @@ class Autoscale(PlannedAction):
     verbs = ("create",)
     request_family = "autoscale"
     workload_kinds = ("Deployment", "StatefulSet")
-    prompt_line = "create a HorizontalPodAutoscaler for a workload (kubectl autoscale: min, max, CPU target)."
+    prompt_line = "create a HorizontalPodAutoscaler for a workload (kubectl autoscale: min, max, CPU and memory utilization targets)."
+    # Any other metric, an absolute amount and the scaling behaviour: no field here, the generic path writes them.
+    beyond = re.compile(
+        r"(?i)\b(?:requests?\s+per\s+second|rps|qps|queue\s+(?:length|depth|size)|latency|(?:custom|external|pods?|object)\s+metrics?|prometheus)\b"
+        r"|\bstabili[sz]ation\b|\bcool\s*-?\s*down\b|\bscal(?:e|ing)[\s-]?(?:down|up)\s+(?:polic|behaviou?r|window|delay|rate)|\bbehaviou?r\b"
+        r"|\b(?:memory|mem)\b[^.,;\n]{0,30}?\b\d+(?:\.\d+)?\s*[kmgt]i?b?\b|\bcpu\b[^.,;\n]{0,30}?\b\d+m\b|\b\d+(?:\.\d+)?\s*(?:[kmgt]i?b?\s+(?:of\s+)?(?:memory|mem)|m\s+(?:of\s+)?cpu)\b"
+    )
     extract_fields = planned.OBJECT_FIELDS + (
         '"min": <int or null>, "min_quote": "<verbatim or null>", "max": <int or null>, "max_quote": "<verbatim or null>", '
-        '"cpu_percent": <int or null>, "cpu_percent_quote": "<verbatim words stating the CPU target, or null>", '
+        '"cpu_percent": <int or null>, "cpu_percent_quote": "<verbatim words stating the CPU target, or null>", "memory_percent": <int or null: the memory utilization target>, '
         '"hpa_name": "<the autoscaler\'s name only when the request names one, or null>", '
     )
     not_asked = "The request does not ask to autoscale {kind} {name}."
@@ -70,7 +120,10 @@ class Autoscale(PlannedAction):
         if maximum is None or not policy.quote_in_prompt(params.get("max_quote"), prompt, maximum):
             raise Refuse(f"The request does not state the maximum replica count for the autoscaler of {what}.")
         minimum = extracted_int(params.get("min"))
-        if params.get("min") is not None and (minimum is None or not policy.quote_in_prompt(params.get("min_quote"), prompt, minimum)):
+        ranged = minimum is not None and _range(prompt) == (minimum, maximum)
+        if minimum is None and (_range(prompt) or _MINIMUM.search(prompt)):
+            raise Refuse(f"The request writes a minimum for the autoscaler of {what} that was not read from it. State it as \"min N, max M\".")
+        if params.get("min") is not None and not ranged and (minimum is None or not policy.quote_in_prompt(params.get("min_quote"), prompt, minimum)):
             raise Refuse(f"The request does not state the minimum replica count for the autoscaler of {what} as written.")
         cpu = extracted_int(params.get("cpu_percent"))
         if params.get("cpu_percent") is not None and (cpu is None or not policy.quote_in_prompt(params.get("cpu_percent_quote"), prompt, cpu)):
@@ -80,7 +133,7 @@ class Autoscale(PlannedAction):
         # Each value bound to its own field by the words it is quoted from ("cpu 80%" is never the maximum).
         given = {"max": maximum, "min": minimum, "cpu": cpu}
         for field, label in (("max", "maximum replica count"), ("min", "minimum replica count"), ("cpu", "CPU target")):
-            if given[field] is None:
+            if given[field] is None or (ranged and field != "cpu"):
                 continue
             quote = params.get("cpu_percent_quote" if field == "cpu" else f"{field}_quote")
             others = [w for f, words in policy.BOUND_WORDS.items() if f != field for w in words]
@@ -91,6 +144,15 @@ class Autoscale(PlannedAction):
             raise Refuse(f"The minimum ({minimum}) is above the maximum ({maximum}).")
         if cpu is not None and cpu < 1:
             raise Refuse("A CPU utilization target is at least 1%.")
+        memory = extracted_int(params.get("memory_percent"))
+        stated_targets, percents = _percents(prompt)
+        if params.get("memory_percent") is not None and (memory is None or memory < 1 or stated_targets.get("memory") != memory):
+            raise Refuse(f"The request does not state the memory target for the autoscaler of {what} as written (\"memory at 80%\").")
+        if cpu is not None and "memory" in stated_targets and stated_targets.get("cpu") != cpu:
+            raise Refuse(f"The request does not state {cpu}% as the CPU target for the autoscaler of {what}: it writes {stated_targets['memory']}% for memory.")
+        unread = sorted(percents - {cpu, memory})
+        if unread:
+            raise Refuse(f"The request writes {', '.join(f'{n}%' for n in unread)}, which was read as no target of the autoscaler. State each target with its resource (\"cpu at 70%\", \"memory at 80%\").")
         hpa_name = params.get("hpa_name") or name
         if params.get("hpa_name") and (not planned.dns_subdomain(hpa_name) or not planned.stated(prompt, hpa_name)):
             raise Refuse(f"The request does not name the autoscaler {hpa_name!r} as written.")
@@ -104,12 +166,14 @@ class Autoscale(PlannedAction):
             if _targets((so.get("spec") or {}).get("scaleTargetRef") or {}, kind, name):
                 raise Refuse(f"KEDA ScaledObject {meta(so).get('name')} already scales {what}: change its bounds (set_autoscaler_bounds) or delete it instead.")
         containers = [c for c in nested(obj, pod_spec_path(kind)).get("containers") or [] if isinstance(c, dict)]
-        missing = [c.get("name") for c in containers if not ((c.get("resources") or {}).get("requests") or {}).get("cpu")]
-        if missing:
-            raise Refuse(
-                f"Container(s) {', '.join(missing)} of {what} have no CPU request: CPU utilization is a share of the request, so the "
-                "autoscaler could never compute it. Set a CPU request first (set_resources)."
-            )
+        # With no target at all the controller's default is one for CPU.
+        for resource, shown_as, used in (("cpu", "CPU", cpu is not None or memory is None), ("memory", "memory", memory is not None)):
+            missing = await _unrequested(ctx, namespace, containers, resource) if used else []
+            if missing:
+                raise Refuse(
+                    f"Container(s) {', '.join(missing)} of {what} have no {shown_as} request: {shown_as} utilization is a share of the request, so the "
+                    f"autoscaler could never compute it. Set a {shown_as} request first (set_resources)."
+                )
 
         risks, notes = [], []
         top = await ctx.tool("kube_read")({"verb": "top", "kind": "pods", "namespace": namespace, "limit": 1})
@@ -124,7 +188,7 @@ class Autoscale(PlannedAction):
         risks.append({"level": "medium", "message": f"From now on the autoscaler sets the replica count of {what}; a manual scale is overwritten."})
         if minimum is None:
             notes.append("No minimum was stated: the autoscaler's default, 1, applies.")
-        if cpu is None:
+        if cpu is None and memory is None:
             notes.append(f"No CPU target was stated: the autoscaler controller's default, {DEFAULT_CPU_PERCENT}% of the CPU request, applies.")
         api_version = where.get("apiVersion") or API_VERSIONS.get(kind)
         if not api_version:
@@ -132,15 +196,19 @@ class Autoscale(PlannedAction):
         spec = {"scaleTargetRef": {"apiVersion": api_version, "kind": kind, "name": name}, "maxReplicas": maximum}
         if minimum is not None:
             spec["minReplicas"] = minimum
-        if cpu is not None:
-            spec["metrics"] = [{"type": "Resource", "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": cpu}}}]
+        metrics = [{"type": "Resource", "resource": {"name": resource, "target": {"type": "Utilization", "averageUtilization": value}}}
+                   for resource, value in (("cpu", cpu), ("memory", memory)) if value is not None]
+        if metrics:
+            spec["metrics"] = metrics
+        cpu_shown = cpu if cpu is not None or memory is not None else DEFAULT_CPU_PERCENT
+        target_text = ", ".join(f"{label} {value}%" for label, value in (("CPU", cpu_shown), ("memory", memory)) if value is not None)
         body = {"apiVersion": _HPA_VERSION, "kind": "HorizontalPodAutoscaler", "metadata": {"name": hpa_name, "namespace": namespace}, "spec": spec}
         op = {"verb": "create", "apiVersion": _HPA_VERSION, "kind": "HorizontalPodAutoscaler", "namespace": namespace, "name": hpa_name, "body": body}
         return {
             "operations": [op],
-            "action_name": f"autoscale {what}: min {low}, max {maximum}, CPU {cpu if cpu is not None else DEFAULT_CPU_PERCENT}%",
+            "action_name": f"autoscale {what}: min {low}, max {maximum}, {target_text}",
             "before": {"replicas": current, "autoscaler": None},
-            "after": {"autoscaler": hpa_name, "min": low, "max": maximum, "cpu_percent": cpu if cpu is not None else DEFAULT_CPU_PERCENT},
+            "after": {"autoscaler": hpa_name, "min": low, "max": maximum, "cpu_percent": cpu_shown, **({"memory_percent": memory} if memory is not None else {})},
             "risks": risks,
             "notes": notes,
             "risk_tier": "medium",

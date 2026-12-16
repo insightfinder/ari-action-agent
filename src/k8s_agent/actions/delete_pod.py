@@ -40,7 +40,7 @@ class DeletePod(ActionSpec):
     reversible = False
     prompt_line = (
         "delete ONE pod so its controller replaces it — also what restarting one named pod means. Only when the "
-        "request asks for a pod to be deleted or restarted; report the pod name exactly as written in the request."
+        "request asks for a pod to be deleted or restarted (an eviction is another change); report the pod name exactly as written in the request."
     )
     not_asked = (
         "The request does not itself ask for a pod to be deleted, so nothing was proposed. To have one proposed, "

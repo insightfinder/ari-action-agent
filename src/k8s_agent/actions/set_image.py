@@ -21,7 +21,7 @@ from ..stepkit import refusal
 from ..tools import governance, ownership, policy
 from .base import ActionSpec, Operation, with_uid
 from .planned import stated
-from .rollout_restart import rollout_blocked, rollout_effects, workload_pods
+from .rollout_restart import not_ready_pods, rollout_blocked, rollout_effects, which_pods
 
 
 def _images(template: dict | None) -> dict:
@@ -47,7 +47,7 @@ class SetImage(ActionSpec):
 
     async def load_state(self, ctx, target):
         view = await ctx.tool("get_workload")(target["kind"], target["namespace"], target["name"])
-        return {"workload": view, **({"deployment": view} if target["kind"] == "Deployment" else {})}
+        return {"workload": view, "not_ready": await not_ready_pods(ctx, view), **({"deployment": view} if target["kind"] == "Deployment" else {})}
 
     def target(self, action):
         return {"kind": action.get("workload_kind") or "Deployment", "namespace": action.get("namespace"), "name": action.get("workload")}
@@ -107,13 +107,12 @@ class SetImage(ActionSpec):
             return None, refusal(why_not or "The request does not state the new image; nothing was proposed.")
         if image == current:
             return None, refusal(f"Container {container} of {ref} already runs {image}; nothing to change.")
-        pods = workload_pods(w)
-        risks, notes = rollout_effects(w)
+        risks, notes = rollout_effects(w, state.get("not_ready"))
         risks.append(
             {
                 "level": "high",
                 "message": f"The code container {container} runs changes, from {current} to {image}: whatever that image "
-                "does differently (or fails to do) runs on every pod.",
+                f"does differently (or fails to do) runs on {which_pods(w)}.",
             }
         )
         old_repo, new_repo = policy.split_image(current or "")[0], policy.split_image(image)[0]
@@ -146,7 +145,7 @@ class SetImage(ActionSpec):
             "high_replicas": False,
             "new_pods": 0,
             "rolls_pods": True,
-            "roll_message": f"An image change replaces every pod of this {kind} ({pods}).",
+            "roll_message": f"An image change replaces {which_pods(w)}.",
             "risks": risks,
             "notes": notes,
             "changed_object": {"kind": kind, "name": w["name"], "labels": w.get("labels") or {}, "annotations": w.get("annotations") or {}},

@@ -30,7 +30,7 @@ from k8s_agent.capabilities import (  # noqa: E402
     find_workload,
     propose_change,
 )
-from k8s_agent.tools import read, rollout, write  # noqa: E402
+from k8s_agent.tools import client, read, rollout, views, write  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 
 def _cluster(**overrides):
@@ -420,10 +420,10 @@ async def test_scale_proposal_dry_runs_and_pauses(cluster):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replicas,quote", [(-1, "to -1"), (5, "to five")])
+@pytest.mark.parametrize("replicas,quote", [(-1, "to -1"), (5, "to a few")])
 async def test_scale_refuses_negative_and_unquoted_numbers(cluster, replicas, quote):
     llm = ScriptedLLM(_change(action="scale", replicas=replicas, replicas_quote=quote))
-    result = await propose_change.run(_ctx("propose_change", "scale checkout to -1 please, to five", results=_resolved("checkout"), llm=llm))
+    result = await propose_change.run(_ctx("propose_change", "scale checkout to -1 please, to a few", results=_resolved("checkout"), llm=llm))
     assert "refusal" in result and "pending_action" not in result
     assert not cluster.patches
 
@@ -1462,3 +1462,116 @@ async def test_a_quote_of_a_whole_name_fits_that_workload_only(cluster):
     _web_pair(cluster)
     result = await find_workload.run(_ctx("find_workload", "scale pay-api and keep pay-api-gateway as is", llm=_picked("pay-api", "pay-api")))
     assert result["unique_in_request"] is True and result["quote_fits"] == ["shop/pay-api"]
+
+
+# ---------------------------------------------------------------- init containers, StatefulSets and DaemonSets in health
+
+
+def _init_pod(name, *init, sidecar=False, app="checkout", phase="Pending", containers=None, created=None):
+    """A pod whose init container is in the state of each container status of `init`."""
+    pod = fx.pod(name, app=app, phase=phase, created=created, containers=containers or [{"name": "app", "ready": False, "restartCount": 0, "state": {"waiting": {"reason": "PodInitializing"}}}])
+    pod["spec"]["initContainers"] = [{"name": c["name"], "resources": {"requests": {"cpu": "100m", "memory": "64Mi"}}, **({"restartPolicy": "Always"} if sidecar else {})} for c in init]
+    pod["status"]["initContainerStatuses"] = list(init)
+    return pod
+
+
+CRASHING_INIT = {"name": "migrate", "ready": False, "restartCount": 6, "state": {"waiting": {"reason": "CrashLoopBackOff"}}, "lastState": {"terminated": {"reason": "OOMKilled", "exitCode": 137}}}
+
+
+async def _health_of_shop(cluster, **options):
+    return (await check_health.run(_ctx("check_health", "health of shop", results=_shop(), options={"include_logs": False, **options})))["report"]
+
+
+async def _alone(cluster, *pods, **objects):
+    cluster.objects.update({"Pod": list(pods), "Deployment": [], "Event": [], **objects})
+    return await _health_of_shop(cluster)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_init_container_is_found_and_named_as_one(cluster):
+    pod = _init_pod("checkout-9", CRASHING_INIT)
+    pod["spec"]["initContainers"][0]["resources"]["limits"] = {"memory": "128Mi"}
+    report = await _alone(cluster, pod)
+    [finding] = [f for f in report["findings"] if f["kind"] == "Pod"]
+    assert finding["severity"] == "critical" and finding["reason"] == "CrashLoopBackOff (OOMKilled)" and finding["container"] == "migrate"
+    assert "init container" in finding["evidence"] and finding["init_container"] is True and report["summary"]["pods_unhealthy"] == 1
+    assert (finding["suggestion"]["from"], finding["suggestion"]["to"]) == ("128Mi", "256Mi")
+
+
+@pytest.mark.parametrize("state", [
+    {"running": {"startedAt": fx.iso(1)}}, {"waiting": {"reason": "PodInitializing"}}, {"terminated": {"exitCode": 0, "reason": "Completed"}},
+])
+@pytest.mark.asyncio
+async def test_an_init_container_at_work_is_no_finding(cluster, state):
+    report = await _alone(cluster, _init_pod("checkout-9", {"name": "migrate", "ready": False, "restartCount": 0, "state": state}, created=fx.iso(1)))
+    assert not [f for f in report["findings"] if f.get("container") == "migrate"]
+
+
+@pytest.mark.asyncio
+async def test_a_sidecar_counts_like_a_container_until_the_pod_is_over(cluster):
+    running = [{"name": "app", "ready": True, "restartCount": 0, "state": {"running": {"startedAt": fx.iso(30)}}}]
+    proxy = {"name": "proxy", "ready": False, "restartCount": 7, "state": {"waiting": {"reason": "CrashLoopBackOff"}}}
+    report = await _alone(cluster, _init_pod("checkout-9", proxy, sidecar=True, phase="Running", containers=running))
+    assert [(f["container"], "sidecar" in f["evidence"]) for f in report["findings"] if f["severity"] == "critical"] == [("proxy", True)]
+    stopped = {"name": "proxy", "ready": False, "restartCount": 0, "state": {"terminated": {"exitCode": 143, "reason": "Error"}}}
+    ended = [{"name": "app", "ready": False, "restartCount": 0, "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}]
+    report = await _alone(cluster, _init_pod("checkout-9", stopped, sidecar=True, phase="Succeeded", containers=ended))
+    assert not [f for f in report["findings"] if f.get("container") == "proxy"]
+
+
+def test_a_pods_view_lists_its_init_containers_and_counts_a_sidecars_requests():
+    view = views.pod_view(_init_pod("p", {"name": "proxy", "ready": True, "restartCount": 2, "state": {"running": {"startedAt": fx.iso(1)}}}, sidecar=True))
+    [entry] = view["init_containers"]
+    assert entry.pop("sidecar") is True and set(entry) == set(view["containers"][0]) and entry["restart_count"] == 2
+    assert view["requests"] == [{"cpu": "500m", "memory": "1Gi"}, {"cpu": "100m", "memory": "64Mi"}] and set(view["resources"]) == {"app"}
+    plain = views.pod_view(_init_pod("p", {"name": "migrate", "ready": True, "restartCount": 0, "state": {"terminated": {"exitCode": 0}}}))
+    assert "sidecar" not in plain["init_containers"][0] and plain["requests"] == [{"cpu": "500m", "memory": "1Gi"}]
+
+
+def _short(workload, ready):
+    key = "numberReady" if workload["kind"] == "DaemonSet" else "readyReplicas"
+    workload["status"][key] = ready
+    return workload
+
+
+@pytest.mark.asyncio
+async def test_a_namespaces_health_covers_its_statefulsets_and_daemonsets(cluster):
+    report = await _alone(cluster, StatefulSet=[_short(fx.statefulset("db", replicas=3), 1), fx.statefulset("cache")], DaemonSet=[_short(fx.daemonset("agent", desired=2), 0)])
+    found = {(f["kind"], f["name"]): (f["severity"], f["evidence"]) for f in report["findings"]}
+    assert found[("StatefulSet", "db")][0] == found[("DaemonSet", "agent")][0] == "warning" and "1/3" in found[("StatefulSet", "db")][1]
+    assert ("StatefulSet", "cache") not in found
+    assert (report["summary"]["workloads"], report["summary"]["workloads_degraded"], report["summary"]["deployments_degraded"]) == (3, 2, 0)
+
+
+@pytest.mark.parametrize("minutes, reason, severity", [(1, "ReplicasStarting", "info"), (60, "ReplicasUnavailable", "warning")])
+@pytest.mark.asyncio
+async def test_a_statefulset_whose_next_pod_is_new_is_starting(cluster, minutes, reason, severity):
+    next_pod = fx.owned_pod("db-1", "StatefulSet", "db")
+    next_pod["metadata"]["creationTimestamp"] = fx.iso(minutes)
+    next_pod["status"].update(phase="Pending", containerStatuses=[{"name": "app", "ready": False, "restartCount": 0, "state": {"waiting": {"reason": "ContainerCreating"}}}])
+    # Three are missing and only one exists: the others are created in order, each once the one before is ready.
+    report = await _alone(cluster, next_pod, StatefulSet=[_short(fx.statefulset("db", replicas=4), 1)])
+    finding = next(f for f in report["findings"] if f["kind"] == "StatefulSet")
+    assert (finding["reason"], finding["severity"]) == (reason, severity) and not {"missing", "in_order"} & set(finding)
+
+
+@pytest.mark.asyncio
+async def test_statefulsets_that_cannot_be_listed_are_a_gap_and_not_a_failure(cluster):
+    cluster.forbidden.add("StatefulSet")
+    report = await _alone(cluster)
+    assert any("StatefulSets could not be listed" in g for g in report["gaps"])
+
+
+@pytest.mark.asyncio
+async def test_a_listing_of_events_that_was_cut_is_a_gap(cluster, monkeypatch):
+    real = read._list_dicts
+
+    async def cut(kind, **kwargs):
+        listed = client.Listing(await real(kind, **kwargs))
+        listed.incomplete = kind == "Event"
+        return listed
+
+    monkeypatch.setattr(read, "_list_dicts", cut)
+    report = await _health_of_shop(cluster)
+    assert any("more Warning events than one listing reads" in g for g in report["gaps"])
+    assert not any("StatefulSet" in g for g in report["gaps"])

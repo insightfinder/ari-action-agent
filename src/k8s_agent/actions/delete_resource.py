@@ -3,7 +3,9 @@ cluster-scoped, as `kubectl delete` does, with what each deletion takes with it 
 
 - Proposed only when the request itself asks for a delete (`accepts`) and states the kind and the objects (names,
   a label selector, or every object of the kind), each checked against the words of the clause that asks for the
-  delete (another change in the same request does not lend it a name). Taking a part out of a named object ("remove
+  delete (another change in the same request does not lend it a name). A request that narrows which objects it means
+  in any other way ("all failed pods", "all except x", "older than a day") goes the generic way, which can write a
+  field selector or the names; it is never read as every object of the kind. Taking a part out of a named object ("remove
   container sidecar from deployment checkout") changes that object and is not a delete. The kind is resolved through
   API discovery, custom resources included.
 - A pod a Deployment, StatefulSet or DaemonSet owns goes to `delete_pod`, which verifies the replacement; any other
@@ -14,7 +16,8 @@ cluster-scoped, as `kubectl delete` does, with what each deletion takes with it 
 - Risks by kind: a Namespace lists what is deleted with it, by kind and count; a PVC or PV says its volume's
   reclaim policy (with Delete the data goes too: `critical`); a CRD counts its custom resources (`critical`); a
   node, RBAC objects, admission webhooks and policies, an APIService, a StorageClass and a PriorityClass are
-  `critical` with what they reach. Finalizers already on an object are named.
+  `critical` with what they reach; a StatefulSet that deletes its claims with it (whenDeleted: Delete) is `critical`.
+  Finalizers already on an object are named.
 - Verified by waiting until every target is gone; one held back is reported with its finalizers, and a namespace
   with the conditions that say what keeps it Terminating.
 """
@@ -24,7 +27,7 @@ import time
 
 from ..tools import governance, operations, policy
 from ..tools.typed_objects import ADMISSION_KINDS
-from .planned import Refuse, default_namespace, stated
+from .planned import Refuse, default_namespace, kind_words, stated, writes_kind
 from .request_level import RequestAction, stated_number, strings
 
 # Not a removal of something inside an object (a label, an annotation, a taint, an env var, a finalizer, a key, a
@@ -47,17 +50,29 @@ _CHANGE_VERBS = (
     r"approve|deny|add|increase|decrease|raise|lower|change|resize|expand|suspend|resume|reconcile|pause|bump|upgrade|downgrade|"
     r"move|replace|recreate|trigger|evict|delete|remove|destroy|purge|kill"
 )
+# A line that goes on with the one before it: an item of a list or a "key: value" line, unless it asks for a change itself.
+_CONTINUES = rf"\s*(?:(?:[-*•]|\d+[.)])\s+(?!(?:{_CHANGE_VERBS})(?![\w-]))|(?!(?:{_CHANGE_VERBS})\s)[\w./-]+(?:\s[\w./-]+)?\s*:\s)"
 _CLAUSE_BREAK = re.compile(
-    rf"(?i)(?:[.!?](?=\s|$)|[;\n。；！？])+|,?\s+(?:and\s+then|and|then)\s+(?=(?:{_CHANGE_VERBS})\b)|，?(?:然后|并且|再)"
+    rf"(?i)(?:(?<!\n\d)[.!?](?=\s|$)|[;。；！？]|\n(?!{_CONTINUES}))+|,?\s+(?:and\s+then|and|then)\s+(?=(?:{_CHANGE_VERBS})(?![\w-]))|，?(?:然后|并且|再)"
+)
+# "Please delete it": the object is named elsewhere in the request.
+_DELETES_WHAT_WAS_NAMED = re.compile(r"(?i)\b(?:delete|remove|destroy|purge)\s+(?:it|them|this|that|these|those|both)(?![\w-])(?!\s+[\w.-]+\s+(?:in|from)\b)")
+_OTHER_CHANGE = re.compile(rf"(?i)(?<![\w-])(?!(?:delete|remove|destroy|purge)\b)(?:{_CHANGE_VERBS})(?![\w-])")
+# Words that leave some of the objects out, or choose among them, wherever the request writes them.
+_NARROWS = re.compile(
+    r"(?i)(?<![\w-])(?:except|excluding|exclude|but|only|unless|other\s+than|apart\s+from|aside\s+from|besides|keep|skip|leave|older|newer|younger|"
+    r"spare)(?![\w-])|除了|除外|只|保留"
+)
+# What a request for every object of a kind, or for those of a label selector, is written with besides the kind, the
+# selector and the namespace. Any other word in it may say which of them are meant.
+_PLAIN = frozenset(
+    "please can could would will you we i want need to now kindly kubectl delete deletes remove destroy purge all every each single of the any "
+    "a an in inside within from on at namespace ns cluster whole entire this that there with which have having carrying has whose where are is "
+    "label labels labelled labeled selector selectors matching match matches selected by objects object resources resource and".split()
 )
 _PROPAGATION = {"foreground": "Foreground", "background": "Background", "orphan": "Orphan"}
 _SYSTEM_NAMESPACES = ("kube-system", "kube-public", "kube-node-lease", "default")
 _WORKLOAD_POD_OWNERS = ("ReplicaSet", "StatefulSet", "DaemonSet")
-
-
-def _stated_word(word: str, prompt: str) -> bool:
-    """`word` is written in the prompt, as it is or as its plural: a model that reads "ConfigMaps" can write ConfigMap."""
-    return re.search(rf"(?i)(?<![\w.-]){re.escape(word)}(?:e?s)?(?![\w-])", prompt or "") is not None
 
 
 def _ref(kind: str, obj: dict) -> str:
@@ -68,9 +83,14 @@ def _count_text(entries: list[dict]) -> str:
     return ", ".join(f"{e['count']}{'+' if e.get('more') else ''} {e['kind']}" for e in entries)
 
 
-def kind_risks(kind: str, obj: dict) -> list[dict]:
-    """What deleting `obj` takes with it, from the facts `inspect_objects` read."""
+def kind_risks(kind: str, obj: dict, propagation: str | None = None) -> list[dict]:
+    """What deleting `obj` takes with it, from the facts `inspect_objects` read. `propagation`: the delete's policy, when
+    it states one (Orphan leaves what the object owns)."""
     f, ref = obj.get("facts") or {}, _ref(kind, obj)
+    if kind == "StatefulSet" and f.get("claims_deleted") and propagation != "Orphan":
+        claims = ", ".join(f"{c}-{obj['name']}-<n>" for c in f["claims_deleted"][:10])
+        return [{"level": "critical", "message": f"{ref} has persistentVolumeClaimRetentionPolicy whenDeleted: Delete: its PersistentVolumeClaims ({claims}) "
+                 "are deleted with it, and the data of each whose volume has reclaimPolicy Delete."}]
     if kind == "Namespace":
         risks = [{"level": "critical", "message": f"Everything in namespace {obj['name']} is deleted with it: "
                   + (_count_text(f.get("contents") or []) or "no objects were found in it") + "."}]
@@ -142,7 +162,10 @@ def kind_risks(kind: str, obj: dict) -> list[dict]:
 
 def _flux_deletes(kind: str, facts: dict) -> bool:
     """Whether deleting this Flux object makes its controller delete what it manages: a Kustomization as its
-    deletionPolicy says (MirrorPrune, the default, follows prune), a HelmRelease always (its release is uninstalled)."""
+    deletionPolicy says (MirrorPrune, the default, follows prune), a HelmRelease always (its release is uninstalled).
+    A suspended one never: its controller only takes its finalizer off and leaves everything in place."""
+    if facts.get("suspend"):
+        return False
     if kind == "HelmRelease":
         return True
     policy = facts.get("deletion_policy") or "MirrorPrune"
@@ -165,6 +188,9 @@ def _flux_risks(kind: str, obj: dict, ref: str) -> list[dict]:
     f = obj.get("facts") or {}
     inventory = f.get("inventory")
     managed = f"the {inventory['count']} object(s) in its inventory" if inventory else "the objects it applied (its status lists no inventory, so how many is not known)"
+    if f.get("suspend"):
+        return [{"level": "medium", "message": f"{ref} is suspended, so {managed} stay when it is deleted: Flux uninstalls or prunes nothing for a suspended object, "
+                 "and nothing manages them from then on."}]
     if not _flux_deletes(kind, f):
         return [{"level": "medium", "message": f"{managed[0].upper()}{managed[1:]} stay (deletionPolicy {f.get('deletion_policy')}, prune {str(f.get('prune')).lower()}), "
                  "but Flux no longer applies or corrects them."}]
@@ -176,20 +202,27 @@ def _flux_risks(kind: str, obj: dict, ref: str) -> list[dict]:
     return [{"level": "critical", "message": message}]
 
 
-async def flux_delete_risks(ctx, ops: list[dict]) -> tuple[list[dict], bool]:
-    """`(risks, touches the agent itself)` of the Kustomizations and HelmReleases a list of generic operations deletes:
-    what Flux deletes with each, as the typed delete says it. For the generic layer, whose own facts come from the verb
-    and kind alone."""
+def _cascades(op: dict) -> bool:
+    """Whether the operation deletes objects whose own controller deletes more with them: a Kustomization or HelmRelease,
+    or a StatefulSet (its claims)."""
+    group = str((op.get("resource") or {}).get("group") or "")
+    return op["verb"] in ("delete", "deletecollection") and not op.get("subresource") and (
+        (op["kind"] in ("Kustomization", "HelmRelease") and group.endswith("toolkit.fluxcd.io")) or (op["kind"] == "StatefulSet" and group == "apps"))
+
+
+async def cascade_delete_risks(ctx, ops: list[dict]) -> tuple[list[dict], bool]:
+    """`(risks, touches the agent itself)` of the Kustomizations, HelmReleases and StatefulSets a list of generic
+    operations deletes: what their controllers delete with each, as the typed delete says it. For the generic layer,
+    whose own facts come from the verb and kind alone."""
     risks, own = [], False
     for op in ops:
-        group = str((op.get("resource") or {}).get("group") or "")
-        if op["verb"] not in ("delete", "deletecollection") or op["kind"] not in ("Kustomization", "HelmRelease") or not group.endswith("toolkit.fluxcd.io"):
+        if not _cascades(op):
             continue
         which = {"names": [op["name"]]} if op["verb"] == "delete" and op.get("name") else (
             {"labelSelector": (op.get("options") or {}).get("labelSelector")} if (op.get("options") or {}).get("labelSelector") else {"all": True})
         found = await ctx.tool("inspect_objects")({"kind": op["kind"], "apiVersion": op.get("apiVersion"), "namespace": op.get("namespace"), **which})
         for obj in found.get("objects") or []:
-            risks += kind_risks(op["kind"], obj)
+            risks += kind_risks(op["kind"], obj, (op.get("options") or {}).get("propagationPolicy"))
             own = own or bool(manages_agent(op["kind"], obj))
     return risks, own
 
@@ -221,21 +254,45 @@ class DeleteResource(RequestAction):
     def _clause(self, prompt: str) -> str:
         """The part of the request that asks for the delete: each clause (a sentence, or a part joined to another
         change by "and" / "then") whose own words pass the gate. The kind and the objects are read from it alone,
-        so a name the request gives for another change is never the one deleted."""
-        return "\n".join(part for part in _CLAUSE_BREAK.split(prompt or "") if part and self.accepts(part))
+        so a name the request gives for another change is never the one deleted. Where the clause says "delete it" and
+        the request asks for no other change, they are read from the whole request."""
+        clause = "\n".join(part for part in _CLAUSE_BREAK.split(prompt or "") if part and self.accepts(part))
+        return prompt if _DELETES_WHAT_WAS_NAMED.search(clause) and not _OTHER_CHANGE.search(prompt) else clause
+
+    @staticmethod
+    def _narrowed(prompt: str, clause: str, kind: str, p: dict) -> bool:
+        """Whether the request chooses among the objects of the kind by anything but a label selector and a namespace: a
+        word that leaves some out, or any word that such a request does not need."""
+        if _NARROWS.search(prompt):
+            return True
+        rest = clause
+        for text in (p.get("propagation_quote"), p.get("grace_period_quote"), p.get("label_selector"), p.get("namespace"), p.get("apiVersion")):
+            if isinstance(text, str) and text.strip():
+                rest = rest.replace(text.strip(), " ")
+        rest = re.sub(r"--?[A-Za-z][\w-]*(?:=\S*)?|删除|删掉|所有|全部|命名空间|[的里下中]", " ", rest)
+        kinds = {k for word in (kind, *kind_words(kind)) for k in (word.lower(), operations.kind_name(word).lower())}
+        words = [w.strip("'\"`()[]").lower() for w in re.split(r"[\s,.:;!?，。：；！？]+", rest)]
+        words = [w for w in words if w and w not in _PLAIN]
+        # What is left must write the kind and nothing else, as one word or several ("config maps").
+        left = "".join(words).replace("-", "")
+        return bool(left) and not any(re.fullmatch(rf"{re.escape(k)}(?:e?s)?|{re.escape(k[:-1])}ies", left) for k in kinds if k)
 
     async def plan_request(self, ctx, target, params):
         p, prompt = params, ctx.prompt or ""
         clause = self._clause(prompt)
         kind_word = str(p.get("kind") or "").strip()
-        if not kind_word or not _stated_word(kind_word, prompt):
+        if not kind_word or not writes_kind(prompt, kind_word):
             raise Refuse("Which kind of object to delete is not stated in the request, so nothing was proposed. Name the kind and the objects, e.g. \"delete configmap app-config in namespace shop\".")
         names, selector = strings(p.get("names")), str(p.get("label_selector") or "").strip()
-        every = p.get("all") is True and bool(_ALL_WORDS.search(clause))
+        # "All ConfigMaps labelled app=x" is those of the selector.
+        every = p.get("all") is True and bool(_ALL_WORDS.search(clause)) and not selector
+        several = p.get("all") is True or selector or _ALL_WORDS.search(clause) or writes_kind(clause, kind_word, plural_only=True)
+        if not names and several and writes_kind(clause, kind_word) and self._narrowed(prompt, clause, kind_word, p):
+            return {"result": None}
         unstated = [n for n in names if not stated(prompt, n)] + ([selector] if selector and selector not in prompt else [])
         if unstated:
             raise Refuse(f"These are not written in the request as they are: {', '.join(unstated)}. Nothing was proposed; name the objects exactly.")
-        elsewhere = ([kind_word] if not _stated_word(kind_word, clause) else []) + [n for n in names if not stated(clause, n)]
+        elsewhere = ([kind_word] if not writes_kind(clause, kind_word) else []) + [n for n in names if not stated(clause, n)]
         elsewhere += [selector] if selector and selector not in clause else []
         if elsewhere:
             raise Refuse(f"{', '.join(elsewhere)} is not written in the part of the request that asks for the delete, so nothing was proposed. "
@@ -330,7 +387,7 @@ class DeleteResource(RequestAction):
 
     def _facts(self, kind: dict, objects: list[dict], options: dict, selector: str, every: bool, where: str) -> dict:
         name = kind["name"]
-        risks = [r for o in objects for r in kind_risks(name, o)]
+        risks = [r for o in objects for r in kind_risks(name, o, options.get("propagation"))]
         notes = []
         held = [f"{_ref(name, o)}: {', '.join(o['finalizers'])}" for o in objects if o["finalizers"]]
         if held:

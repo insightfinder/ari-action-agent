@@ -6,7 +6,9 @@ patch content types, and how a non-2xx answer becomes an `ApiException` carrying
 `api_status`, the read retries, the KEDA-not-installed 404 and the RBAC-403-as-gap rule all depend on.
 """
 
+import base64
 import contextlib
+import gzip
 import json
 import sys
 from pathlib import Path
@@ -211,8 +213,6 @@ async def test_a_list_cut_at_its_cap_says_it_is_incomplete(kube):
 
 
 # ---------------------------------------------------------------- the sanitized verbs
-
-import base64  # noqa: E402
 
 from k8s_agent import stepkit  # noqa: E402
 
@@ -722,3 +722,63 @@ async def test_an_exec_is_logged_without_its_command_or_stdin(kube):
     [entry] = [e for e in logs if e["event"] == "kube_stream"]
     assert (entry["mode"], entry["namespace"], entry["pod"], entry["stdin_bytes"], entry["exit_code"]) == ("exec", "shop", "checkout-1", 10, 0)
     assert "s3cret" not in str(logs)
+
+
+# ---------------------------------------------------------------- a Secret's annotations, and manifests in annotations
+
+PLAINTEXT = "correct-horse battery"
+PLAINTEXT_B64 = base64.b64encode(PLAINTEXT.encode()).decode()
+
+
+def _annotated(annotations, **fields):
+    return {"kind": "Secret", "apiVersion": "v1", "metadata": {"name": "db", "annotations": annotations}, "data": {"conn": PLAINTEXT_B64}, **fields}
+
+
+@pytest.mark.parametrize("value", [
+    PLAINTEXT, f"rotated; now {PLAINTEXT}", PLAINTEXT_B64, PLAINTEXT_B64.rstrip("="), json.dumps({"conn": PLAINTEXT}),
+    json.dumps({"kind": "Secret", "data": {"conn": PLAINTEXT_B64}}), "kind: Secret\nstringData:\n  conn: other value\n",
+    base64.b64encode(gzip.compress(json.dumps({"data": {"conn": PLAINTEXT_B64}}).encode())).decode(),
+])
+async def test_a_secrets_annotation_never_repeats_its_data(value):
+    out = client.clean("Secret", _annotated({"example.com/copy": value, "team": "payments", "checksum/config": "0f3a" * 16}))
+    text = json.dumps(out)
+    assert PLAINTEXT not in text and PLAINTEXT_B64.rstrip("=") not in text and "other value" not in text and value not in text
+    assert out["metadata"]["annotations"]["team"] == "payments" and out["metadata"]["annotations"]["checksum/config"] == "0f3a" * 16
+
+
+async def test_a_secrets_label_never_repeats_its_data():
+    secret = {"kind": "Secret", "metadata": {"name": "db", "labels": {"app": "db", "v": "plain-value-1"}}, "stringData": {"a": "plain-value-1"}}
+    assert client.clean("Secret", secret)["metadata"]["labels"] == {"app": "db", "v": "[REDACTED]"}
+
+
+@pytest.mark.parametrize("key", ["kapp.k14s.io/original", "objectset.rio.cattle.io/applied", "banzaicloud.com/last-applied"])
+async def test_an_appliers_copy_of_the_manifest_is_withheld_for_every_kind(key):
+    manifest = json.dumps({"kind": "Deployment", "spec": {"x": PLAINTEXT}})
+    out = client.clean("Deployment", {"kind": "Deployment", "metadata": {"name": "web", "annotations": {key: manifest, "note": "kept"}}})
+    assert out["metadata"]["annotations"] == {key: client.WITHHELD_COPY, "note": "kept"}
+
+
+async def test_a_manifest_like_annotation_of_another_kind_is_shown():
+    mapping = "apiVersion: getambassador.io/v3\nkind: Mapping\nprefix: /shop/\n"
+    out = client.clean("Service", {"kind": "Service", "metadata": {"name": "web", "annotations": {"getambassador.io/config": mapping}}})
+    assert out["metadata"]["annotations"] == {"getambassador.io/config": mapping}
+
+
+async def test_a_dry_run_does_not_tell_whether_a_guessed_annotation_equals_the_secret():
+    with client.without_fingerprints():
+        right = client.clean("Secret", _annotated({"guess": PLAINTEXT}))["metadata"]["annotations"]["guess"]
+        wrong = client.clean("Secret", _annotated({"guess": "x" * len(PLAINTEXT)}))["metadata"]["annotations"]["guess"]
+    assert right == wrong and right.startswith("[SET ")
+
+
+async def test_name_and_value_siblings_are_masked_whatever_the_pair_is_called():
+    params = [{"name": "password", "value": "hunter2"}, {"key": "password", "value": "hunter2"}, {"name": "DB_PASS", "stringValue": "hunter2"}]
+    kept = [{"name": "LOG_LEVEL", "value": "debug"}, {"key": "dedicated", "value": "gpu"}, {"name": "AUTH_ENABLED", "value": "true"}]
+    out = client.clean("Widget", {"kind": "Widget", "metadata": {}, "spec": {"params": params + kept}})["spec"]["params"]
+    assert "hunter2" not in json.dumps(out) and out[3:] == kept
+
+
+async def test_a_flags_argument_is_masked_when_it_is_a_secret():
+    args = ["--db-pass", "hunter2", "--token-ttl", "24h", "--verbose", "x"]
+    out = client.clean("Pod", {"kind": "Pod", "metadata": {}, "spec": {"containers": [{"name": "a", "args": args}]}})
+    assert out["spec"]["containers"][0]["args"] == ["--db-pass", "[REDACTED]", "--token-ttl", "24h", "--verbose", "x"]

@@ -20,13 +20,42 @@ from datetime import datetime, timezone
 
 from ..stepkit import refusal
 from ..tools import governance, policy
-from ..tools.rollout import desired_pods
+from ..tools.rollout import desired_pods, pod_ready
 from ..tools.views import RESTARTED_AT
 from .base import ActionSpec, Operation, with_uid
 
 
 def workload_pods(view: dict) -> int:
     return desired_pods(view)
+
+
+def replaced_pods(view: dict) -> int:
+    """How many pods a template change replaces: all of them, less the lowest ordinals a StatefulSet's update
+    partition holds on the template they have."""
+    pods = workload_pods(view)
+    if view.get("kind") != "StatefulSet":
+        return pods
+    return max(0, pods - ((view.get("strategy") or {}).get("partition") or 0))
+
+
+def which_pods(view: dict) -> str:
+    """The pods a template change replaces, for a proposal's text: "every pod of this StatefulSet (3)"."""
+    kind, pods, replaced = view.get("kind") or "Deployment", workload_pods(view), replaced_pods(view)
+    if replaced == pods:
+        return f"every pod of this {kind} ({pods})"
+    return f"{replaced} of the {pods} pods of this {kind} (its update partition holds back the others)"
+
+
+async def not_ready_pods(ctx, view: dict) -> list[str]:
+    """The pods that keep an OrderedReady StatefulSet from rolling out a template change: while one of its pods is
+    not ready, its controller replaces none."""
+    status = view.get("status") or {}
+    if view.get("kind") != "StatefulSet" or view.get("pod_management_policy") == "Parallel":
+        return []
+    if (status.get("ready") or 0) >= (status.get("replicas") or 0):
+        return []
+    pods = await ctx.tool("list_pods")(view["namespace"], view.get("label_selector") or view.get("selector") or None, True)
+    return sorted(p["name"] for p in pods if not p.get("deleting") and not pod_ready(p) and governance.owned_by(p, "StatefulSet", view["name"]))
 
 
 def revision_of(view: dict) -> str | None:
@@ -47,11 +76,17 @@ def rollout_blocked(w: dict, what: str) -> str | None:
             f"{ref} uses the OnDelete update strategy: {what} would change its template but replace no pod until each "
             "pod is deleted, so it is not proposed. Ask for a specific pod to be deleted instead."
         )
+    if workload_pods(w) and not replaced_pods(w):
+        return (
+            f"{ref} has {workload_pods(w)} pod(s) and an update partition of {w['strategy']['partition']}: {what} would change its template "
+            "but replace no pod, so it is not proposed. Ask for the partition (spec.updateStrategy.rollingUpdate.partition) to be lowered first."
+        )
     return None
 
 
-def rollout_effects(w: dict) -> tuple[list[dict], list[str]]:
-    """`(risks, notes)` of rolling every pod of the workload under its own update strategy."""
+def rollout_effects(w: dict, not_ready: list[str] | None = None) -> tuple[list[dict], list[str]]:
+    """`(risks, notes)` of rolling the pods of the workload under its own update strategy. `not_ready`: what
+    `not_ready_pods` found."""
     kind = w.get("kind") or "Deployment"
     s = w.get("strategy") or {}
     risks: list[dict] = []
@@ -76,7 +111,19 @@ def rollout_effects(w: dict) -> tuple[list[dict], list[str]]:
             "ready; each keeps its name and its PersistentVolumeClaims."
         )
         if s.get("partition"):
-            notes.append(f"Update partition {s['partition']}: only pods with an ordinal of {s['partition']} or more are replaced.")
+            notes.append(
+                f"Update partition {s['partition']}: only the {replaced_pods(w)} pod(s) with the highest ordinals are replaced; the "
+                f"{workload_pods(w) - replaced_pods(w)} below keep the template they have."
+            )
+        if not_ready:
+            risks.append(
+                {
+                    "level": "high",
+                    "message": f"Pod(s) {', '.join(not_ready)} are not ready, and under pod management OrderedReady the controller "
+                    "replaces no pod while one is not: unless they recover on their own, the rollout does not start, also not "
+                    "when this change is what would mend them. After it is applied, delete them; the controller makes them again from the new template.",
+                }
+            )
         if workload_pods(w) == 1:
             risks.append(
                 {
@@ -124,7 +171,7 @@ class RolloutRestart(ActionSpec):
 
     async def load_state(self, ctx, target):
         view = await ctx.tool("get_workload")(target["kind"], target["namespace"], target["name"])
-        return {"workload": view, **({"deployment": view} if target["kind"] == "Deployment" else {})}
+        return {"workload": view, "not_ready": await not_ready_pods(ctx, view), **({"deployment": view} if target["kind"] == "Deployment" else {})}
 
     def target(self, action):
         return {"kind": action.get("workload_kind") or "Deployment", "namespace": action.get("namespace"), "name": action.get("workload")}
@@ -143,7 +190,8 @@ class RolloutRestart(ActionSpec):
             return None, refusal(f"{ref} has no pods to restart.")
 
         restarted_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-        risks, notes = rollout_effects(w)
+        risks, notes = rollout_effects(w, state.get("not_ready"))
+        replaced = replaced_pods(w)
         action = {
             "action": "rollout_restart",
             "namespace": w["namespace"],
@@ -159,13 +207,13 @@ class RolloutRestart(ActionSpec):
             "high_replicas": False,
             "new_pods": 0,
             "rolls_pods": True,
-            "roll_message": f"A restart replaces every pod of this {kind} ({pods}).",
+            "roll_message": f"A restart replaces {which_pods(w)}.",
             "risks": risks,
             "notes": notes,
             "changed_object": {"kind": kind, "name": w["name"], "labels": w.get("labels") or {}, "annotations": w.get("annotations") or {}},
             "rendered_changes": [],
             "nothing_to_persist": "Nothing to persist: a restart changes no setting.",
-            "action_name": f"Restart {ref} ({pods} pod{'s' if pods != 1 else ''}, rolling)",
+            "action_name": f"Restart {ref} ({replaced if replaced == pods else f'{replaced} of {pods}'} pod{'s' if pods != 1 else ''}, rolling)",
         }
         return (action, facts), None
 

@@ -370,13 +370,14 @@ def test_a_confirmation_is_audited_with_its_caller_and_no_secret(monkeypatch, te
         ("message/send", "accepted", False, None),
         ("message/send", "pending_action_not_found", True, "no-such-id"),
         ("message/send", "accepted", False, None),
+        ("tasks/cancel", "accepted", None, None),
     ]
+    assert events[-1]["task_id"] == declined["id"]  # declining a proposal is a decision of its own
     confirmed = events[1]
     assert confirmed["task_id"] == task["id"]
     assert not {"approver", "digest", "approval_id"} & set(confirmed)
     assert all(e["caller"] == "mcp" and e["auth_method"] == "api_key" and e["client_ip"] == "203.0.113.9" for e in events)
-    # Every HTTP request also got its request-phase event. Declining a paused proposal never reaches the
-    # executor (the SDK cancels a task with no run in progress itself), so that event is its record.
+    # Every HTTP request also got its request-phase event.
     requests = [e for e in logs if e["event"] == "a2a_audit" and e["phase"] == "request"]
     assert len(requests) == 6
     assert (requests[-1]["http_method"], requests[-1]["path"]) == ("POST", f"/tasks/{declined['id']}:cancel")
