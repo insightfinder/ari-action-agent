@@ -1,6 +1,7 @@
-"""Nodes are only read: `find_workload` resolves a node the request names when no workload matches,
-`check_health` looks at one, and `propose_change` refuses to change one (cordon, uncordon and drain were built
-and then declined, 2026-11-25).
+"""Nodes: `find_workload` resolves a node the request names when no workload matches, `check_health` looks at
+one, and `propose_change` routes a node change. `cordon`, `uncordon` and `drain` are
+typed actions (their own tests are in test_k8s_typed_actions.py), and a node change none of them covers takes the
+generic path.
 
 Uses the cluster of test_k8s_change_actions.py: node-a runs checkout-1, worker-1, db-0 and DaemonSet pods.
 """
@@ -79,10 +80,30 @@ async def test_a_node_that_is_gone_is_a_gap_not_a_healthy_node(cluster):
     assert report["summary"]["pods"] == 0 and any("no longer exists" in g for g in report["gaps"])
 
 
-async def test_a_change_to_a_node_is_refused(cluster):
-    llm = ScriptedLLM(_change(action="cordon_node"))
-    result = await propose_change.run(_ctx("propose_change", "drain node node-a", results=_NODE, llm=llm))
-    assert "does not change nodes" in result["refusal"]["reason"] and not cluster.patches and llm.prompts == []
+async def test_a_cordon_is_typed_and_another_node_change_goes_generic(cluster, monkeypatch):
+    """A cordon is the typed cordon; a node change the typed actions offered decline (the model answers "other") is
+    written out by the model, checked and dry-run (a Node is a sensitive kind: high)."""
+    import json
+
+    from k8s_agent.tools import kube_read, sealing
+
+    typed = await propose_change.run(_ctx("propose_change", "cordon node node-a", results=_NODE, llm=ScriptedLLM(_change(action="cordon"))))
+    pa = typed["pending_action"]
+    assert pa["action"] == "cordon" and pa["target"] == {"kind": "Node", "namespace": None, "name": "node-a"} and pa["namespace"] is None
+    assert not _obj(cluster, "Node", "node-a")["spec"].get("unschedulable")
+
+    monkeypatch.setattr(kube_read, "get_client", lambda: cluster)
+    monkeypatch.setenv(sealing.KEY_ENV, "test-sealing-key-0123456789-abcdefghij")  # gitleaks:allow
+    cluster.patches.clear()
+    op = {"verb": "patch", "kind": "Node", "name": "node-a", "body": {"metadata": {"labels": {"pool": "batch"}}}}
+    llm = ScriptedLLM(_change(action="other"), "OPERATIONS_JSON: " + json.dumps({"operations": [op]}))
+    result = await propose_change.run(_ctx("propose_change", "label node node-a pool=batch", results=_NODE, llm=llm))
+    pa = result["pending_action"]
+    assert pa["action"] == "kube_operations" and pa["target"] == {"kind": "Node", "namespace": None, "name": "node-a"}
+    assert pa["risk_tier"] == "high" and pa["namespace"] is None and len(llm.prompts) == 2
+    assert cluster.patches and all(p["dry_run"] for p in cluster.patches)
+    nothing = await propose_change.run(_ctx("propose_change", "label node node-a pool=batch", results=_NODE, llm=ScriptedLLM(_change(action="other"))))
+    assert "refusal" in nothing
 
 
 async def test_nodes_are_not_listed_when_a_workload_is_named(cluster, monkeypatch):

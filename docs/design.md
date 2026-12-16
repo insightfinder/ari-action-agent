@@ -14,7 +14,7 @@ A2A-protocol agent kinds can sit on top of:
 | Agent kind | What it does | Package |
 |---|---|---|
 | `oncall` | Clones a repo, diagnoses a bug/feature request, fixes it, opens a PR | `ari_oncall_agent/` |
-| `k8s` | Checks Pod health of the cluster it runs in; proposes and, once approved, applies Deployment scaling (replicas, or KEDA/HPA min/max on explicit request) and CPU/memory changes (explicit request only) | `k8s_agent/` |
+| `k8s` | Reads anything in the cluster it runs in (health, tables of any kind, objects, logs); proposes and, once approved, applies any Kubernetes operation, with typed actions for the common ones (docs/K8S_AGENT_INTERFACE.md) | `k8s_agent/` |
 | `jenkins` | Reads/diagnoses a Jenkins job or build, proposes and (once confirmed) executes a change | `jenkins_agent/` |
 
 > **Where the Jenkins kind lives.** `jenkins_agent/` is on `main` like
@@ -164,12 +164,12 @@ alongside it as a `DataPart` on the same `Message` — see
 field in this config; delivering a result asynchronously is the A2A
 protocol's own concern (`pushNotificationConfig`), not this agent's.
 
-**State**: `InMemoryTaskStore` and `InMemoryPushNotificationConfigStore` —
-deliberate, not a shortcut. This agent stores no request state of its own
-by design; these only give `tasks/get` and best-effort per-task
-`history` something to read within one process's lifetime. A restart
-means callers re-register, same as re-submitting a request against any
-stateless service.
+**State**: one file per task under `TASK_STORE_ROOT` (`a2a_server/task_store.py`),
+so tasks, paused proposals included, outlive the process; without that
+setting the SDK's `InMemoryTaskStore`, whose tasks end with the process.
+Webhook registrations are always in memory
+(`InMemoryPushNotificationConfigStore`): after a restart callers register
+again.
 
 **The executor** (`a2a_server/executor.py:AriAgentExecutor.execute()`):
 
@@ -409,6 +409,12 @@ specific, in each agent's own thin `tools/opencode_cli.py`.
 (`AsyncOpenAI`, the Responses API) and `anthropic>=1.6` (`AsyncAnthropic`,
 the Messages API) — used only by the planner and `respond`; a fresh client
 is constructed per call since the key is per-request, never global.
+An Anthropic answer is capped at 16000 output tokens, thinking included.
+An answer that is not whole raises: cut off at its limit or at the context
+window (`LLMOutputTruncated`), refused or stopped by a content filter
+(`LLMRefused`), failed or incomplete (`LLMIncompleteAnswer`). The step's
+normal retry and failure handling applies and no partial answer is used. An
+empty final reply is retried too, then replaced by the workflow's fixed text.
 Unrelated to opencode's own LLM calls, which it manages itself via
 `provider.apiKey` in the per-request `opencode.json`.
 
