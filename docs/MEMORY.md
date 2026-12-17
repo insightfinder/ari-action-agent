@@ -7563,3 +7563,21 @@ manual-helm period, so test is GitOps-managed again. Images
 
 Still not verified: a deploy-key repository, an npm repository, the full
 suite on Linux, and anything on stg or prod.
+
+## 2026-12-17 - Pull request titles start with the target branch
+
+- The CVE scan pipeline sends the same fix separately for test, staging, the production branch and customer
+  branches such as visa-sep-30-2026, and the resulting pull requests had identical titles, so a reviewer could not
+  tell from a list which branch each one targeted.
+- Asking for a branch tag in the request did not work. On stg, five pull requests opened from requests that asked
+  for "[<branch> branch]" at the start of the title came out without it (InfrastructureCore #18818, #18819, #18823;
+  AI-WatchTower-Backend #1028, #1029): generate_change's own instruction asks the model for a short title under
+  70 characters, and plan_pr then puts "ARI: " in front of whatever it writes.
+- `publish_pr.plan_pr` now adds the tag in code: the title is "[<base_ref> branch] ARI: <title>", using the same
+  base_ref the pull request targets. Any copy of the tag the model or the planner already wrote is removed first,
+  so it is never doubled. The fix branch name is still derived from the untagged title, so branches keep the
+  ari/ari-... shape.
+- Tests: five new cases in tests/test_propose_pr.py (default base, base_ref override, tag already present,
+  planner title, branch name). tests/test_propose_pr.py and tests/test_capabilities.py pass (75). Full suite on
+  Windows: 874 passed; the remaining failures and collection errors are the known Windows-only gaps (fcntl,
+  opentelemetry.sdk), not run here.
