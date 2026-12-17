@@ -229,6 +229,38 @@ async def test_base_ref_defaults_to_the_branch_clone_repo_resolved():
 
 
 @pytest.mark.asyncio
+async def test_title_starts_with_the_target_branch():
+    proposal = (await propose_pr.run(_ctx(_tools())))["pending_action"]
+    assert proposal["title"] == "[main branch] ARI: fix the cart bug"
+
+
+@pytest.mark.asyncio
+async def test_title_tag_follows_the_base_ref_override():
+    proposal = (await propose_pr.run(_ctx(_tools(), params={"base_ref": "visa-sep-30-2026"})))["pending_action"]
+    assert proposal["title"] == "[visa-sep-30-2026 branch] ARI: fix the cart bug"
+
+
+@pytest.mark.asyncio
+async def test_title_tag_is_not_doubled_when_the_model_already_wrote_it():
+    ctx = _ctx(_tools(), params={"base_ref": "staging"})
+    ctx.results["generate_change"]["title"] = "[staging branch] fix the cart bug"
+    proposal = (await propose_pr.run(ctx))["pending_action"]
+    assert proposal["title"] == "[staging branch] ARI: fix the cart bug"
+
+
+@pytest.mark.asyncio
+async def test_a_planner_title_also_gets_the_branch_tag():
+    proposal = (await propose_pr.run(_ctx(_tools(), params={"title": "ARI: bump jackson"})))["pending_action"]
+    assert proposal["title"] == "[main branch] ARI: bump jackson"
+
+
+@pytest.mark.asyncio
+async def test_branch_name_does_not_carry_the_title_tag():
+    proposal = (await propose_pr.run(_ctx(_tools(), params={"base_ref": "staging"})))["pending_action"]
+    assert proposal["branch"].startswith("ari/ari-fix-the-cart-bug-")
+
+
+@pytest.mark.asyncio
 async def test_skips_entirely_when_the_caller_asked_not_to_open_a_pr():
     # Nothing to approve either: pausing the task to ask about a pull
     # request the caller already declined would be worse than doing
