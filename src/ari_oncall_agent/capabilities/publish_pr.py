@@ -51,6 +51,27 @@ def _branch_name(title: str, request_id: str) -> str:
     return f"ari/{slug}-{request_id[:8]}"
 
 
+def _branch_tag(base_ref: str) -> str:
+    return f"[{base_ref} branch]"
+
+
+def _without_branch_tag(title: str, base_ref: str) -> str:
+    """The title with any copy of the target-branch tag taken out, so the
+    tag is never doubled when the model or the planner already wrote it."""
+    return " ".join(title.replace(_branch_tag(base_ref), " ").split())
+
+
+def _with_branch_tag(title: str, base_ref: str) -> str:
+    """Every pull request title starts with the branch it targets, e.g.
+    "[staging branch] ARI: ...". The same fix is proposed separately to
+    test, staging and the production branch, and without the tag the
+    titles read the same, so a reviewer could not tell them apart in a
+    list. Set here, in code, because asking the model for it in the
+    request was ignored in practice: generate_change's own title
+    instruction wins and "ARI: " is added in front of whatever it writes."""
+    return f"{_branch_tag(base_ref)} {_without_branch_tag(title, base_ref)}"
+
+
 def _incident_footer(config: dict) -> str:
     incident = config.get("incident")
     link = incident.get("link") if isinstance(incident, dict) else None
@@ -84,7 +105,7 @@ def plan_pr(ctx: StepContext) -> dict:
     # body used to come from the exact same summary text at two different
     # lengths, so the title read as a sentence cut off mid-word (e.g.
     # insightfinder/insightfinder-mcp-server#55).
-    title = ctx.params.get("title") or f"ARI: {change.get('title') or 'automated change'}"
+    untagged_title = ctx.params.get("title") or f"ARI: {change.get('title') or 'automated change'}"
     commit_body = change.get("summary") or ctx.prompt
     footer = _incident_footer(ctx.config)
     body = f"{commit_body}\n\n{footer}" if footer else commit_body
@@ -94,7 +115,10 @@ def plan_pr(ctx: StepContext) -> dict:
     # dev branch... raise a PR against staging"), falling back to
     # whichever branch clone_repo resolved.
     base_ref = ctx.params.get("base_ref") or ctx.results.get("clone_repo", {}).get("ref") or "main"
-    branch = _branch_name(title, ctx.request_id)
+    title = _with_branch_tag(untagged_title, base_ref)
+    # Named from the untagged title so fix branches keep their ari/ari-...
+    # shape and do not all start with the target branch's name.
+    branch = _branch_name(_without_branch_tag(untagged_title, base_ref), ctx.request_id)
 
     # Hard veto, checked before anything touches the remote — never push
     # directly to one of this repo's protected branches (see
