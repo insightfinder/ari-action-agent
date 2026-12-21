@@ -68,14 +68,24 @@ class AgentMeta:
     # across separate runs, purely from wording in its own system prompt.
     # None for an agent kind with no such default-step policy (e.g.
     # jenkins).
-    default_step_policy: Optional[Callable[[Plan, dict], list[Step]]] = None
+    # (plan, options) -> steps; a policy with a third parameter also receives the request's prompt.
+    default_step_policy: Optional[Callable[[Plan, dict], list[Step]] | Callable[[Plan, dict, str], list[Step]]] = None
     direct_capabilities: tuple[str, ...] = ()
     # Whether planner.py lists the installed Agent Skills (`available_skills`)
     # in the planner's request. False for a kind with no `run_skill`
     # capability: it could only plan a step that does not exist here, and the
     # guarantee should not hang on the image remembering SKILLS_ENABLED=false.
     planner_skills: bool = True
+    # How many more times planner.py asks the model when its answer is not a plan, before the fallback steps run.
+    # 0 keeps a kind on the fallback at the first unusable answer.
+    planner_retries: int = 0
     prompt_redacted_fields: tuple[str, ...] = ()
+    # What the response step's prompt gets of the step results, when that is not all of them: a function from the
+    # results (after `prompt_redacted_fields`) to a copy that fits a prompt. None: the results as they are.
+    prompt_view: Optional[Callable[[dict], dict]] = None
+    # The Agent Card's `version`: the version of this kind's contract with its callers. Raised when what a caller
+    # sends or reads changes (action names, artifacts, statuses, confirmation rules).
+    version: str = "0.1.0"
 
 
 def _agent_package(agent_kind: str) -> str:

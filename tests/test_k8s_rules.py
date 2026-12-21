@@ -102,7 +102,7 @@ def test_redact_text_scrubs_known_token_formats(token):
 
 
 def test_redact_text_scrubs_pem_blocks():
-    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----"
+    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----"  # gitleaks:allow
     assert "MIIabc" not in redact.redact_text(f"key:\n{pem}\n")
 
 
@@ -838,3 +838,19 @@ def test_autoscaler_errors_are_fenced():
     ca = capacity.parse_ca_status(fx.CA_STATUS_BACKOFF_YAML)
     message = ca["node_groups"][0]["backoff_error_message"]
     assert message.startswith("<<<UNTRUSTED CLUSTER MESSAGE") and "vCPU limit" in message
+
+
+@pytest.mark.parametrize("prompt", [
+    "key e2e set to three", "key e2e is set to three", "key e2e should be three", "key e2e equals three",
+    "key e2e with the value three", "e2e=three", "e2e: three",
+])
+def test_a_value_written_beside_its_key_in_plain_words_is_labelled(prompt):
+    from k8s_agent.tools import policy
+
+    assert policy.labelled(prompt, ("e2e",), "three")
+
+
+def test_a_value_beside_another_key_is_still_not_labelled():
+    from k8s_agent.tools import policy
+
+    assert not policy.labelled("key mode is set to three and key e2e is set to one", ("e2e",), "three")

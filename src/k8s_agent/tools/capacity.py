@@ -1,5 +1,5 @@
-"""Node capacity: the per-pod cap for resource changes, whether new pods
-will fit, and what the Cluster Autoscaler says when they don't.
+"""Node capacity: the most one container can be given on this hardware (the threshold of the node-fit risk of a
+resource change; the value asked for is never lowered to it), whether new pods will fit, and what the Cluster Autoscaler says when they don't.
 
 The EKS clusters this agent runs in normally have the Cluster Autoscaler
 (CA), so a pod that does not fit *today* is normally just waiting for a
@@ -132,8 +132,15 @@ def free_capacity(node: dict, pods: list[dict]) -> dict:
 # ---------------------------------------------------------------- per-pod cap
 
 
+def effective_requests(resources: dict | None) -> dict:
+    """The CPU/memory a container with these resources reserves: a request left out counts as its limit, which is what
+    the API server sets on the pods made from a template (the template itself keeps the gap)."""
+    requests, limits = (resources or {}).get("requests") or {}, (resources or {}).get("limits") or {}
+    return {r: requests.get(r) or limits.get(r) for r in ("cpu", "memory") if requests.get(r) or limits.get(r)}
+
+
 def _container_requests(container: dict) -> dict:
-    requests = (container.get("resources") or {}).get("requests") or {}
+    requests = effective_requests(container.get("resources"))
     return {r: _amount(requests, r) for r in ("cpu", "memory")}
 
 
@@ -164,7 +171,7 @@ def resource_cap(
     others = {"cpu": 0, "memory": 0}
     current = {"cpu": 0, "memory": 0}
     if container is not None:
-        for c in template.get("containers") or []:
+        for c in [*(template.get("containers") or []), *(template.get("sidecars") or [])]:
             into = current if c.get("name") == container else others
             for resource, amount in _container_requests(c).items():
                 into[resource] += amount

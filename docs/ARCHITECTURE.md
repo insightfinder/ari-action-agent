@@ -38,7 +38,7 @@ src/
     meta.py
 
   k8s_agent/           the Kubernetes agent kind — same shape, no opencode
-    capabilities/      find_workload, check_health, query_resources, propose_change, apply_approved_change
+    capabilities/      find_workload, check_health, query_resources, read_resources, propose_change, apply_approved_change
     actions/           one spec per kind of change (operations, drift, verify, tier); registry in __init__.py
     tools/             catalog.py (every kind: REST path, view, table row), client.py (in-cluster
                         ServiceAccount, one generic request path), read.py, write.py, rollout.py,
@@ -149,6 +149,8 @@ whatever it actually is). In the order you'd naturally hit them:
   - `planner_description`, `planner_domain_guidance`,
     `planner_fallback_steps` — steer the shared planner
     (`common/planner.py`) without it knowing anything about this kind.
+    `planner_retries` (default 0) asks the model again that many times
+    when its answer is not a plan, before the fallback steps run.
   - `respond_domain_note` — one clause slotted into the shared `respond`
     capability's system prompt.
   - `artifacts` — `{"artifact_name": "capability.result_key"}` — which

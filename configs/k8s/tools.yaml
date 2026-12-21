@@ -1,5 +1,7 @@
-# Tool registry for the `k8s` agent kind. Every read returns whitelisted
-# views (src/k8s_agent/tools/views.py), never raw objects.
+# Tool registry for the `k8s` agent kind. The typed reads return whitelisted
+# views (src/k8s_agent/tools/views.py), never raw objects; the generic ones
+# (kube_read, observe_operations) return whole objects through the client's
+# sanitized verbs (Secret values masked, the rest scrubbed).
 
 tools:
   llm_complete:
@@ -15,7 +17,7 @@ tools:
     module: k8s_agent.tools.read
     function: list_workloads
 
-  get_workload:         # one Deployment, StatefulSet, DaemonSet or CronJob as its view (changes: Deployments only)
+  get_workload:         # one Deployment, StatefulSet, DaemonSet or CronJob as its view
     module: k8s_agent.tools.read
     function: get_workload
 
@@ -67,6 +69,14 @@ tools:
     module: k8s_agent.tools.read
     function: list_views
 
+  resolve_kind:         # a kind's name as API discovery serves it: {name, api_version, group, plural, namespaced, verbs}
+    module: k8s_agent.tools.table_read
+    function: resolve_kind
+
+  list_table:           # any served kind as table rows: the API server's own Table, or its scalar fields when it prints none
+    module: k8s_agent.tools.table_read
+    function: list_table
+
   namespace_names:
     module: k8s_agent.tools.read
     function: namespace_names
@@ -79,9 +89,13 @@ tools:
     module: k8s_agent.tools.read
     function: get_replicaset_controller
 
-  get_resize_support:   # discovery (/api/v1 pods/resize) and /version, read live
+  get_resize_support:   # in-place resize on a pod's node: pods/resize served, InPlacePodVerticalScaling on (API server and that kubelet)
     module: k8s_agent.tools.read
     function: get_resize_support
+
+  get_cluster_features: # which features the cluster supports, from the API server's and the kubelets' own gate metrics (static table as fallback)
+    module: k8s_agent.tools.read
+    function: get_cluster_features
 
   list_nodes:
     module: k8s_agent.tools.read
@@ -123,6 +137,54 @@ tools:
     module: k8s_agent.tools.read
     function: get_flux_chain
 
+  get_node_state:       # one node as its view plus its uid, or null when it no longer exists
+    module: k8s_agent.tools.read
+    function: get_node_state
+
+  list_node_pods:       # the pods bound to one node, with whether each is a mirror pod and its emptyDir volumes
+    module: k8s_agent.tools.read
+    function: list_node_pods
+
+  get_statefulset:      # one StatefulSet with its controlling owner, first ordinal and PVC retention policy
+    module: k8s_agent.tools.read
+    function: get_statefulset
+
+  list_replicasets:     # the ReplicaSets a Deployment controls (its revision history)
+    module: k8s_agent.tools.read
+    function: list_replicasets
+
+  find_workload_autoscaler:  # the HPA or KEDA ScaledObject of a Deployment or StatefulSet
+    module: k8s_agent.tools.read
+    function: find_workload_autoscaler
+
+  get_cronjob_state:    # one CronJob with whether its runs' pods mount or read a Secret
+    module: k8s_agent.tools.read
+    function: get_cronjob_state
+
+  get_job:              # one Job with its controlling owner's uid, or null
+    module: k8s_agent.tools.read
+    function: get_job
+
+  kube_read:            # one sanitized read of any kind: get, list, logs, watch, a non-resource path, api-resources
+    module: k8s_agent.tools.kube_read
+    function: kube_read
+
+  inspect_objects:      # the objects a request names, summarised, with what deleting or creating them reaches
+    module: k8s_agent.tools.typed_objects
+    function: inspect_objects
+
+  list_objects:         # every object of one kind, whole and sanitized, paged (incomplete past the cap): what a typed plan or check reads
+    module: k8s_agent.tools.typed_objects
+    function: list_objects
+
+  wait_deleted:         # until the targets of approved deletes are gone; what holds one back (finalizers, conditions)
+    module: k8s_agent.tools.typed_objects
+    function: wait_deleted
+
+  observe_operations:   # each generic operation's target as it is now (uid, generation; sanitized)
+    module: k8s_agent.tools.kube_read
+    function: observe_operations
+
   wait_rollout:
     module: k8s_agent.tools.rollout
     function: wait_rollout
@@ -139,6 +201,42 @@ tools:
     module: k8s_agent.tools.rollout
     function: wait_pvc_expanded
 
+  wait_workload_rollout:  # a StatefulSet or DaemonSet: its controller's counts done, new pods stable
+    module: k8s_agent.tools.rollout
+    function: wait_workload_rollout
+
+  wait_paused:          # a Deployment's spec.paused acted on by its controller and held
+    module: k8s_agent.tools.rollout
+    function: wait_paused
+
+  wait_cronjob_suspend: # a CronJob's spec.suspend held
+    module: k8s_agent.tools.rollout
+    function: wait_cronjob_suspend
+
+  wait_job:             # a Job made from a CronJob: complete, failed, or started and still running
+    module: k8s_agent.tools.rollout
+    function: wait_job
+
+  wait_node_schedulable:  # a node's spec.unschedulable held
+    module: k8s_agent.tools.rollout
+    function: wait_node_schedulable
+
+  wait_drain:           # no pod a drain evicts left on the node
+    module: k8s_agent.tools.rollout
+    function: wait_drain
+
+  list_flux_objects:    # {kind, namespace, name} of every Flux HelmRelease, Kustomization and source the cluster serves
+    module: k8s_agent.tools.flux
+    function: list_flux_objects
+
+  get_flux_object:      # one Flux object as its view (suspension, reconcile annotations, status), at the served version
+    module: k8s_agent.tools.flux
+    function: get_flux_object
+
+  wait_flux:            # a Flux object's reconcile request handled and its Ready condition, or spec.suspend held
+    module: k8s_agent.tools.flux
+    function: wait_flux
+
   # ---- writes
   dry_run_patch:        # always dryRun=All — cannot change the cluster
     module: k8s_agent.tools.write
@@ -147,3 +245,11 @@ tools:
   patch_workload:       # the real write (patch, or a pod delete); listed only on apply_approved_change
     module: k8s_agent.tools.write
     function: patch_workload
+
+  dry_run_operations:   # generic operations: checked against discovery and dry-run; exec/attach/proxy are not run
+    module: k8s_agent.tools.write
+    function: dry_run_operations
+
+  execute_operations:   # generic operations for real, exec/attach/proxy included; listed only on apply_approved_change
+    module: k8s_agent.tools.write
+    function: execute_operations

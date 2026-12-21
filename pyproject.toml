@@ -54,6 +54,11 @@ mcp = [
     "uvicorn>=0.30",
 ]
 
+[tool.pytest.ini_options]
+markers = [
+    "fullstack: local full-stack end-to-end test (kind, Temporal, the worker pod); runs only with FULLSTACK=1, see docs/DEVELOPER_GUIDE.md",
+]
+
 [project.scripts]
 ari = "ari_cli.main:app"
 

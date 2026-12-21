@@ -9,26 +9,33 @@ returned instead of a guess — a wrong target becomes a wrong proposal.
 
 A Deployment resolves to `{"scope": "deployment", namespace, name}`, as it
 always has; a StatefulSet, DaemonSet or CronJob to `{"scope": "workload",
-"kind", namespace, name}` (II-25740). A node named verbatim (its full name or
+"kind", namespace, name}`. A node named verbatim (its full name or
 the part before the first dot, e.g. `ip-10-1-21-112`) resolves to
 `{"scope": "node", "kind": "Node", "name"}` only when the usual resolution
 finds no workload (or only the whole cluster): on-call prompts quote node names
-from findings while asking about a workload. A node is only ever looked at
-(check_health); this agent does not change nodes.
+from findings while asking about a workload. A node is looked at (check_health) and
+changed by the node actions (cordon, uncordon, drain) or a generic operation.
 
 A request to resize a disk (`policy.asks_disk_size_change`) that names a PVC verbatim resolves to
 `{"scope": "pvc", "kind": "PersistentVolumeClaim", namespace, name}` before anything else (2026-11-26): a chart
 often names its Deployment and its PVC alike. Only then; a health question about the same name stays with the
 workload.
+
+A request to reconcile, suspend or resume a Flux object (`policy.asks_flux_reconcile` and its siblings) that names
+it verbatim with the word for its kind next to the name ("helmrelease podinfo", "ks/apps", "the fleet git
+repository"), or with the word "flux", resolves to `{"scope": "flux", "kind", namespace, name}` next, by code
+alone: a chart's HelmRelease and Deployment are often named alike. Several matching objects come back as
+candidates. Any other request that names the same name resolves to the workload.
 """
 
+import asyncio
 import json
 import re
 
 from common.capabilities_base import StepContext
 from common.llm_json import extract
 
-from ..stepkit import finish, options
+from ..stepkit import finish, options, request_only, request_text, scrubbed_errors, whole_text
 from ..tools import policy
 
 _SENTINEL = "RESOLUTION_JSON:"
@@ -77,8 +84,98 @@ def _pods_mentioned(prompt: str, workloads: list[dict]) -> list[dict]:
     return hits
 
 
+# Words a request uses around a workload's name that are not part of it ("the web deployment").
+_FILLER = frozenset(
+    "the a an this that my our your its their deployment deployments deploy statefulset statefulsets sts daemonset "
+    "daemonsets ds cronjob cronjobs job workload workloads app apps application service pod pods in of for on to "
+    "namespace ns".split()
+)
+
+
+def quote_fits(quote, prompt: str, workloads: list[dict], ignore: set | frozenset = frozenset()) -> list[dict] | None:
+    """The workloads the words the model quoted from the request fit: every word of the quote, filler aside, is part
+    of the workload's name or namespace. None when the quote is not in the request or has no word of its own."""
+    if not isinstance(quote, str) or not quote.strip() or quote.strip().lower() not in prompt.lower():
+        return None
+    words = [w for w in re.findall(r"[a-z0-9][a-z0-9-]*", quote.lower()) if w not in _FILLER and w not in ignore]
+    if not words:
+        return None
+    # A word that is a workload's whole name names that workload ("e2e-slowstart", not also "e2e-slowstart-liveness").
+    exact = [w for w in workloads if (w.get("name") or "").lower() in words]
+    if exact:
+        return exact
+    return [
+        w for w in workloads
+        if all(x in (w.get("name") or "").lower() or x in (w.get("namespace") or "").lower() for x in words)
+    ]
+
+
+def _fitting(quote, name, prompt: str, workloads: list[dict], namespaces: set, default_ns: str | None) -> list[dict]:
+    """The workloads a name the model gave, which the cluster does not have, could stand for: those the words it quoted
+    (else that name, when the request says it) fit, in the namespace the request names, if any."""
+    # A namespace the request names as such is where to look, not part of the workload's name.
+    stated = _stated_namespaces(prompt, namespaces)
+    places = stated | {n for n in namespaces if _only_as_place(prompt, n, namespaces)}
+    fitting = quote_fits(quote, prompt, workloads, places)
+    if fitting is None:
+        fitting = quote_fits(name, prompt, workloads, places)
+    if not fitting:
+        return []
+    return _prefer_namespace([w for w in fitting if not stated or w["namespace"] in stated], prompt, default_ns)
+
+
+_KIND_WORD = r"(?:deployment|statefulset|daemonset|cronjob)s?"
+_BESIDE_KIND = re.compile(rf"(?i)\b([a-z0-9][a-z0-9-]*)\s+{_KIND_WORD}\b|\b{_KIND_WORD}\s+([a-z0-9][a-z0-9-]*)\b")
+
+
+def _kind_word_fits(prompt: str, workloads: list[dict], namespaces: set, default_ns: str | None) -> list[dict]:
+    """The workloads a word written beside a workload kind ("the web deployment", "deployment web") fits, when no
+    workload has that word as its whole name."""
+    hits: list[dict] = []
+    for m in _BESIDE_KIND.finditer(prompt):
+        word = (m.group(1) or m.group(2) or "").lower()
+        if not word or word in _FILLER or any(w["name"].lower() == word for w in workloads):
+            continue
+        hits += [w for w in _fitting(word, None, prompt, workloads, namespaces, default_ns) if w not in hits]
+    return hits
+
+
+def _only_as_namespace(prompt: str, name: str, namespaces: set) -> bool:
+    """Whether `name` is a namespace that the request says only as a namespace ("in namespace shop", and again in
+    the coordinator's context section as "Namespace: shop")."""
+    said = {m.start() for m in re.finditer(rf"(?<![\w-]){re.escape(name.lower())}(?![\w-])", prompt.lower())}
+    return name in namespaces and bool(said) and said == _namespace_mentions(prompt, name)
+
+
+def _place_mentions(prompt: str, name: str) -> set[int]:
+    """Where the prompt says `name` as a place ("in shop", "across the whole shop", "the shop cluster", as a caller that
+    takes the namespace for the cluster writes it): the offsets of the name."""
+    n = re.escape(name.lower())
+    patterns = (
+        rf"(?<![\w-])(?:in|from|across|throughout)\s+(?:the\s+)?(?:(?:entire|whole)\s+)?(?P<name>{n})(?![\w-])",
+        rf"(?<![\w-])(?P<name>{n})\s+cluster(?![\w-])",
+        rf"(?<![\w-])cluster\s+(?P<name>{n})(?![\w-])",
+    )
+    text = prompt.lower()
+    return {m.start("name") for p in patterns for m in re.finditer(p, text)}
+
+
+def _only_as_place(prompt: str, name: str, namespaces: set) -> bool:
+    """Whether `name` is a namespace that the request says only as a place, with or without the word namespace
+    ("everything in shop", "restart checkout in shop"): perhaps the namespace, perhaps a workload named like it."""
+    said = {m.start() for m in re.finditer(rf"(?<![\w-]){re.escape(name.lower())}(?![\w-])", prompt.lower())}
+    return name in namespaces and bool(said) and said <= _namespace_mentions(prompt, name) | _place_mentions(prompt, name)
+
+
+def _only_where_another_is(prompt: str, w: dict, others: list[dict], namespaces: set) -> bool:
+    """Whether the request says `w`'s name only as the place of another workload it names: "restart checkout in shop"
+    beside a Deployment shop in namespace shop is about checkout."""
+    name = w["name"]
+    return any(o is not w and o["namespace"] == name for o in others) and _only_as_place(prompt, name, namespaces)
+
+
 def _label(w: dict) -> str:
-    """How a workload is shown to the model: `namespace/name` for a Deployment, as before, plus the kind for
+    """How a workload is shown to the model: `namespace/name` for a Deployment, plus the kind for
     the others."""
     text = f"{w['namespace']}/{w['name']}"
     return text if (w.get("kind") or "Deployment") == "Deployment" else f"{text} ({w['kind']})"
@@ -112,18 +209,24 @@ def _prefer_namespace(hits: list[dict], prompt: str, default_ns: str | None) -> 
     return hits
 
 
-def _names_namespace(prompt: str, name: str) -> bool:
-    """Whether the prompt calls `name` a namespace ("the cert-manager namespace", "namespace cert-manager",
-    "-n cert-manager"), so a Deployment of the same name is not necessarily what it is about."""
+def _namespace_mentions(prompt: str, name: str) -> set[int]:
+    """Where the prompt calls `name` a namespace ("the cert-manager namespace", "namespace cert-manager",
+    "Namespace: cert-manager", "-n cert-manager"): the offsets of those mentions of the name."""
     n = re.escape(name.lower())
     word = r"(?:(?<![\w-])(?:namespace|ns)\b|命名空间)"
     patterns = (
-        rf"(?<![\w-]){n}(?![\w-])\s*{word}",
-        rf"{word}\s*[:=]?\s*{n}(?![\w-])",
-        rf"(?<![\w-])-n\s+{n}(?![\w-])",
+        rf"(?<![\w-])(?P<name>{n})(?![\w-])\s*{word}",
+        rf"{word}\s*[:=]?\s*(?P<name>{n})(?![\w-])",
+        rf"(?<![\w-])-n\s+(?P<name>{n})(?![\w-])",
     )
     text = prompt.lower()
-    return any(re.search(p, text) for p in patterns)
+    return {m.start("name") for p in patterns for m in re.finditer(p, text)}
+
+
+def _names_namespace(prompt: str, name: str) -> bool:
+    """Whether the prompt calls `name` a namespace, so a Deployment of the same name is not necessarily what it is
+    about."""
+    return bool(_namespace_mentions(prompt, name))
 
 
 # Words that stand next to "namespace" without being one: "in the namespace", "namespace is", "every namespace".
@@ -230,7 +333,7 @@ async def _pvc_resolution(ctx: StepContext, default_ns: str | None) -> dict | No
         return None
     try:
         pvcs = await ctx.tool("list_pvcs")(None)
-    except Exception:  # noqa: BLE001 — only decides whether a PVC is meant; workloads are resolved as before
+    except Exception:  # noqa: BLE001 — only decides whether a PVC is meant; workloads are resolved without it
         return None
     hits = _prefer_namespace(_pvcs_mentioned(ctx.prompt, pvcs), ctx.prompt, default_ns)
     # Judged without the PVC names and namespaces: `redis-data-redis-replicas-0` or namespace `memory-db` does not
@@ -259,11 +362,130 @@ async def _pvc_resolution(ctx: StepContext, default_ns: str | None) -> dict | No
     return None
 
 
+# Words that name each Flux kind, as people and the flux CLI write them ("helmrelease", "hr/podinfo", "source git").
+_FLUX_KIND_WORDS = {
+    "HelmRelease": r"helm\s*releases?",
+    "Kustomization": r"kustomizations?",
+    "GitRepository": r"git\s*repositor(?:y|ies)|gitrepos?|source\s+git",
+    "HelmRepository": r"helm\s*repositor(?:y|ies)|helmrepos?|source\s+helm",
+    "HelmChart": r"helm\s*charts?|source\s+chart",
+    "OCIRepository": r"oci\s*repositor(?:y|ies)|ocirepos?|source\s+oci",
+    "Bucket": r"buckets?|source\s+bucket",
+}
+_FLUX_WORDS = {kind: re.compile(rf"(?i)(?<![\w-])(?:{words})(?![\w-])") for kind, words in _FLUX_KIND_WORDS.items()}
+# The flux CLI's short names count only right before the name ("hr podinfo", "ks/apps"): "for 1 hr" is a duration.
+_FLUX_SHORT = {"HelmRelease": re.compile(r"(?i)(?<![\w-])hr(?:\s+|/)$"), "Kustomization": re.compile(r"(?i)(?<![\w-])ks(?:\s+|/)$")}
+# A workload kind right before the name says the name is that workload's ("deployment podinfo", "cronjob/report").
+_WORKLOAD_BEFORE = re.compile(
+    r"(?i)(?<![\w-])(?:deployments?|deploy|statefulsets?|sts|daemonsets?|ds|cronjobs?|cj|jobs?|pods?|po|nodes?)(?:\s+|/)$"
+)
+_FLUX_WORD = re.compile(r"(?i)(?<![\w-])flux(?![\w-])")
+# How far from the object's name the kind word may stand: "helmrelease podinfo", "the podinfo kustomization".
+_FLUX_KIND_REACH = 30
+
+
+def _flux_kind_at(text: str, start: int, end: int) -> str | None:
+    """The Flux kind named nearest to the name at text[start:end], before it or after it, within the reach; None
+    when a workload kind stands right before the name."""
+    before, after = text[max(0, start - _FLUX_KIND_REACH) : start], text[end : end + _FLUX_KIND_REACH]
+    if _WORKLOAD_BEFORE.search(before):
+        return None
+    for kind, pattern in _FLUX_SHORT.items():
+        if pattern.search(before):
+            return kind
+    best: tuple[int, str] | None = None
+    for kind, pattern in _FLUX_WORDS.items():
+        for m in pattern.finditer(before):
+            if best is None or len(before) - m.end() < best[0]:
+                best = (len(before) - m.end(), kind)
+        m = pattern.search(after)
+        # A tie goes to the word before the name ("hr podinfo ks apps": podinfo is the HelmRelease).
+        if m and (best is None or m.start() < best[0]):
+            best = (m.start(), kind)
+    return best[1] if best else None
+
+
+def _flux_mentioned(prompt: str, objects: list[dict]) -> tuple[list[dict], bool]:
+    """Flux objects named verbatim with the word for their kind next to the name, and False; with no such match and
+    the word "flux" in the request, every Flux object named verbatim (not right after a workload kind), and True."""
+    text = prompt.lower()
+    by_kind, named = [], []
+    for o in objects:
+        name = (o.get("name") or "").lower()
+        found = [m for m in re.finditer(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text)] if name else []
+        if any(not _WORKLOAD_BEFORE.search(text[max(0, m.start() - _FLUX_KIND_REACH) : m.start()]) for m in found):
+            named.append(o)
+        if any(_flux_kind_at(text, m.start(), m.end()) == o["kind"] for m in found):
+            by_kind.append(o)
+    if by_kind:
+        return by_kind, False
+    return (named, True) if _FLUX_WORD.search(text) else ([], False)
+
+
+async def _flux_resolution(ctx: StepContext, default_ns: str | None) -> dict | None:
+    """A request to reconcile, suspend or resume a Flux object that names it (with its kind, or with the word
+    "flux") is about that object, even when a workload has the same name (a chart's HelmRelease and Deployment)."""
+    short_word = re.search(r"(?i)(?<![\w-])(?:hr|ks)(?:\s+|/)", ctx.prompt)
+    if not (_FLUX_WORD.search(ctx.prompt) or short_word or any(p.search(ctx.prompt) for p in _FLUX_WORDS.values())):
+        return None
+    try:
+        objects = await ctx.tool("list_flux_objects")(None)
+    except Exception:  # noqa: BLE001 — only decides whether a Flux object is meant; workloads are resolved the usual way
+        return None
+    found, by_flux_word = _flux_mentioned(ctx.prompt, objects)
+    hits = _prefer_namespace(found, ctx.prompt, default_ns)
+    # Judged without the names: a HelmRelease called "sync-worker" does not make the request a reconcile.
+    bare = ctx.prompt
+    for h in hits:
+        bare = re.sub(rf"(?i)(?<![\w-]){re.escape(h['name'])}(?![\w-])", " ", bare)
+    if not hits or not (policy.asks_flux_reconcile(bare) or policy.asks_flux_suspend(bare) or policy.asks_flux_resume(bare)):
+        return None
+    if by_flux_word:
+        # Named without its kind: a workload of the same name may be what is meant.
+        names = {h["name"] for h in hits}
+        try:
+            workloads = [w for w in await ctx.tool("list_workloads")(None) if w["name"] in names]
+        except Exception:  # noqa: BLE001 — without the workloads, the name is not taken for a Flux object alone
+            return None
+        if workloads:
+            return finish(
+                {
+                    "resolution": None,
+                    "candidates": ([f"{h['namespace']}/{h['name']} ({h['kind']})" for h in hits] + [_label(w) for w in workloads])[:20],
+                    "reasoning": "the name is a Flux object's and a workload's; name the kind",
+                }
+            )
+    if len(hits) == 1:
+        hit = hits[0]
+        elsewhere = _elsewhere(ctx.prompt, hit["namespace"], f"{hit['kind']} {hit['name']}")
+        if elsewhere:
+            return elsewhere
+        return finish(
+            {
+                "resolution": {"scope": "flux", "kind": hit["kind"], "namespace": hit["namespace"], "name": hit["name"]},
+                "candidates": [],
+                "reasoning": "a request for a Flux action names this Flux object verbatim",
+            }
+        )
+    return finish(
+        {
+            "resolution": None,
+            "candidates": [f"{h['namespace']}/{h['name']} ({h['kind']})" for h in hits][:20],
+            "reasoning": "several Flux objects match; name the kind and the namespace",
+        }
+    )
+
+
+@scrubbed_errors
 async def run(ctx: StepContext) -> dict:
+    ctx = request_only(ctx)
     default_ns = ctx.params.get("namespace") or options(ctx).get("namespace")
     pvc = await _pvc_resolution(ctx, default_ns)
     if pvc is not None:
         return pvc
+    flux = await _flux_resolution(ctx, default_ns)
+    if flux is not None:
+        return flux
     workloads = await ctx.tool("list_workloads")(None)
     by_label = {_label(w): w for w in workloads}
     namespaces = {w["namespace"] for w in workloads}
@@ -274,10 +496,38 @@ async def run(ctx: StepContext) -> dict:
     # the namespace's name is mentioned only as that namespace.
     if pods and all(h["name"] in namespaces and _names_namespace(ctx.prompt, h["name"]) for h in named):
         named = []
+    # The same without the word namespace: "move e2e-plain in ari-k8s-e2e to ...", "resize pod e2e-plain-<hash>-<id> in
+    # ari-k8s-e2e".
+    named = [h for h in named if not _only_where_another_is(ctx.prompt, h, named + pods, namespaces)]
+    # A workload named like a namespace the request names as a namespace, its name said only as that namespace
+    # ("deployment e2e-plain in namespace ari-k8s-e2e" beside a Deployment ari-k8s-e2e, and again "Namespace:
+    # ari-k8s-e2e" in a context section), is not one of the workloads it names.
+    if len(named) > 1:
+        named = [h for h in named if not _only_as_namespace(ctx.prompt, h["name"], namespaces)] or named
     hits = _prefer_namespace(named or pods, ctx.prompt, default_ns)
+    if len(hits) > 1 and not _stated_namespaces(ctx.prompt, namespaces):
+        # The request gives the name and no namespace, and several namespaces have it: the one namespace the
+        # background names is where a read looks. A change is refused with the candidates (`propose_change`): the
+        # request itself does not single one out.
+        around = _stated_namespaces(getattr(ctx, "background", ""), namespaces)
+        there = [h for h in hits if h["namespace"] in around]
+        if len(around & namespaces) == 1 and len(there) == 1:
+            return finish(
+                {
+                    "resolution": _resolution(there[0]),
+                    "candidates": [_label(h) for h in hits][:20],
+                    "reasoning": "several workloads have the name in the request; the background sent with it names this one's namespace",
+                    "named_by": "model",
+                    "quote_fits": [_label(h) for h in hits][:20],
+                    "unique_in_request": False,
+                    "namespace_named": False,
+                }
+            )
     # One workload named verbatim settles it without the model, unless the prompt uses that name for a
-    # namespace: "the pods in the cert-manager namespace" is not about the cert-manager Deployment alone.
-    if len(hits) == 1 and not (hits[0]["name"] in namespaces and _names_namespace(ctx.prompt, hits[0]["name"])):
+    # namespace: "the pods in the cert-manager namespace" is not about the cert-manager Deployment alone, nor has
+    # "everything in cert-manager" to be. A pod's name is never a place.
+    place = bool(hits) and hits[0] in named and _only_as_place(ctx.prompt, hits[0]["name"], namespaces)
+    if len(hits) == 1 and not place and not (hits[0]["name"] in namespaces and _names_namespace(ctx.prompt, hits[0]["name"])):
         elsewhere = _elsewhere(ctx.prompt, hits[0]["namespace"], f"{hits[0].get('kind') or 'Deployment'} {hits[0]['name']}", namespaces)
         if elsewhere:
             return elsewhere
@@ -286,19 +536,24 @@ async def run(ctx: StepContext) -> dict:
                 "resolution": _resolution(hits[0]),
                 "candidates": [],
                 "reasoning": "the workload name, or one of its pods' names, appears verbatim in the request",
+                "named_by": "request",
             }
         )
 
-    # Nodes are read only when no single workload settles it, and a failed read only loses the node match.
-    try:
-        nodes = _nodes_mentioned(ctx.prompt, await ctx.tool("list_nodes")())
-    except Exception:  # noqa: BLE001
-        nodes = []
-    node = nodes[0] if len(nodes) == 1 else None
+    # Nodes are read only when no single workload settles it, while the model decides; a failed read only loses the
+    # node match.
+    nodes_read = asyncio.ensure_future(ctx.tool("list_nodes")())
 
-    shortlist = hits or _shortlist(ctx.prompt, workloads, default_ns)
+    # A workload whose name the request says only as a namespace is not all the model chooses from: "the plain deployment
+    # in namespace shop" beside a Deployment shop is about e2e-plain, which the model has to be shown.
+    shortlist = [h for h in hits if not _only_as_place(ctx.prompt, h["name"], namespaces)]
+    if not shortlist:
+        # Every workload of the namespace such a name is, whatever the request calls them, then those its words fit.
+        there = [w for w in workloads if w["namespace"] in {h["name"] for h in hits} and w not in hits]
+        fitting = [w for w in _shortlist(whole_text(ctx), workloads, default_ns) if w not in hits and w not in there]
+        shortlist = (hits + there + fitting)[:_MAX_CANDIDATES]
     user_prompt = (
-        f"Request:\n{ctx.prompt}\n\n"
+        f"{request_text(ctx)}"
         f"Default namespace (if the request names none): {default_ns or 'none'}\n"
         f"Namespaces that have workloads: {json.dumps(sorted(namespaces))}\n"
         "Candidate workloads (namespace/name; a StatefulSet, DaemonSet or CronJob has its kind in parentheses): "
@@ -307,12 +562,22 @@ async def run(ctx: StepContext) -> dict:
         f"End your response with a line reading exactly '{_SENTINEL}' followed by ONLY a JSON object:\n"
         '{"scope": "deployment" | "workload" | "namespace" | "cluster", '
         '"kind": "Deployment" | "StatefulSet" | "DaemonSet" | "CronJob" | null, "namespace": "<namespace or null>", '
-        '"name": "<workload name or null>", "confident": true|false, '
+        '"name": "<workload name or null>", "quote": "<the words of the request that name that workload, copied exactly, or null>", "confident": true|false, '
         '"candidates": ["<candidate exactly as listed>", ...], "reasoning": "<one line>"}\n'
         'Use scope "deployment" for a Deployment and "workload" (with its kind) for a StatefulSet, DaemonSet or '
-        "CronJob."
+        'CronJob. When a name after "in" or "from" is both a namespace and a workload, it is the namespace if the '
+        'request is about something else there or about everything there ("the pods in shop", "is web in shop '
+        'healthy", "service web in shop"); it is the workload if nothing else is named ("the memory limit of container '
+        'app in shop"). "The shop cluster" is namespace shop when shop is a namespace. When the request names a workload that is not listed, give that name, never another one.'
     )
-    raw = await ctx.tool("llm_complete")(ctx.config["llm"], _SYSTEM, user_prompt)
+    try:
+        raw = await ctx.tool("llm_complete")(ctx.config["llm"], _SYSTEM, user_prompt)
+    finally:
+        try:
+            nodes = _nodes_mentioned(ctx.prompt, await nodes_read)
+        except Exception:  # noqa: BLE001
+            nodes = []
+    node = nodes[0] if len(nodes) == 1 else None
     try:
         parsed = extract(raw, _SENTINEL)
     except RuntimeError:
@@ -323,6 +588,17 @@ async def run(ctx: StepContext) -> dict:
     kind = parsed.get("kind") if parsed.get("kind") in ("StatefulSet", "DaemonSet", "CronJob") and scope == "workload" else "Deployment"
     chosen = by_label.get(_label({"kind": kind, "namespace": namespace, "name": name})) if namespace and name else None
     candidates = [c for c in parsed.get("candidates") or [] if isinstance(c, str) and c in by_label]
+    quote = parsed.get("quote")
+    if scope in ("deployment", "workload") and chosen is None and isinstance(name, str) and name.strip():
+        # The model named a workload the cluster does not have ("web" beside e2e-web and e2e-web-gateway): the
+        # workloads the request's words fit are what it could mean. One is the match; several are candidates.
+        guess = _fitting(quote, name, ctx.prompt, workloads, namespaces, default_ns)
+        if len(guess) == 1:
+            chosen = guess[0]
+            if quote_fits(quote, ctx.prompt, workloads) is None:
+                quote = name
+        elif guess and not candidates:
+            candidates = [_label(w) for w in guess]
 
     resolution = None
     if scope in ("deployment", "workload") and chosen and parsed.get("confident", True):
@@ -333,6 +609,18 @@ async def run(ctx: StepContext) -> dict:
         resolution = {"scope": "cluster", "namespace": None, "name": None}
     elif scope in ("deployment", "workload") and chosen:
         candidates = candidates or [_label(chosen)]
+    # A workload named like the namespace the request names only as a namespace is not what it could mean ("the web
+    # deployment in namespace shop" beside a Deployment shop): the workloads the request's words fit are.
+    if candidates and any(_only_as_namespace(ctx.prompt, by_label[c]["name"], namespaces) for c in candidates):
+        candidates = [c for c in candidates if not _only_as_namespace(ctx.prompt, by_label[c]["name"], namespaces)] or [
+            _label(w) for w in _fitting(quote, None, ctx.prompt, workloads, namespaces, default_ns)
+        ]
+    # The model settled on no workload, but the request names one by a word that fits several ("the web deployment"
+    # beside e2e-web and e2e-web-gateway): those are the candidates, so a change is not guessed.
+    if not candidates and (resolution is None or resolution.get("scope") in ("namespace", "cluster")):
+        guess = _kind_word_fits(ctx.prompt, workloads, namespaces, default_ns)
+        if len(guess) > 1:
+            candidates = [_label(w) for w in guess]
     if node and ((resolution is None and not candidates) or (resolution or {}).get("scope") == "cluster"):
         # No workload found: the node the request names is what it is about ("check node ip-10-1-21-112").
         return _node_resolution(node, "no workload matched; the node's name appears verbatim in the request")
@@ -342,11 +630,32 @@ async def run(ctx: StepContext) -> dict:
         if elsewhere:
             return elsewhere
 
+    # Whether the request itself singles the model's choice out: the words the model quoted must be in the request
+    # and fit that workload alone (a change is proposed only then; a read may go on with the model's match).
+    fits = None
+    # The model picked a workload named like a namespace the request names as such ("pod x in namespace shop" and a
+    # Deployment shop): the request is about that namespace, not about that workload.
+    namespace_named = bool(resolution and chosen and _only_as_namespace(ctx.prompt, chosen["name"], namespaces))
+    if namespace_named and not candidates:
+        candidates = [_label(w) for w in _fitting(quote, None, ctx.prompt, workloads, namespaces, default_ns) if w is not chosen]
+    if resolution and resolution.get("name") and not namespace_named:
+        # A namespace quoted with the name ("the plain deployment in namespace shop") is not a workload named like it.
+        stated = _stated_namespaces(ctx.prompt, namespaces)
+        places = {n for n in namespaces if n != resolution["name"] and _only_as_place(ctx.prompt, n, namespaces)}
+        places |= {n for n in stated if _only_as_namespace(ctx.prompt, n, namespaces)}
+        fitting = quote_fits(quote, ctx.prompt, workloads, places)
+        if fitting is not None:
+            fitting = [w for w in fitting if not stated or w["namespace"] in stated]
+            fits = [_label(w) for w in _prefer_namespace(fitting, ctx.prompt, default_ns)]
     # The model's own reasoning is not passed on: it is free text this agent did not write.
     return finish(
         {
             "resolution": resolution,
             "candidates": candidates[:20],
             "reasoning": "matched by the model among the cluster's workloads" if resolution else "no confident match",
+            "named_by": "model",
+            "quote_fits": (fits or [])[:20],
+            "unique_in_request": bool(resolution and chosen and fits == [_label(chosen)]),
+            "namespace_named": namespace_named,
         }
     )

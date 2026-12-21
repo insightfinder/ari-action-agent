@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from a2a.server.tasks import InMemoryTaskStore  # noqa: E402
 from a2a.types import Task, TaskState  # noqa: E402
+from temporalio.client import WorkflowFailureError  # noqa: E402
 
 from common.a2a_server import reconciler  # noqa: E402
 from common.a2a_server.reconciler import reconcile_unfinished_tasks  # noqa: E402
@@ -188,3 +189,37 @@ async def test_no_temporal_client_degrades_instead_of_crashing(tmp_path, monkeyp
 
     restored = await FileTaskStore(str(tmp_path)).get("t-5", ctx)
     assert restored.status.state == TaskState.TASK_STATE_WORKING
+
+
+@pytest.mark.asyncio
+async def test_a_task_cancelled_while_its_run_was_followed_stays_cancelled(tmp_path, monkeypatch):
+    ctx = _Ctx()
+    store = FileTaskStore(str(tmp_path))
+    await store.save(_task("t-6", TaskState.TASK_STATE_WORKING), ctx)
+
+    class CancelledMeanwhile(_Handle):
+        async def result(self):
+            await store.save(_task("t-6", TaskState.TASK_STATE_CANCELED), ctx)
+            return _PAUSE
+
+    _use_client(monkeypatch, _Client({"t-6": CancelledMeanwhile()}))
+
+    await reconcile_unfinished_tasks(store)
+
+    stored = await store.get("t-6", ctx)
+    assert stored.status.state == TaskState.TASK_STATE_CANCELED and not stored.artifacts
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_ended_without_a_result_fails_its_task(tmp_path, monkeypatch):
+    # Otherwise the task would say WORKING for good: no result will ever come, and messages to it are not run.
+    ctx = _Ctx()
+    store = FileTaskStore(str(tmp_path))
+    await store.save(_task("t-7", TaskState.TASK_STATE_WORKING), ctx)
+    _use_client(monkeypatch, _Client({"t-7": _Handle(error=WorkflowFailureError(cause=RuntimeError("terminated")))}))
+
+    await reconcile_unfinished_tasks(store)
+
+    stored = await store.get("t-7", ctx)
+    assert stored.status.state == TaskState.TASK_STATE_FAILED
+    assert stored.status.message.parts[0].text.startswith("Internal error:")

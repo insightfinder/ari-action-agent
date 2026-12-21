@@ -1,3 +1,4 @@
+import asyncio
 import os
 import tempfile
 import time
@@ -13,10 +14,20 @@ logger = structlog.get_logger()
 
 _MAX_AGE_SECONDS = float(os.getenv("TASK_STORE_MAX_AGE_SECONDS", str(7 * 24 * 3600)))
 
-_UNFINISHED_STATES = frozenset(
+# A run is in progress (or was, when the process that followed it stopped).
+UNFINISHED_STATES = frozenset(
     {
         TaskState.TASK_STATE_SUBMITTED,
         TaskState.TASK_STATE_WORKING,
+    }
+)
+# The task is over and takes no further messages.
+TERMINAL_STATES = frozenset(
+    {
+        TaskState.TASK_STATE_COMPLETED,
+        TaskState.TASK_STATE_FAILED,
+        TaskState.TASK_STATE_CANCELED,
+        TaskState.TASK_STATE_REJECTED,
     }
 )
 
@@ -38,7 +49,23 @@ def _safe(name: str) -> str:
     return "".join(c if c.isalnum() or c in "-_." else "_" for c in name)[:200]
 
 
+def _copy(task: Task) -> Task:
+    copied = Task()
+    copied.CopyFrom(task)
+    return copied
+
+
 class FileTaskStore(TaskStore):
+    """One file per task, so tasks outlive the process.
+
+    The files are the store: a task is read from its file every time and nothing of it stays in memory once it is
+    written, however many tasks the process has served. The exception is a task whose latest state could not be
+    written (a full volume): `_unsaved` keeps it, so the request still completes, until a later write succeeds.
+
+    A task that has ended keeps its state: a write that would change it is dropped. More than one writer can hold a
+    task (the reconciler, the SDK's own copy of a running task, a cancel), and the one that comes late must not turn
+    a cancelled task into a completed one, or the reverse."""
+
     def __init__(
         self,
         root: str,
@@ -46,7 +73,7 @@ class FileTaskStore(TaskStore):
     ) -> None:
         self._root = root
         self._resolve = owner_resolver
-        self._memory = InMemoryTaskStore(owner_resolver=owner_resolver)
+        self._unsaved: dict[str, Task] = {}  # by the path of the file each belongs in
         os.makedirs(self._root, exist_ok=True)
         self._prune()
 
@@ -79,6 +106,10 @@ class FileTaskStore(TaskStore):
         try:
             with os.fdopen(handle, "wb") as fh:
                 fh.write(payload)
+                # A volume may report that it is full only here, and a write still in the page cache is lost with
+                # the node: what is said to be recorded has to be.
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, self._path(owner, task.id))
         except Exception:
             try:
@@ -103,48 +134,74 @@ class FileTaskStore(TaskStore):
         except OSError:
             pass
 
-    async def _restore_owner(self, owner: str, context: ServerCallContext) -> None:
+    def _outlines(self, owner: str) -> list[Task]:
+        """Every stored task of `owner` without its artifacts and history: what listing filters and sorts by, small
+        enough to hold for all of them at once."""
         directory = self._owner_dir(owner)
         try:
             names = os.listdir(directory)
         except OSError:
-            return
+            return []
+        found = {}
         for name in names:
-            if not name.endswith(".pb"):
-                continue
-            task_id = name[: -len(".pb")]
-            if await self._memory.get(task_id, context) is not None:
-                continue
-            task = self._read(owner, task_id)
-            if task is not None:
-                await self._memory.save(task, context)
+            if name.endswith(".pb"):
+                task = self._read(owner, name[: -len(".pb")])
+                if task is not None:
+                    found[os.path.join(directory, name)] = task
+                    task.ClearField("artifacts")
+                    task.ClearField("history")
+        for path, task in list(self._unsaved.items()):
+            if os.path.dirname(path) == directory:
+                found[path] = Task(id=task.id, context_id=task.context_id, status=task.status)
+        return list(found.values())
 
     async def save(self, task: Task, context: ServerCallContext) -> None:
-        await self._memory.save(task, context)
+        stored = await self.get(task.id, context)
+        if stored is not None and stored.status.state in TERMINAL_STATES and task.status.state != stored.status.state:
+            logger.warning(
+                "task_store_kept_terminal_state",
+                task_id=task.id,
+                state=TaskState.Name(stored.status.state),
+                dropped=TaskState.Name(task.status.state),
+            )
+            return
+        owner = self._resolve(context)
+        path = self._path(owner, task.id)
         try:
-            self._write(self._resolve(context), task)
+            self._write(owner, task)
         except Exception as exc:
             logger.warning("task_store_write_failed", task_id=task.id, error=str(exc))
+            self._unsaved[path] = _copy(task)
+        else:
+            self._unsaved.pop(path, None)
 
     async def get(self, task_id: str, context: ServerCallContext) -> Task | None:
-        found = await self._memory.get(task_id, context)
-        if found is not None:
-            return found
         owner = self._resolve(context)
-        task = self._read(owner, task_id)
-        if task is None:
-            return None
-        logger.info("task_store_restored", task_id=task_id)
-        await self._memory.save(task, context)
-        return task
+        unsaved = self._unsaved.get(self._path(owner, task_id))
+        return _copy(unsaved) if unsaved is not None else self._read(owner, task_id)
+
+    def on_disk(self, task_id: str, context: ServerCallContext) -> bool:
+        """Whether the task as `get` returns it is in its file, so that the next process finds the same."""
+        path = self._path(self._resolve(context), task_id)
+        return path not in self._unsaved and os.path.exists(path)
 
     async def list(self, params, context: ServerCallContext):
-        await self._restore_owner(self._resolve(context), context)
-        return await self._memory.list(params, context)
+        # The SDK's own store does the filtering, ordering and paging, over outlines that go when this returns; only
+        # the tasks of the page are then read whole. In a thread, because it reads every stored task of the caller.
+        index = InMemoryTaskStore(owner_resolver=self._resolve)
+        for outline in await asyncio.to_thread(self._outlines, self._resolve(context)):
+            await index.save(outline, context)
+        page = await index.list(params, context)
+        for entry in page.tasks:
+            whole = await self.get(entry.id, context)
+            if whole is not None:
+                entry.CopyFrom(whole)
+        return page
 
     async def delete(self, task_id: str, context: ServerCallContext) -> None:
-        await self._memory.delete(task_id, context)
-        self._remove(self._resolve(context), task_id)
+        owner = self._resolve(context)
+        self._unsaved.pop(self._path(owner, task_id), None)
+        self._remove(owner, task_id)
 
     def unfinished(self) -> "list[tuple[ServerCallContext, Task]]":
         found = []
@@ -155,7 +212,7 @@ class FileTaskStore(TaskStore):
                 if not name.endswith(".pb"):
                     continue
                 task = self._read(owner, name[: -len(".pb")])
-                if task is None or task.status.state not in _UNFINISHED_STATES:
+                if task is None or task.status.state not in UNFINISHED_STATES:
                     continue
                 found.append((ServerCallContext(user=_ScopedUser(owner)), task))
         return found
