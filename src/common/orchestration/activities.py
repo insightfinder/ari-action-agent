@@ -104,7 +104,14 @@ async def plan_task(payload: dict) -> dict:
         }
 
     with _activity_span("plan_task", payload["config"]) as span:
-        plan = await create_plan(payload["prompt"], payload["config"], payload.get("history", []))
+        fixed_plan = get_agent_meta().fixed_plan
+        if fixed_plan:
+            try:
+                plan = fixed_plan(payload["config"])
+            except ValueError as exc:
+                raise ApplicationError(str(exc), type="InvalidRequest", non_retryable=True) from exc
+        else:
+            plan = await create_plan(payload["prompt"], payload["config"], payload.get("history", []))
         tracing.set_attributes(span, {
             "plan.steps": ",".join(step.capability for step in plan.steps),
             "plan.rationale": tracing.truncate(plan.rationale),

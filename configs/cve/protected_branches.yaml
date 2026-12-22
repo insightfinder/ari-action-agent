@@ -1,0 +1,2 @@
+# Branches this kind must never push to. It only pushes new cve/... branches.
+default_protected_branches: [main, master, dev, staging, test]

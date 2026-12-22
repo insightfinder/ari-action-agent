@@ -1,0 +1,66 @@
+# Capabilities of the CVE kind. The plan is fixed (cve_agent/meta.py), so no
+# model picks these steps. clone_repo, generate_change and verify keep the
+# on-call kind's names on purpose: the opencode agent, the build cache and the
+# re-clone of a lost sandbox are all selected by those names.
+capabilities:
+  triage:
+    module: cve_agent.capabilities.triage
+    description: Decide what still needs fixing on the branch and at which version, from GitHub alone.
+    tools: [github_get_file, github_list_pulls]
+    retry:
+      max_attempts: 3
+      backoff_seconds: 10
+    timeout_seconds: 300
+
+  clone_repo:
+    module: cve_agent.capabilities.clone_repo
+    description: Check out the branch the findings are for.
+    tools: [repo_cache_and_clone, git_set_origin]
+    retry:
+      max_attempts: 3
+      backoff_seconds: 5
+
+  generate_change:
+    module: cve_agent.capabilities.generate_change
+    description: Raise the vulnerable packages in the manifest and check the result.
+    tools: [opencode, git_diff, git_changed_files, git_untracked_files, git_intent_to_add, git_file_at_head, refresh_lock]
+    retry:
+      max_attempts: 2
+      backoff_seconds: 10
+
+  verify:
+    module: cve_agent.capabilities.verify
+    description: Build the project with the change.
+    tools: [opencode]
+    timeout_seconds: 1200
+    # A build that fails twice ends the run without a pull request. One that
+    # cannot finish continues, and the pull request says it is not verified.
+    on_failure:
+      goto: generate_change
+      max_attempts: 1
+      then: continue
+
+  publish_pr:
+    module: cve_agent.capabilities.publish_pr
+    description: Push the fix and open its pull request.
+    tools: [github_get_file, github_list_pulls, git_changed_files, git_head_subject, git_add, git_commit, git_push, github_create_pr]
+    retry:
+      max_attempts: 3
+      backoff_seconds: 5
+
+  open_approved_pr:
+    module: ari_oncall_agent.capabilities.publish_pr
+    description: Open the pull request a person approved.
+    tools: [github_create_pr]
+    internal: true
+    retry:
+      max_attempts: 3
+      backoff_seconds: 5
+
+  respond:
+    module: cve_agent.capabilities.respond
+    description: Report the outcome.
+    internal: true
+    retry:
+      max_attempts: 2
+      backoff_seconds: 5

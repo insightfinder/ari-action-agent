@@ -38,6 +38,7 @@ The same framework hosts several independently deployed *agent kinds*
 | Kind | What it does | Worker image |
 |---|---|---|
 | `oncall` | Everything described above: code analysis, fix, PR after approval | `ari-oncall-agent-worker` (`Dockerfile.oncall`) |
+| `cve` | Fixes dependency vulnerabilities a scanner found on one branch: skips what is already fixed or covered by an open pull request, takes the version the lower branches already have, builds the change and opens one pull request, directly or after approval (`options.require_approval`) — see [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) §11 | `ari-cve-agent-worker` (`Dockerfile.cve`) |
 | `jenkins` | Reads and diagnoses a Jenkins job or build; triggers or stops a build, each proposed first and run only after a person approves — see [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) §9 | `ari-jenkins-agent-worker` (`Dockerfile.jenkins`) |
 | `k8s` | Tables of any readable kind (e.g. every pod's CPU/memory limits and usage); Pod-level health of the cluster it runs in; changes to Deployments only — scaling, KEDA/HPA bounds, CPU/memory (of a Deployment, or in place on one running pod where the cluster supports in-place pod resize), rolling restarts, deleting one pod for the Deployment to replace, more time for a container to start (a startup probe) — plus growing a StatefulSet's claim-template PVC (never smaller) — each proposed first and applied only after a person approves; StatefulSets, DaemonSets, CronJobs, nodes and protected namespaces/workloads are otherwise read only (see [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) §10; artifacts, action names and cross-repo notes in [`docs/K8S_AGENT_INTERFACE.md`](docs/K8S_AGENT_INTERFACE.md)) | `ari-k8s-agent-worker` (`Dockerfile.k8s`) |
 
@@ -101,6 +102,7 @@ ari-action-agent/
 ├── src/
 │   ├── common/              # agent-kind-agnostic engine: A2A server, Temporal workflow/activities, planner, respond
 │   ├── ari_oncall_agent/    # the oncall kind's capabilities, tools and metadata
+│   ├── cve_agent/           # the cve kind's capabilities, tools and metadata
 │   ├── jenkins_agent/       # the jenkins kind's capabilities, tools and metadata
 │   ├── k8s_agent/           # the k8s kind's capabilities, tools and metadata
 │   ├── chat_gateway/        # Slack/Teams/CLI chat front end

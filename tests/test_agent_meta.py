@@ -40,7 +40,7 @@ def test_fallback_steps_only_name_capabilities_that_kind_actually_has():
     import common.capabilities_registry as capabilities_registry
     from common.settings import get_settings
 
-    for kind in ("oncall", "jenkins", "k8s"):
+    for kind in ("oncall", "jenkins", "k8s", "cve"):
         os.environ["AGENT_KIND"] = kind
         get_settings.cache_clear()
         capabilities_registry._load_specs.cache_clear()

@@ -677,3 +677,78 @@ are encrypted in Temporal history. A temporary test-cluster deployment
 and fixtures: `deploy/k8s-agent-e2e/`; live scenarios:
 `scripts/k8s_agent_live_test.py`; sample client:
 `docs/examples/k8s_sample_client.py`.
+
+## 11. The CVE agent (`cve` kind)
+
+Fixes known vulnerabilities in one manifest of one branch and opens one pull
+request. A scanner decides what is vulnerable; this agent only repairs. The
+message text is not used: everything comes from the config `DataPart`.
+
+```json
+{
+  "repo": {"url": "https://github.com/acme/app", "pat": "<GitHub token>"},
+  "llm": {"provider": "anthropic", "api_key": "...", "model": "..."},
+  "cve": {
+    "repo": "https://github.com/acme/app",
+    "branch": "staging",
+    "manifest": "pom.xml",
+    "cves": [
+      {"cve": "CVE-2026-0001", "severity": "HIGH", "package": "io.netty:netty-codec",
+       "current_version": "4.1.137.Final", "fixed_version": "4.1.141.Final"}
+    ]
+  },
+  "options": {"require_approval": false},
+  "incident": {"link": "https://..."}
+}
+```
+
+- `cve` is the scan pipeline's event unchanged; fields not shown here
+  (`title`, `action_required`, ...) are ignored and never reach a model.
+- `cve.kind` (`maven`, `gomod`, `npm`, `pip`, `dockerfile`, `imagejar`) is
+  derived from the file name when absent. `imagejar`, a jar installed by a
+  Dockerfile, must be given.
+- `fixed_version` may list one release per maintained line ("2.21.6, 2.23.1").
+- GitHub only, over HTTPS with a token that can read contents, push branches
+  and open pull requests.
+
+### What it does
+
+| Step | Model | Outcome |
+|---|---|---|
+| `triage` | no | Reads the manifest on the branch, on the branches that decide the version, and on every open pull request that names the package |
+| `clone_repo` | no | Checks out the branch; refuses if it does not exist |
+| `generate_change` | yes | Edits the manifest, then checks versions, artifact family, files touched and ids named; corrected up to twice, otherwise refused |
+| `verify` | yes | Compiles; does not run the test suite, which the pull request's CI does |
+| `publish_pr` | no | Looks once more for a pull request opened meanwhile, pushes `cve/...`, opens the pull request |
+
+**Which version.** `staging` takes what `test` has, merged or in an open pull
+request; `dev`/`main`/`master` takes what `staging` has, then `test`; any other
+branch takes production's; `test` takes a version already merged above it. With
+none of these, the scanner's fixed version.
+
+**When no pull request is opened.** The branch already has the fix (only a
+rebuild is missing); an open pull request already delivers it, whoever opened
+it; or no fix is released. An open pull request that leaves the fix incomplete,
+or uses another version than the lower branch, does not count, and is named in
+the new one. A closed one never blocks a new one. Sending the same findings
+again is therefore safe at any time.
+
+A build that fails twice ends the task as failed with no pull request. A build
+that cannot finish still opens it, marked as not verified.
+
+### Artifacts
+
+- `pull_request`: `{url, branch}`
+- `cve_report`: `{repo, branch, manifest, findings: [{package, cves, status, ...}]}` with
+  `status` one of `to_fix`, `already_fixed`, `open_pr`, `no_fix_released`
+- `pending_action`, with `options.require_approval`: the task ends in
+  `TASK_STATE_INPUT_REQUIRED` with the branch pushed, and is approved exactly
+  like the on-call agent's; `approved_pull_request` follows.
+
+### Deployment
+
+Worker image `ari-cve-agent-worker` (`Dockerfile.cve`), API image
+`ari-agent-api`, both with `AGENT_KIND=cve`, a Temporal namespace and task queue
+of their own (`cve-ari-agent`, `cve-ari-queue`), and the on-call worker's
+repo-cache volume and capabilities. Sample client:
+`docs/examples/cve_sample_client.py`.

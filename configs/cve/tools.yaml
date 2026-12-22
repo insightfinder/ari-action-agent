@@ -1,0 +1,66 @@
+# Tools of the CVE kind. Git, opencode and pull request creation are the
+# on-call kind's own functions.
+tools:
+  github_get_file:
+    module: cve_agent.tools.github_read
+    function: get_file
+
+  github_list_pulls:
+    module: cve_agent.tools.github_read
+    function: list_pulls
+
+  git_file_at_head:
+    module: cve_agent.tools.workdir
+    function: file_at_head
+
+  git_head_subject:
+    module: cve_agent.tools.workdir
+    function: head_subject
+
+  refresh_lock:
+    module: cve_agent.tools.workdir
+    function: refresh_lock
+
+  repo_cache_and_clone:
+    module: ari_oncall_agent.tools.repo_cache
+    function: ensure_cache_and_clone
+
+  git_set_origin:
+    module: ari_oncall_agent.tools.git_ops
+    function: set_origin
+
+  git_diff:
+    module: ari_oncall_agent.tools.git_ops
+    function: diff
+
+  git_changed_files:
+    module: ari_oncall_agent.tools.git_ops
+    function: changed_files
+
+  git_untracked_files:
+    module: ari_oncall_agent.tools.git_ops
+    function: untracked_files
+
+  git_intent_to_add:
+    module: ari_oncall_agent.tools.git_ops
+    function: intent_to_add
+
+  git_add:
+    module: ari_oncall_agent.tools.git_ops
+    function: add
+
+  git_commit:
+    module: ari_oncall_agent.tools.git_ops
+    function: commit
+
+  git_push:
+    module: ari_oncall_agent.tools.git_ops
+    function: push
+
+  github_create_pr:
+    module: ari_oncall_agent.tools.github_rest
+    function: create_pull_request
+
+  opencode:
+    module: ari_oncall_agent.tools.opencode_cli
+    function: run_opencode

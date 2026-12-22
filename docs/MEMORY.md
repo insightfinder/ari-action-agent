@@ -7113,3 +7113,52 @@ the live e2e on test will run it), deployed image.
   stayed critical with cause `autoscaler_cannot_help` (max node group size reached), and the e2e crash, OOM and
   bad-image fixtures were all found. Still not verified: the reply model's wording and the write scenarios under
   the 0.3.22 policy (both need the live run).
+
+## 2026-12-22 - New agent kind `cve`: fixes scanner findings with a fixed plan (II-26473)
+
+- Why its own kind: CVE findings went to the on-call agent as prose. Its planner replaced that prose with a short
+  `params.instruction` for `generate_change`, so the rules (same version on every branch, whole artifact family) were
+  lost, and the prose was also cut at 8,000 characters upstream. InfrastructureCore pull requests 18797 and 18823
+  moved jackson-core/databind to 2.23.1 and left jackson-annotations at 2.22.
+- `AgentMeta.fixed_plan` (new, optional): the plan comes from a function of the config and `plan_task` makes no LLM
+  call. Other kinds are unaffected. This was preferred over a planner policy, which would still pay for, and depend
+  on, a planner answer that is then thrown away.
+- Everything that can be decided from files is (`triage`, the check after the edit, title, body, reply). The model
+  only writes the edit and runs the build. An open pull request counts as covering a finding by the content of its
+  head commit, not by title or author, so a wrong one cannot block the right one.
+- Lockstep families are a list in `manifests.py`, not derived from the groupId: dev.langchain4j versions its
+  integrations apart from its core.
+- A pom under the Spring Boot parent can pin a package by overriding the parent's property (`jackson-2-bom.version`)
+  with no entry of its own. `manifests.py` lists those properties; without it, AI-WatchTower-Backend pull request 1024
+  (visa branch, correct) was judged incomplete and would have been opened a second time.
+- The step names `clone_repo`, `generate_change` and `verify` equal the on-call kind's because the opencode agent,
+  build cache and lost-sandbox re-clone are chosen by those names. Renaming one silently loses that.
+- `verify` compiles only. The full InfrastructureCore suite outlasts the step, and reports failures the branch had.
+- `tools/workdir.py` uses `common/sandbox_user.py` when the branch has it (II-25859; staging and test do, main does
+  not yet). Drop the ImportError fallback once main has it.
+
+Verified: new unit tests (tests/test_cve_*.py) on Python 3.12, on main's code and on staging's; every other test file
+gives the same result with and without the change on Windows. `triage` and the edit check were run read-only against
+the real InfrastructureCore, with test, staging and dev set back to the commits before their jackson fixes: 18797 and
+18823 were judged incomplete, the edits that were merged passed, and the generated titles equal those of 18830-18832.
+The same read-only `triage` on the live AI-WatchTower-Backend (test, staging, dev, visa-sep-30-2026) and
+InfrastructureCore test matched each finding to the right open pull request or to what is already merged.
+Not verified: a run with a live opencode and LLM key, the built image, `refresh_lock` against real go/pnpm projects
+(a go.mod with private modules needs credentials `go mod tidy` does not get here), and the sandboxed path on Linux.
+
+Checked against earlier entries before the first deploy:
+- The correction rounds in `generate_change` now share one step deadline. Each opencode call is bounded by the whole
+  step's (see 2026-09-25), so a second or third round could have been killed by Temporal with nothing reported.
+- `verify` asks for at most three build commands, as the on-call kind does since 2026-12-08 (II-25920), but not for
+  `mvn -o` first: a version that was just raised is not in the local cache yet, so the offline build would always fail.
+
+Deployment (prepared 2026-12-22, not deployed):
+- charts: oncallari 0.3.27 adds `ariCveAgent`, the on-call kind's shape (repo and build cache PVCs, 6Gi worker,
+  the II-25859 securityContext) with `-cve-` in every resource name. `helm template` of the on-call, k8s and action
+  releases with test's values is unchanged.
+- test-fluxcd: release `ari-cve` (`fullnameOverride: ari`, so ari-cve-api and ari-cve-worker, in-cluster only) and
+  Temporal namespace `cve-ari-agent`. It reuses test's on-call payload key and agent API key Secrets.
+- The Jenkins publish job lists its Dockerfiles by hand; `Dockerfile.cve` has to be added there per branch. The
+  GitHub workflow that also lists it is disabled.
+- Order: this code, then the image build, then the chart, then test-fluxcd. An API image without this code does not
+  fail on `AGENT_KIND=cve`: `agent_meta._agent_package` falls back to the on-call kind.

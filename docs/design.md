@@ -14,6 +14,7 @@ A2A-protocol agent kinds can sit on top of:
 | Agent kind | What it does | Package |
 |---|---|---|
 | `oncall` | Clones a repo, diagnoses a bug/feature request, fixes it, opens a PR | `ari_oncall_agent/` |
+| `cve` | Upgrades vulnerable dependencies a scanner reported on one branch and opens a PR; fixed plan, no planner LLM | `cve_agent/` |
 | `k8s` | Checks Pod health of the cluster it runs in; proposes and, once approved, applies Deployment scaling (replicas, or KEDA/HPA min/max on explicit request) and CPU/memory changes (explicit request only) | `k8s_agent/` |
 | `jenkins` | Reads/diagnoses a Jenkins job or build, proposes and (once confirmed) executes a change | `jenkins_agent/` |
 
