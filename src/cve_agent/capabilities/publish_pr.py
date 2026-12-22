@@ -1,0 +1,157 @@
+"""Pushes the fix and opens its pull request, or pauses for approval first when
+the request sets `options.require_approval`."""
+
+import re
+import uuid
+from datetime import datetime, timezone
+
+from ari_oncall_agent.capabilities.propose_pr import key_hunks
+from ari_oncall_agent.capabilities.publish_pr import _incident_footer
+from ari_oncall_agent.protected_branches import is_protected
+from common.capabilities_base import StepContext, StepRefused
+from common.redaction import redact_secrets
+
+from ..manifests import label_for
+from ..request import parse_request
+from .triage import Repository, covering_pull
+
+_MAX_IDS_IN_TITLE = 4
+_MAX_TITLE = 240
+_STATE_TEXT = {"merged": "merged", "open_pr": "open pull request", "not_fixed": "not fixed yet"}
+
+
+def _upgrades(triage: dict) -> list[str]:
+    if triage["kind"] == "dockerfile":
+        return ["OS packages"]
+    seen: list[str] = []
+    for item in triage["packages"]:
+        text = f"{label_for(item['package'], triage['kind'])} to {item['target_version']}"
+        if text not in seen:
+            seen.append(text)
+    return seen
+
+
+def pull_title(triage: dict) -> str:
+    upgrades = _upgrades(triage)
+    what = ", ".join(upgrades) if len(upgrades) <= 3 else f"{len(upgrades)} dependencies"
+    ids = sorted({cve for item in triage["packages"] for cve in item["ids"]})
+    shown = ", ".join(ids[:_MAX_IDS_IN_TITLE])
+    if len(ids) > _MAX_IDS_IN_TITLE:
+        shown += f" and {len(ids) - _MAX_IDS_IN_TITLE} more"
+    return f"[{triage['branch']} branch] CVE: Upgrade {what} ({shown})"[:_MAX_TITLE]
+
+
+def head_branch(triage: dict, request_id: str) -> str:
+    slug = re.sub(r"[^a-z0-9.]+", "-", f"{_upgrades(triage)[0]}-{triage['branch']}".lower()).strip("-.")
+    return f"cve/{slug[:80]}-{request_id[:8]}"
+
+
+def _verification(ctx: StepContext) -> str:
+    status = (ctx.results.get("verify") or {}).get("status", "skipped")
+    return {
+        "passed": "The project was built with this change and compiled. The test suite was not run; see this pull request's CI.",
+        "skipped": "Not built by the agent.",
+    }.get(status, "**The build did not finish, so this change is not verified.** Check this pull request's CI.")
+
+
+def pull_body(ctx: StepContext) -> str:
+    triage = ctx.results["triage"]
+    lines = [f"Fixes known vulnerabilities in `{triage['manifest']}`.", "",
+             "| Package | Version | Severity | Fixes | Version taken from |", "|---|---|---|---|---|"]
+    for item in triage["packages"]:
+        source = f"`{item['version_source']}` branch" if item["version_source"] else "advisory"
+        lines.append(f"| `{item['package']}` | {item['target_version']} | {item['severity']} | "
+                     f"{', '.join(item['ids'])} | {source} |")
+    states = []
+    for item in triage["packages"]:
+        for state in item["branches"]:
+            detail = f" ({state['pr']})" if state["pr"] else ""
+            version = f" {state['version']}" if state["version"] else ""
+            text = f"- `{state['branch']}`: {label_for(item['package'], triage['kind'])}{version} {_STATE_TEXT[state['state']]}{detail}"
+            if text not in states:
+                states.append(text)
+    if states:
+        lines += ["", "**Other branches**", *states]
+    lines += ["", f"**Build:** {_verification(ctx)}"]
+    if triage["incomplete_prs"]:
+        lines += ["", "**Open pull requests this one replaces** (they leave part of the fix out): "
+                  + ", ".join(triage["incomplete_prs"])]
+    if triage["closed_prs"]:
+        lines += ["", "Earlier closed attempts: " + ", ".join(triage["closed_prs"])]
+    footer = _incident_footer(ctx.config)
+    if footer:
+        lines += ["", footer]
+    return "\n".join(lines)
+
+
+async def _covered_meanwhile(ctx: StepContext) -> str | None:
+    """Another run may have opened the same fix while this one was building."""
+    request = parse_request(ctx.config)
+    repository = Repository(ctx, request)
+    planned = {item["package"]: item for item in ctx.results["triage"]["packages"]}
+    url = None
+    for fix in request.fixes:
+        item = planned.get(fix.package)
+        if not item:
+            continue
+        pull, _ = await covering_pull(
+            repository, request, fix, item["target_version"], must_match=item["version_source"] is not None
+        )
+        if not pull or pull["head_ref"] == head_branch(ctx.results["triage"], ctx.request_id):
+            return None
+        url = pull["url"]
+    return url
+
+
+async def run(ctx: StepContext) -> dict:
+    change = ctx.results["generate_change"]
+    if change["status"] != "changed":
+        return {"status": "skipped"}
+    if (ctx.config.get("options") or {}).get("skip_pr"):
+        return {"status": "skipped"}
+    duplicate = await _covered_meanwhile(ctx)
+    if duplicate:
+        return {"status": "duplicate", "covered_by": duplicate}
+
+    repo_dir = ctx.require_cloned_repo()
+    triage, repo = ctx.results["triage"], ctx.config["repo"]
+    title, body = pull_title(triage), pull_body(ctx)
+    branch = head_branch(triage, ctx.request_id)
+    if is_protected(repo["url"], branch):
+        raise StepRefused(f"refusing to push protected branch {branch!r}")
+
+    if await ctx.tool("git_changed_files")(repo_dir):
+        await ctx.tool("git_add")(repo_dir, change["changed_files"])
+        await ctx.tool("git_commit")(repo_dir, title)
+    elif await ctx.tool("git_head_subject")(repo_dir) != title:
+        # A retry finds its own commit here. Anything else is a fresh checkout
+        # made after the worker was replaced, without the change in it.
+        raise StepRefused("the edited checkout was lost before it could be pushed; send the request again")
+    await ctx.tool("git_push")(repo_dir, repo, branch)
+
+    slug = triage["report"]["repo"]
+    if not (ctx.config.get("options") or {}).get("require_approval"):
+        pr = await ctx.tool("github_create_pr")(repo, slug, title, body, branch, triage["branch"])
+        return {"status": "opened", "pr": pr}
+
+    return {
+        "status": "awaiting_approval",
+        "requires_approval": True,
+        # Field names are what ari_oncall_agent's publish_pr and mcp-service read.
+        "pending_action": {
+            "id": str(uuid.uuid4()),
+            "action": "open_pull_request",
+            "action_name": "Open pull request",
+            "repo": slug,
+            "repo_url": repo["url"],
+            "branch": branch,
+            "base_ref": triage["branch"],
+            "title": title,
+            "body": body,
+            "changed_files": change["changed_files"],
+            "key_hunks": redact_secrets(key_hunks(change["diff"])),
+            "verification": {"status": (ctx.results.get("verify") or {}).get("status", "skipped"), "detail": ""},
+            "branch_pushed": True,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        },
+    }

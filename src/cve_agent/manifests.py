@@ -1,0 +1,293 @@
+"""Reads which version of a package a dependency manifest pins.
+
+Everything the agent decides on its own — already fixed, covered by an open
+pull request, which version the other branches use, whether the edit is right —
+rests on these functions, so none of it depends on a model's account."""
+
+import json
+import posixpath
+import re
+import xml.etree.ElementTree as ET
+
+import yaml
+
+from .versions import compare, major_minor
+
+KINDS = ("maven", "gomod", "npm", "pip", "dockerfile", "imagejar")
+# Kinds whose fix is not "package X pinned at version Y", so nothing can be
+# read back from the file.
+UNPINNED_KINDS = ("dockerfile", "imagejar")
+
+# Maven groups released together, where a mix of releases breaks at runtime.
+# Listed, not inferred from the groupId: dev.langchain4j, for example, versions
+# its integrations separately from its core.
+LOCKSTEP_FAMILIES = {
+    "com.fasterxml.jackson": "jackson",
+    "tools.jackson": "jackson 3",
+    "io.netty": "netty",
+    "io.grpc": "grpc",
+    "org.eclipse.jetty": "jetty",
+    "org.apache.logging.log4j": "log4j",
+    "org.apache.tomcat": "tomcat",
+}
+# Properties of the Spring Boot parent that set a managed version, and the
+# groups each one covers. Overriding one is how a pom without an entry for the
+# package pins it.
+_SPRING_BOOT_PROPERTIES = {
+    "jackson-2-bom.version": "com.fasterxml.jackson",
+    "jackson-bom.version": "tools.jackson",
+    "netty.version": "io.netty",
+    "jetty.version": "org.eclipse.jetty",
+    "tomcat.version": "org.apache.tomcat.embed",
+    "log4j2.version": "org.apache.logging.log4j",
+    "logback.version": "ch.qos.logback",
+    "hibernate-validator.version": "org.hibernate.validator",
+    "snakeyaml.version": "org.yaml",
+}
+
+
+def kind_for(path: str) -> str:
+    base = posixpath.basename(path)
+    if base == "pom.xml":
+        return "maven"
+    if base in ("go.mod", "go.sum"):
+        return "gomod"
+    if base in ("package.json", "pnpm-lock.yaml", "package-lock.json", "pnpm-workspace.yaml"):
+        return "npm"
+    if base.startswith("Dockerfile"):
+        return "dockerfile"
+    return "pip"
+
+
+def normalize(path: str, kind: str) -> str:
+    """The hand-written manifest behind a lock file a scanner may name."""
+    primary = {"gomod": "go.mod", "npm": "package.json"}.get(kind)
+    if primary and posixpath.basename(path) != primary:
+        return posixpath.join(posixpath.dirname(path), primary)
+    return path
+
+
+def files_to_read(manifest: str, kind: str) -> list[str]:
+    if kind == "npm":
+        return [manifest, posixpath.join(posixpath.dirname(manifest), "pnpm-workspace.yaml")]
+    return [manifest]
+
+
+def allowed_files(manifest: str, kind: str) -> set[str]:
+    folder = posixpath.dirname(manifest)
+    names = {
+        "gomod": ("go.mod", "go.sum"),
+        "npm": ("package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml", "package-lock.json"),
+    }.get(kind, ())
+    return {manifest, *(posixpath.join(folder, name) for name in names)}
+
+
+def family_of(package: str) -> str | None:
+    group = package.split(":", 1)[0]
+    for prefix in LOCKSTEP_FAMILIES:
+        if group == prefix or group.startswith(prefix + "."):
+            return prefix
+    return None
+
+
+def label_for(package: str, kind: str) -> str:
+    if kind == "maven":
+        family = family_of(package)
+        return LOCKSTEP_FAMILIES[family] if family else package.split(":")[-1]
+    return package
+
+
+def pinned_versions(texts: dict[str, str], kind: str, package: str) -> list[str]:
+    """Every version the manifest pins `package` at; [] when it pins none
+    (for example a purely transitive dependency)."""
+    reader = {"maven": _maven_pins, "gomod": _go_pins, "npm": _npm_pins, "pip": _pip_pins}.get(kind)
+    return reader(texts, package) if reader else []
+
+
+def family_stragglers(before: dict[str, str], after: dict[str, str], kind: str, package: str, target: str) -> list[str]:
+    """Members of a lockstep family left on the release the package moved away
+    from. Members that already versioned separately (netty-tcnative) are not
+    reported, because they never shared that release."""
+    family = family_of(package) if kind == "maven" else None
+    if not family:
+        return []
+    old = set(pinned_versions(before, kind, package))
+    old |= {major_minor(version) for version in old}
+    left = [
+        f"property {name} {version}" for name, group, version in _spring_boot_overrides(after)
+        if family_of(group) == family and version in old and compare(version, target) < 0
+    ]
+    for name, version in _maven_entries(after):
+        if family_of(name) != family or not version or compare(version, target) >= 0:
+            continue
+        if name.endswith(":jackson-annotations") and version == major_minor(target):
+            continue
+        if version in old:
+            left.append(f"{name} {version}")
+    return left
+
+
+def excerpt(texts: dict[str, str], package: str, context: int = 9, limit: int = 140) -> str:
+    """The lines around every mention of the package or its family, used to
+    show the model how a lower branch wrote the same fix."""
+    needles = {package.split(":")[-1].lower()}
+    family = family_of(package)
+    if family:
+        needles.add(family)
+    lines_out: list[str] = []
+    for path, text in texts.items():
+        lines = text.splitlines()
+        keep: set[int] = set()
+        for number, line in enumerate(lines):
+            if any(needle in line.lower() for needle in needles):
+                keep.update(range(max(0, number - context), min(len(lines), number + context + 1)))
+        previous = None
+        for number in sorted(keep):
+            if previous is None or number != previous + 1:
+                lines_out.append(f"--- {path} line {number + 1}")
+            lines_out.append(lines[number])
+            previous = number
+    return "\n".join(lines_out[:limit])
+
+
+def _local(tag) -> str:
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _maven_dependencies(element):
+    for child in element:
+        name = _local(child.tag)
+        if name in ("build", "reporting", "exclusions"):
+            continue
+        if name == "dependency":
+            yield {_local(field.tag): (field.text or "").strip() for field in child}
+        else:
+            yield from _maven_dependencies(child)
+
+
+def _maven_parse(texts: dict[str, str]) -> list[dict]:
+    found = []
+    for text in texts.values():
+        root = ET.fromstring(text)
+        properties = {}
+        for element in root.iter():
+            if _local(element.tag) == "properties":
+                for prop in element:
+                    properties.setdefault(_local(prop.tag), (prop.text or "").strip())
+        for dependency in _maven_dependencies(root):
+            version = dependency.get("version", "")
+            for _ in range(5):
+                resolved = re.sub(r"\$\{([^}]+)\}", lambda m: properties.get(m.group(1), m.group(0)), version)
+                if resolved == version:
+                    break
+                version = resolved
+            found.append({
+                "name": f"{dependency.get('groupId', '')}:{dependency.get('artifactId', '')}",
+                "version": "" if "${" in version else version,
+                "bom": dependency.get("scope") == "import",
+            })
+    return found
+
+
+def _maven_entries(texts: dict[str, str]) -> list[tuple[str, str]]:
+    return [(entry["name"], entry["version"]) for entry in _maven_parse(texts)]
+
+
+def _maven_pins(texts: dict[str, str], package: str) -> list[str]:
+    entries = _maven_parse(texts)
+    explicit = [e["version"] for e in entries if e["name"] == package and not e["bom"] and e["version"]]
+    if explicit:
+        return explicit
+    group = package.split(":", 1)[0]
+    family = family_of(package)
+    imported = [
+        e["version"] for e in entries
+        if e["bom"] and e["version"]
+        and (e["name"].split(":", 1)[0] == group or (family and family_of(e["name"]) == family))
+    ]
+    if imported:
+        return imported
+    return [
+        version for _, managed, version in _spring_boot_overrides(texts)
+        if group == managed or group.startswith(managed + ".")
+    ]
+
+
+def _spring_boot_overrides(texts: dict[str, str]) -> list[tuple[str, str, str]]:
+    """(property, group it covers, version) for each managed version a pom
+    whose parent is Spring Boot overrides."""
+    found = []
+    for text in texts.values():
+        root = ET.fromstring(text)
+        sections = {_local(child.tag): child for child in root}
+        parent = {_local(field.tag): (field.text or "").strip() for field in sections.get("parent", ())}
+        if parent.get("groupId") != "org.springframework.boot":
+            continue
+        for prop in sections.get("properties", ()):
+            name, version = _local(prop.tag), (prop.text or "").strip()
+            group = _SPRING_BOOT_PROPERTIES.get(name)
+            # Before Spring Boot 4 there was one Jackson, and this was its property.
+            if name == "jackson-bom.version" and re.match(r"[123]\.", parent.get("version", "")):
+                group = "com.fasterxml.jackson"
+            if group and version and "${" not in version:
+                found.append((name, group, version))
+    return found
+
+
+def _go_pins(texts: dict[str, str], package: str) -> list[str]:
+    name = re.escape(package)
+    replaced, required = [], []
+    for text in texts.values():
+        for raw in text.splitlines():
+            line = raw.split("//", 1)[0].strip()
+            match = re.match(rf"(?:replace\s+)?{name}(?:\s+v\S+)?\s*=>\s*\S+\s+(v\S+)$", line)
+            if match:
+                replaced.append(match.group(1))
+                continue
+            match = re.match(rf"(?:require\s+)?{name}\s+(v\S+)$", line)
+            if match:
+                required.append(match.group(1))
+    return replaced or required
+
+
+def _npm_pins(texts: dict[str, str], package: str) -> list[str]:
+    specs: list[str] = []
+    overrides: list[dict] = []
+    for path, text in texts.items():
+        if path.endswith("package.json"):
+            data = json.loads(text)
+            for section in ("dependencies", "devDependencies", "optionalDependencies"):
+                spec = (data.get(section) or {}).get(package)
+                if spec:
+                    specs.append(spec)
+            overrides += [data.get("overrides") or {}, (data.get("pnpm") or {}).get("overrides") or {}]
+        else:
+            overrides.append((yaml.safe_load(text) or {}).get("overrides") or {})
+    for block in overrides:
+        for key, spec in block.items():
+            target = str(key).rsplit(">", 1)[-1] if ">" in str(key) and "@" not in str(key) else str(key)
+            if target == package or target.startswith(package + "@"):
+                specs.append(spec)
+    versions = []
+    for spec in specs:
+        match = re.fullmatch(r"\s*(?:[\^~=]|>=)?\s*v?(\d[\w.+-]*)\s*", str(spec))
+        if match:
+            versions.append(match.group(1))
+    return versions
+
+
+def _pip_pins(texts: dict[str, str], package: str) -> list[str]:
+    def canonical(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    versions = []
+    for text in texts.values():
+        for raw in text.splitlines():
+            line = raw.split("#", 1)[0].split(";", 1)[0].strip()
+            match = re.match(r"([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*(.*)$", line)
+            if not match or canonical(match.group(1)) != canonical(package):
+                continue
+            pin = re.search(r"(?:===?|>=|~=)\s*([\w.+!-]+)", match.group(2))
+            if pin:
+                versions.append(pin.group(1))
+    return versions

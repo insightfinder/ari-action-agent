@@ -96,6 +96,7 @@ Run one API Deployment and one worker Deployment per agent kind, against a Tempo
 │   ├── api/                 # entry points: api.main (A2A server), api.worker (Temporal worker)
 │   ├── common/              # the agent-kind-agnostic engine: A2A server, workflow, planner, respond, skills
 │   ├── ari_oncall_agent/    # the oncall kind's capabilities, tools and metadata
+│   ├── cve_agent/           # the cve kind's capabilities, tools and metadata
 │   ├── k8s_agent/           # the k8s kind's capabilities, tools and metadata
 │   ├── ari_cli/             # the `ari` command
 │   ├── chat_gateway/        # the Slack and Teams gateway, sharing its bridge with `ari`
