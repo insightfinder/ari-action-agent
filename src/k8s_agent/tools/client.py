@@ -64,6 +64,7 @@ import re
 import ssl
 import threading
 import time
+import urllib.parse
 
 import certifi
 import structlog
@@ -298,6 +299,9 @@ def scrub_forms(value) -> set:
         forms.add(escaped)
         # The same once more inside a JSON string (an error body quoting a quoted value).
         forms.add(json.dumps(escaped, ensure_ascii=False)[1:-1])
+    # In a URL (a redirect's Location, a request line in a log), with the hex digits in either case.
+    for quoted in (urllib.parse.quote(value, safe=""), urllib.parse.quote(value), urllib.parse.quote_plus(value)):
+        forms |= {quoted, re.sub(r"%[0-9A-F]{2}", lambda m: m.group().lower(), quoted)}
     return {f for f in forms if f}
 
 
@@ -1608,7 +1612,7 @@ class Kube:
         raw = await asyncio.to_thread(self._proxy_sync, k, name, namespace, path, method, query, body, size, port, scheme)
         out = {"body": await asyncio.to_thread(clean_text, raw["body"], scrub, size, False), "truncated": raw["truncated"]}
         if raw.get("http_status"):
-            out.update(http_status=raw["http_status"], location=forward_error(raw["location"], scrub) if raw.get("location") else None)
+            out.update(http_status=raw["http_status"], location=_shown_location(raw["location"], scrub) if raw.get("location") else None)
         return out
 
     async def raw_get(self, path: str, query=None, max_bytes=MAX_READ_BYTES) -> dict:
@@ -1793,6 +1797,15 @@ class Kube:
             # The kubelet's words about the forward (nothing listening on the port), not the pod's.
             out["error"] = forward_error(raw["error"], scrub)
         return out
+
+
+_URL_TEXT = re.compile(r"[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+")
+
+
+def _shown_location(location: str, scrub: tuple = ()) -> str:
+    """Where a redirect points, scrubbed. The backend writes it, so it is shown only when it is written as a URL, which has no
+    spaces or line breaks: anything else could be text meant for the model that reads the result."""
+    return forward_error(location, scrub) if _URL_TEXT.fullmatch(location) else "(not shown: not a valid URL)"
 
 
 def forward_error(error, scrub: tuple = ()) -> str:

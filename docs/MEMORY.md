@@ -8422,7 +8422,11 @@ the number describes the cluster. Fixed in `table_filters.py` (`_OF_THEM_ARE`) w
 An earlier, stopped run had one failure, `late_pvc_terminating` with an HTTP 500. The API had logged no such request, and the local
 `kubectl proxy` had logged a reset connection at that moment; it passed in the full run and in the last one.
 
-Left on test: the fixtures in `ari-k8s-e2e` and the two hand-set image tags, which the next `*-test` image replaces.
+After that run: a redirect's `Location` is shown only when it is written as a URL, since a pod writes it, and Secret values are
+masked in their percent-encoded forms too (`client._shown_location`, `scrub_forms`). Unit tests only, not run live.
+
+Left on test: the fixtures in `ari-k8s-e2e`. The hand-set images were replaced by `2612231157-test` the same day, which does not have
+these fixes yet.
 
 Not verified: a websocket through an HTTP proxy, a cluster that speaks only the older websocket protocol (v4), and the API's memory in the
 container with several of the largest results at once.
