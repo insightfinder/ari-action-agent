@@ -38,12 +38,28 @@ def _outcome(ctx: StepContext) -> str:
     return "No pull request was needed."
 
 
+def _build(ctx: StepContext) -> str | None:
+    """What the build said about the edit, or None when nothing was edited."""
+    if (ctx.results.get("generate_change") or {}).get("status") != "changed":
+        return None
+    status = (ctx.results.get("verify") or {}).get("status", "skipped")
+    if status == "inconclusive":
+        opened = (ctx.results.get("publish_pr") or {}).get("pr")
+        return ("Build: did not finish, so the change is not verified."
+                + (" Check the pull request's CI." if opened else ""))
+    return {
+        "passed": "Build: passed with this change. The test suite was not run.",
+        "failed": "Build: failed with this change.",
+    }.get(status, "Build: not run.")
+
+
 async def run(ctx: StepContext) -> dict:
     lines = [_outcome(ctx)]
     report = (ctx.results.get("triage") or {}).get("report")
     if report:
         lines += ["", f"{report['repo']}, branch {report['branch']}, {report['manifest']}:"]
         lines += [_finding(entry) for entry in report["findings"]]
-    if (ctx.results.get("verify") or {}).get("status") == "inconclusive":
-        lines += ["", "The build did not finish, so the change is not verified. Check the pull request's CI."]
+    build = _build(ctx)
+    if build:
+        lines += ["", build]
     return {"message": "\n".join(lines)}

@@ -306,7 +306,8 @@ async def test_verify_builds_without_running_the_test_suite(tmp_path):
     opencode = AsyncMock(return_value={"text": "RESULT: PASS", "trace": {}})
     ctx = _ctx("verify", results={"triage": _plan(), "generate_change": {"status": "changed", "changed_files": ["pom.xml"]},
                                   "clone_repo": {"cloned_path": str(tmp_path)}}, opencode=opencode)
-    assert (await verify.run(ctx))["status"] == "passed"
+    result = await verify.run(ctx)
+    assert result["status"] == "passed" and result["build"] == {"status": "passed"}
     assert "Do not run the test suite" in opencode.await_args.args[1]
 
 
@@ -399,3 +400,39 @@ async def test_the_reply_names_the_pull_request_or_the_reason():
     failed = await respond.run(_ctx("respond", results={"triage": _plan()},
                                     params={"pipeline_status": "failed", "failure_reason": "compile error"}))
     assert failed["message"].startswith("No pull request was opened. compile error")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,expected", [
+    ("passed", "Build: passed"), ("failed", "Build: failed"), ("skipped", "Build: not run"),
+    ("inconclusive", "Build: did not finish"), (None, "Build: not run")])
+async def test_the_reply_states_the_build_result_without_a_pull_request(status, expected):
+    results = {"triage": _plan(), "generate_change": {"status": "changed"}, "publish_pr": {"status": "skipped"}}
+    if status:
+        results["verify"] = {"status": status}
+    message = (await respond.run(_ctx("respond", results=results, params={"pipeline_status": "completed"})))["message"]
+    assert expected in message
+    assert "pull request's CI" not in message
+
+
+@pytest.mark.asyncio
+async def test_an_unfinished_build_points_to_the_ci_of_the_opened_pull_request():
+    results = {"triage": _plan(), "generate_change": {"status": "changed"}, "verify": {"status": "inconclusive"},
+               "publish_pr": {"status": "opened", "pr": {"url": f"{REPO}/pull/9"}}}
+    message = (await respond.run(_ctx("respond", results=results, params={"pipeline_status": "completed"})))["message"]
+    assert "did not finish" in message and "pull request's CI" in message
+
+
+@pytest.mark.asyncio
+async def test_the_reply_says_nothing_about_a_build_when_nothing_was_edited():
+    results = {"triage": _plan(), "generate_change": {"status": "rebuild_only"}, "verify": {"status": "skipped"}}
+    message = (await respond.run(_ctx("respond", results=results, params={"pipeline_status": "completed"})))["message"]
+    assert "Build:" not in message
+
+
+@pytest.mark.asyncio
+async def test_the_build_result_is_an_artifact(cve_kind):
+    from common.orchestration.activities import resolve_artifacts
+    assert (await resolve_artifacts({"verify": {"status": "failed", "build": {"status": "failed"}}})) == {
+        "build": {"status": "failed"}}
+    assert await resolve_artifacts({"verify": {"status": "inconclusive"}}) == {}
