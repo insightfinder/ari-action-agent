@@ -9278,8 +9278,9 @@ Asked for by the mcp-service side, which picks the columns a user sees and needs
   the read-only check below had not finished on test after 10 minutes. `client.PodText` now reads each Secret once per answer and scrubs ten objects
   at a time. The number of pods it covers per answer is 2,000 (was 50); text of further pods is withheld.
 - The summary-writing model still gets a shortened copy (`stepkit.prompt_view`) and is told that the caller has the rest.
-- Charts repo, `oncallari` 0.3.28 (branch II-25901-k8s-agent-memory, not released): k8s agent worker memory limit 1Gi (was
-  512Mi), API 512Mi (was 256Mi). Four reads of a 6.5 MB log at once peaked at 503 MB on a laptop.
+- Memory limits are set per environment in its fluxcd repo, not in the chart (no chart release for a resource change). The
+  chart defaults (worker 512Mi, API 256Mi) are too small for large results: use worker 1Gi and API 512Mi. test-fluxcd sets
+  both. Four reads of a 6.5 MB log at once peaked at 503 MB on a laptop.
 - Tests whose expectation was an old cap were changed to expect the whole result; new tests cover each remaining bound.
 - docs/K8S_AGENT_INTERFACE.md sections 4.3 to 4.5, 5.10, 8.2, 11 and 12, and docs/K8S_CAPABILITY_MATRIX.md. The schema stays `k8s.query_result/v1` (additions only).
 - One existing test expected API order for a pod listing; its expected order now has the pod with restarts first.
@@ -9315,6 +9316,10 @@ test cluster, with claude-haiku-5-5 as the planner and reader (through the Claud
 over health, tables, logs, `top`, events, revisions, kinds and full objects each returned the stated number, or everything.
 The pod described had no events, so a limited `describe` is covered by unit tests only, as are the whole `diff` and the `raw` limit.
 
-Not verified: not deployed, so no run through the agent's API or
-ARI chat, none on a cluster without metrics-server (unit test only), the worker's memory in its container was not
-measured, and a large command output was tested only with fakes.
+Verified (deployed on test, images 2612230324-test, 2026-12-23): 11 read-only requests through the agent's API with
+claude-haiku-5-5, all completed. Whole: a cluster health check (236 pods, 9 findings), a pod table (236 of 236, 226 with
+usage), the full objects of all 236 pods (1.9 million characters). Stated quantities: 3 findings with 10 log lines, 10 pods, the
+last 5 events, top 5, 3 ConfigMaps, 30 log lines, 2 revisions. Peak memory since start: API 150 MiB of 512, worker 373 MiB of 1024.
+
+Not verified: no run through ARI chat, none on a cluster without metrics-server (unit test only), the memory for several of the largest results at once was not measured in
+the container, and a large command output was tested only with fakes.
