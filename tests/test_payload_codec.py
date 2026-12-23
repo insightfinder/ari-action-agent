@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from temporalio.api.common.v1 import Payload  # noqa: E402
 
+from common.orchestration import payload_codec  # noqa: E402
 from common.orchestration.payload_codec import EncryptionCodec  # noqa: E402
 from common.orchestration.temporal_client import _data_converter  # noqa: E402
 
@@ -276,3 +277,18 @@ async def test_a_large_payload_is_masked_then_compressed_and_comes_back_whole():
     inner = Payload.FromString(lzma.decompress(encoded.data))
     assert inner.metadata["encoding"] == b"json/plain" and b"sk-ant-secret" not in inner.data
     assert json.loads(decoded.data) == json.loads(original.data)
+
+
+@pytest.mark.asyncio
+async def test_a_payload_that_unpacks_to_too_much_or_is_cut_short_is_refused(monkeypatch):
+    codec = EncryptionCodec(_key())
+    [encoded] = await codec.encode([_json_payload({"log": "x" * 1_000_000})])
+    cut = Payload(metadata=encoded.metadata, data=encoded.data[:-20])
+    with pytest.raises(ValueError, match="incomplete"):
+        await codec.decode([cut])
+
+    monkeypatch.setattr(payload_codec, "MAX_UNPACKED_BYTES", 500_000)
+    with pytest.raises(ValueError, match="unpacks to more than"):
+        await codec.decode([encoded])
+    with pytest.raises(ValueError, match="can be read back"):
+        await codec.encode([_json_payload({"log": "x" * 1_000_000})])
