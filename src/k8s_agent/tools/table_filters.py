@@ -31,7 +31,62 @@ class NotApplied(ValueError):
 def word_in(word, request: str) -> bool:
     """Whether `word` stands in the request on its own: "in" is not stated by "running", nor 5 by "top 50"."""
     text = re.sub(r"\s+", " ", str(word or "")).strip().lower()
-    return bool(text) and re.search(rf"(?<![\w.-]){re.escape(text)}(?![\w-]|\.\d)", re.sub(r"\s+", " ", request or "").lower()) is not None
+    said = re.sub(r"\s+", " ", request or "").lower()
+    pattern = rf"(?<![\w.-]){re.escape(text)}(?![\w-]|\.\d)"
+    return bool(text) and any(re.search(pattern, form) is not None for form in (said, plain_numbers(said)))
+
+
+_UNITS = ("two", "three", "four", "five", "six", "seven", "eight", "nine")
+_NUMBER_WORDS = {
+    **{word: n for n, word in enumerate(_UNITS, 2)}, "ten": 10, "eleven": 11, "twelve": 12, "dozen": 12, "fifteen": 15, "twenty": 20, "thirty": 30,
+    "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+_HUNDREDS = re.compile(rf"(?<![\w-])(?:(?:(?P<n>{'|'.join(_UNITS)})|an?|one)\s+)?(?P<unit>hundred|thousand)(?![\w-])")
+_NUMBER_WORD = re.compile(rf"(?<![\w-])(?:an?\s+(?=dozen))?({'|'.join(_NUMBER_WORDS)})(?![\w-])")
+# "the latest event", "just one pod": how a request says 1.
+_ONE = re.compile(
+    r"\b(?:one|single|last|latest|newest|oldest|first|most\s+recent|biggest|largest|highest|busiest)\s+(?:[a-z-]+\s+){0,2}?"
+    r"(?:pod|container|node|event|line|revision|job|deployment|workload|object|entry|row|result)\b"
+)
+
+
+def numbers_in_digits(text: str) -> str:
+    """`text` in lower case with its counts in plain digits: "1,000", "ten" and "a hundred" as "1000", "10" and "100"."""
+    out = plain_numbers((text or "").lower())
+    out = _HUNDREDS.sub(lambda m: str(_NUMBER_WORDS.get(m.group("n"), 1) * (100 if m.group("unit") == "hundred" else 1000)), out)
+    return _NUMBER_WORD.sub(lambda m: str(_NUMBER_WORDS[m.group(1)]), out)
+
+
+# What stands before a count that says how much to return, not how many there are ("are 3 pods down?").
+_ASKS_FOR = r"\b(?:show|list|get|give|give\s+me|show\s+me|print|display|fetch|read|return|describe|only|just|at\s+most|up\s+to|last|latest|newest|recent|first|top|(?<!\d\s)of)\s+"
+
+
+def stated_count(request: str, kind: str, lead: str = _ASKS_FOR) -> int | None:
+    """How many of `kind` ("configmaps", "Pod", "lines") the request asks for: "3 configmaps", "the last ten events".
+    None when it states no such count, or two different ones."""
+    word = re.sub(r"[^a-z]", "", (kind or "").lower().split(".")[0])
+    if len(word) < 2:
+        return None
+    # The kind as people write it: "config maps", "policies" and "policy".
+    stem = re.sub(r"(?:ies|y)$", "", word) if re.search(r"(?:ies|[^aeiou]y)$", word) else re.sub(r"(?<=[^s])s$", "", re.sub(r"(?<=ss)es$", "", word))
+    spelled = r"\s?".join(stem)
+    found = re.findall(rf"{lead}(\d{{1,6}})\s+(?:(?!(?:seconds?|minutes?|hours?|days?|of|in|on|with)\b)[a-z-]+\s+){{0,2}}?{spelled}(?:s|es|y|ies)?\b", re.sub(r"\s+", " ", numbers_in_digits(request)))
+    counts = {int(n) for n in found} - {0}
+    return counts.pop() if len(counts) == 1 else None
+
+
+def number_stated(number, request: str) -> bool:
+    """Whether the request states this count, in digits or in words. A limit nobody asked for would cut an answer."""
+    if isinstance(number, bool) or not isinstance(number, (int, float, str)):
+        return False
+    said = re.sub(r"\s+", " ", numbers_in_digits(request))
+    wanted = str(int(number)) if isinstance(number, float) and number == int(number) else str(number).strip()
+    return word_in(wanted, request) or word_in(wanted, said) or (wanted == "1" and _ONE.search(said) is not None)
+
+
+def plain_numbers(text: str) -> str:
+    """`text` with its numbers written without separators: "1,000" as "1000"."""
+    return re.sub(r"(?<![\w.,])\d{1,3}(?:,\d{3})+(?![\d,]|\.\d)", lambda m: m.group(0).replace(",", ""), text or "")
 
 
 # How a request says a status that Kubernetes spells in its own way.

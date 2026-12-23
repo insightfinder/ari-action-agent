@@ -8284,3 +8284,74 @@ Deployment with that Deployment's labels), and `drain` is proposed for a node wi
 proposal was cancelled; the drain itself was not run). The reply quotes output inline as often as in a code block, so
 the interface doc says either. Three calls got 503 while the second image replaced the single API pod; repeated after it,
 they passed. The fixtures match deploy/k8s-agent-e2e again.
+
+## 2026-12-22 - Usage on pod listings, and a default order for pods and containers (II-26469)
+
+Asked for by the mcp-service side, which picks the columns a user sees and needs the facts from here.
+
+- `tools/table.py`: a `Pod` table has the six usage columns of the `Container` table. The amounts are the sum over the
+  pod's containers; each percentage is the highest of its containers, because a container is killed at its own memory
+  limit and a sum hides one that is nearly full beside an idle sidecar. Unknown is null, and finished pods keep their row.
+- `Pod` and `Container` tables are sorted by restarts, then memory and CPU % of limit, then memory and CPU % of request,
+  descending, when the request states no order. It is applied before any cut and echoed in `query.sort`; a stated order replaces it.
+- Tables return every matching row; the cap of 200 (and of 60,000 characters for kinds read through discovery) is gone.
+  `query.limit` is null unless the request states one. Catalog kinds are read and reduced page by page
+  (`Kube.list_page`), so one table covers up to 20,000 objects (`read.MAX_LISTED`, was 5,000), a bound for the
+  worker's memory. Past it, or when a table is too large for one result (`table.carried`), the result says so.
+- `common/orchestration/payload_codec.py` (every agent kind): a payload over 256 KB is masked, then compressed with xz.
+  Temporal refuses payloads over 2 MB and a run's last payload holds the table twice: 5,000 pods did not fit before. Such
+  a payload is not readable in Temporal's UI. The API and the worker must both have this version before one is sent.
+- `query_resources`: every Pod listing also reads PodMetrics, beside the pod list. Metrics that cannot be read are a gap
+  only when there are rows. The query prompt keeps a request for pods with their usage on kind `Pod`; `Container` is for a
+  request per container and for the configured requests or limits, which a Pod row does not have.
+- Health reports, full reads and operation outputs are whole too. The agent's job is to return everything; what a caller
+  does with it is the caller's decision. `check_health`: every finding, pod, event group and crash log tail (each
+  container's last 2,000 lines or 64,000 characters). `read_resources`: whole lists, logs and events, 20 reads a request; a
+  limit counts only when the request states the number. exec, attach, proxy and port-forward: 4 MB (was 64,000 bytes).
+- What still bounds a result, always marked in it: 8,000,000 characters per request (the worker's memory), 20,000 objects
+  per kind, and what one Temporal payload carries (`tools/carry.py`: 1.5 MB compressed, two copies). The newest part of a
+  log is kept. The kubelet's `limitBytes` keeps the oldest part, so the client no longer uses it.
+- Whole lists made one old cost visible: scrubbing re-read the same Secrets for every pod, one request at a time, and
+  the read-only check below had not finished on test after 10 minutes. `client.PodText` now reads each Secret once per answer and scrubs ten objects
+  at a time. The number of pods it covers per answer is 2,000 (was 50); text of further pods is withheld.
+- The summary-writing model still gets a shortened copy (`stepkit.prompt_view`) and is told that the caller has the rest.
+- Charts repo, `oncallari` 0.3.28 (branch II-25901-k8s-agent-memory, not released): k8s agent worker memory limit 1Gi (was
+  512Mi), API 512Mi (was 256Mi). Four reads of a 6.5 MB log at once peaked at 503 MB on a laptop.
+- Tests whose expectation was an old cap were changed to expect the whole result; new tests cover each remaining bound.
+- docs/K8S_AGENT_INTERFACE.md sections 4.3 to 4.5, 5.10, 8.2, 11 and 12, and docs/K8S_CAPABILITY_MATRIX.md. The schema stays `k8s.query_result/v1` (additions only).
+- One existing test expected API order for a pod listing; its expected order now has the pod with restarts first.
+
+- A request can also state how much it wants, for every capability that returns several things; without a number the result
+  stays whole. A number counts only when the request states it, in digits ("1,000") or words ("ten", "the latest event"):
+  `table_filters.number_stated` drops one the model made up, `stated_count` supplies one the model left out.
+  - `check_health`: findings, pods, warning events and crash log lines (`limits` in the report; the omitted counts say the rest).
+  - `read_resources`: `top` and a list of full objects missed a stated number when the model left it out. New: the first N lines of a
+    log (`headLines`) or of a text `raw` answer, and N events of a `describe`, revisions of a `rollout-history`, `api-resources`.
+    `sinceSeconds` is dropped when the request states no time.
+  - A limited list of Events took the first ones by name; it now takes the newest. `Event` tables are sorted newest first.
+- Two fixed cuts were left and are gone: a proposal's dry-run `diff` (60 fields of 300 characters) is whole unless the proposal
+  would be too large to show, and a feature's `kubelet` groups name every node read (was 10).
+- One test expected no limit for "top 50 pods" when the model answered 5; it now expects 50, the number the request states.
+
+Verified (tables): unit suite on Python 3.12, 5001 passed, 108 skipped. This code run locally, read-only, against the test
+cluster: all 240 pods and all 309 containers returned, in the right order. The real workflow and codec on a local Temporal
+server with generated rows and stubbed activities: 5,000 and 20,000 pods come back whole (0.4 s and 1.7 s; the 20,000 are
+a 0.7 MB payload); with compression off 5,000 fail on Temporal's 2 MB limit. The query prompt on claude-haiku-5-5 (through the Claude Code
+CLI, nine requests twice): kind and sort right 18 of 18.
+
+Verified (health, reads, outputs): unit suite on Python 3.12, 5013 passed, 108 skipped. This code
+run locally, read-only, against the test cluster: a cluster-wide health check listed all 232 pods, 9 findings and 8 crash
+logs in 23 s; a full pod list had all 232 pods (18 s), Events 454 of 454, ConfigMaps 163 of 163; a 6,498,624-character log came
+back whole. The real workflow and codec on a local Temporal server with stubbed activities: a health report with 5,104
+pods and 60 crash logs (5.7 million characters) came back whole; a 9.1 million character log of random ids was cut to its newest
+5.8 million, marked as cut, and the run completed.
+
+Verified (stated quantities): unit suite on Python 3.12: 5077 passed, 108 skipped, and the one test described above failed; it
+passes since its expectation was changed (no other change after that run). This code run locally, read-only, against the
+test cluster, with claude-haiku-5-5 as the planner and reader (through the Claude Code CLI): 23 different requests with and without a number
+over health, tables, logs, `top`, events, revisions, kinds and full objects each returned the stated number, or everything.
+The pod described had no events, so a limited `describe` is covered by unit tests only, as are the whole `diff` and the `raw` limit.
+
+Not verified: not deployed, so no run through the agent's API or
+ARI chat, none on a cluster without metrics-server (unit test only), the worker's memory in its container was not
+measured, and a large command output was tested only with fakes.

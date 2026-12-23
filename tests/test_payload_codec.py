@@ -1,5 +1,6 @@
 import base64
 import json
+import lzma
 import sys
 from pathlib import Path
 
@@ -260,3 +261,18 @@ async def test_the_trace_license_is_masked_and_the_rest_of_the_trace_block_is_no
     assert trace["trace_admin_user_license"].startswith("enc:v1:")
     assert trace["trace_project"] == "acme-MCP-Anthropic-x-x-LLM"
     assert trace["trace_admin_user"] == "acme-admin"
+
+
+@pytest.mark.asyncio
+async def test_a_large_payload_is_masked_then_compressed_and_comes_back_whole():
+    codec = EncryptionCodec(_key())
+    rows = [[f"pod-{i}", i, "Running"] for i in range(40_000)]
+    original = _json_payload({"config": {"llm": {"api_key": "sk-ant-secret"}}, "table": rows, "data": {"table": rows}})
+
+    [encoded] = await codec.encode([original])
+    [decoded] = await codec.decode([encoded])
+
+    assert encoded.metadata["encoding"] == b"binary/xz" and len(encoded.data) < len(original.data) / 8
+    inner = Payload.FromString(lzma.decompress(encoded.data))
+    assert inner.metadata["encoding"] == b"json/plain" and b"sk-ant-secret" not in inner.data
+    assert json.loads(decoded.data) == json.loads(original.data)

@@ -15,14 +15,14 @@ from datetime import datetime, timedelta, timezone
 from kubernetes.client.exceptions import ApiException
 from urllib3.exceptions import HTTPError as Urllib3Error
 
-from . import capacity, catalog, features, governance, ownership, persistence, views
+from . import capacity, carry, catalog, features, governance, ownership, persistence, views
 from .client import CHART_SOURCES, FLUX_SOURCES, HELMRELEASE_KINDS, Listing, PodText, api_status, get_client, pod_secret_refs, safe_error
-from .client import POD_TEXT_WITHHELD
-from .redact import REDACTED, bounded, redact_text
+from .client import POD_TEXT_WITHHELD, scrub_text
 
 _READ_ATTEMPTS = int(os.getenv("K8S_READ_ATTEMPTS", "3"))
-_LOG_TAIL_LINES = 40
-_LOG_MAX_BYTES = 8000
+# The crash evidence of a health report: a container's last lines. The whole log is a `logs` read.
+_LOG_TAIL_LINES = 2000
+_LOG_TAIL_CHARS = 64_000
 
 
 async def _retry(fn):
@@ -51,9 +51,31 @@ def _selector(labels: dict | str | None) -> str | None:
     return ",".join(f"{k}={v}" for k, v in labels.items()) if labels else None
 
 
+# The most objects one listing reads. Not a page size: every page is read up to here. It keeps a very large cluster from
+# filling the worker's memory (512Mi in the chart); past it the listing says that it is not complete.
+MAX_LISTED = 20_000
+
+
 async def _list_dicts(kind: str, *, namespace=None, labels=None, fields=None) -> list[dict]:
     field_selector = ",".join(f"{k}={v}" for k, v in fields.items()) if fields else None
     return await _retry(lambda: get_client().list(kind, namespace, _selector(labels), field_selector))
+
+
+async def _list_reduced(kind: str, view, *, namespace=None, labels=None, fields=None) -> Listing:
+    """Every object of a kind as `view` reduces it (None leaves one out), page by page, so that a long list is never held
+    as it was sent. What a pod itself produced is scrubbed first (`_own_text_scrubbed`)."""
+    field_selector = ",".join(f"{k}={v}" for k, v in fields.items()) if fields else None
+    kube = get_client()
+    text = PodText(kube) if kind in ("Pod", "Event") else None  # one for the whole answer
+    out, token, read = Listing(), None, 0
+    while True:
+        at = token
+        raws, token = await _retry(lambda: kube.list_page(kind, namespace, _selector(labels), at, field_selector))
+        read += len(raws)
+        out += [v for r in (await text.objects(kind, raws) if text else raws) if (v := view(r)) is not None]
+        if not token or read >= MAX_LISTED:
+            out.incomplete = bool(token)
+            return out
 
 
 async def _get_dict(kind: str, name, namespace=None) -> dict:
@@ -129,8 +151,7 @@ async def list_deployment_views(namespace: str | None = None, kind: str = "Deplo
     """Every Deployment as its view, or every StatefulSet or DaemonSet (`kind`)."""
     if kind not in ("Deployment", "StatefulSet", "DaemonSet"):
         raise ValueError(f"not a Deployment, StatefulSet or DaemonSet: {kind!r}")
-    raws = await _list_dicts(kind, namespace=namespace)
-    return _same_extent(raws, [catalog.get(kind).view(r) for r in raws])
+    return await _list_reduced(kind, catalog.get(kind).view, namespace=namespace)
 
 
 def _same_extent(raws, items: list) -> Listing:
@@ -141,11 +162,11 @@ def _same_extent(raws, items: list) -> Listing:
 
 
 async def list_pods(namespace: str | None = None, selector: dict | str | None = None, active_only: bool = False) -> list[dict]:
-    raws = await _own_text_scrubbed("Pod", await _list_dicts("Pod", namespace=namespace, labels=selector or None))
-    pods = [views.pod_view(r) for r in raws]
-    if active_only:
-        pods = [p for p in pods if p.get("phase") not in ("Succeeded", "Failed")]
-    return _same_extent(raws, pods)
+    def view(raw):
+        pod = views.pod_view(raw)
+        return None if active_only and pod.get("phase") in ("Succeeded", "Failed") else pod
+
+    return await _list_reduced("Pod", view, namespace=namespace, labels=selector or None)
 
 
 class ReadForbidden(RuntimeError):
@@ -161,7 +182,7 @@ async def list_views(kind: str, namespace: str | None = None, label_selector: st
     reports as a gap, so a list the agent could not read is never shown as an empty one."""
     k = catalog.get(kind)
     try:
-        raws = await _own_text_scrubbed(kind, await _list_dicts(kind, namespace=namespace if k.namespaced else None, labels=label_selector))
+        out = await _list_reduced(kind, k.view, namespace=namespace if k.namespaced else None, labels=label_selector)
     except Exception as exc:  # noqa: BLE001
         status = api_status(exc)
         if status == 403:
@@ -169,7 +190,9 @@ async def list_views(kind: str, namespace: str | None = None, label_selector: st
         if status == 404:
             raise KindNotServed(f"this cluster does not serve {kind}") from None
         raise RuntimeError(f"could not list {kind}: {safe_error(exc)}") from None
-    return _same_extent(raws, [k.view(r) for r in raws])
+    listed = Listing(out[:MAX_LISTED])
+    listed.incomplete = out.incomplete or len(out) > MAX_LISTED
+    return listed
 
 
 async def namespace_names() -> list[str] | None:
@@ -238,8 +261,7 @@ async def list_events(namespace: str | None = None, involved_name: str | None = 
     fields = {"type": "Warning"}
     if involved_name:
         fields["involvedObject.name"] = involved_name
-    raws = await _own_text_scrubbed("Event", await _list_dicts("Event", namespace=namespace, fields=fields))
-    events = [views.event_view(r) for r in raws]
+    events = await _list_reduced("Event", views.event_view, namespace=namespace, fields=fields)
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=since_minutes)
 
     def _when(e):
@@ -249,7 +271,7 @@ async def list_events(namespace: str | None = None, involved_name: str | None = 
             return datetime.min.replace(tzinfo=timezone.utc)
 
     recent = [e for e in events if _when(e) >= cutoff]
-    return _same_extent(raws, sorted(recent, key=_when, reverse=True))
+    return _same_extent(events, sorted(recent, key=_when, reverse=True))
 
 
 # The kubelet's message when a probe restarts a container (checked on test, kubelet v1.36, 2026-11-27):
@@ -262,11 +284,10 @@ async def list_probe_kills(namespace: str | None = None, since_minutes: int = 60
     """Containers the kubelet restarted because a startup or liveness probe failed, from `Killing` events:
     `[{namespace, pod, container, probe, count, last_seen}]`, newest first. Events expire (an hour by default),
     so an empty list means none was recorded recently, not that none happened."""
-    raws = await _list_dicts("Event", namespace=namespace, fields={"reason": "Killing"})
+    events = await _list_reduced("Event", views.event_view, namespace=namespace, fields={"reason": "Killing"})
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=since_minutes)
     out = []
-    for raw in raws:
-        event = views.event_view(raw)
+    for event in events:
         match = _PROBE_KILL.match(str(event.get("message") or ""))
         involved = event.get("involved") or {}
         if not match or involved.get("kind") != "Pod":
@@ -287,7 +308,7 @@ async def list_probe_kills(namespace: str | None = None, since_minutes: int = 60
                 "last_seen": event.get("last_seen"),
             }
         )
-    return _same_extent(raws, sorted(out, key=lambda k: str(k["last_seen"]), reverse=True))
+    return _same_extent(events, sorted(out, key=lambda k: str(k["last_seen"]), reverse=True))
 
 
 async def list_scheduling_events(namespace: str | None = None, since_minutes: int = 30, include_kube_system: bool = True) -> list[dict]:
@@ -320,9 +341,9 @@ async def list_scheduling_events(namespace: str | None = None, since_minutes: in
 _LOG_UNAVAILABLE = "unable to retrieve container logs"
 
 
-async def get_pod_log(namespace: str, pod: str, container: str | None = None, previous: bool = True) -> str | None:
+async def get_pod_log(namespace: str, pod: str, container: str | None = None, previous: bool = True, tail_lines: int | None = None) -> str | None:
     """The redacted, bounded tail of a container's log — by default the
-    *previous* (crashed) container's, which is where a crash loop's cause is.
+    *previous* (crashed) container's, which is where a crash loop's cause is. `tail_lines`: how many lines (`_LOG_TAIL_LINES` when not given).
 
     Seen on the test cluster (2026-10-13): when the previous container's log
     file is already gone, the kubelet answers HTTP 200 with the text "unable
@@ -335,7 +356,7 @@ async def get_pod_log(namespace: str, pod: str, container: str | None = None, pr
     async def fetch(prev: bool) -> str | None:
         try:
             text = await _retry(
-                lambda: get_client().pod_log(namespace, pod, container, prev, _LOG_TAIL_LINES, _LOG_MAX_BYTES)
+                lambda: get_client().pod_log(namespace, pod, container, prev, tail_lines or _LOG_TAIL_LINES)
             )
         except Exception:  # noqa: BLE001 — a log tail is optional evidence
             return None
@@ -353,15 +374,15 @@ async def get_pod_log(namespace: str, pod: str, container: str | None = None, pr
         text = await fetch(False)
     if not text:
         return None
-    for literal in literals:
-        text = text.replace(literal, REDACTED)
-    return bounded(redact_text(text), _LOG_MAX_BYTES)
+    text = await asyncio.to_thread(scrub_text, text, literals)
+    return carry.shorten(text, _LOG_TAIL_CHARS, "a health report shows the end of a log")
 
 
 async def get_pod_metrics(namespace: str | None = None) -> dict:
     """`{"usage": {"namespace/pod": {container: {cpu, memory}}}}` or a gap marker."""
     try:
-        raws = await _list_dicts("PodMetrics", namespace=namespace)
+        # The metrics API does not page: it answers with every pod, so none is left out here.
+        raws = await _retry(lambda: get_client().list("PodMetrics", namespace, None, None, max_items=10**9))
     except Exception as exc:  # noqa: BLE001
         return {"gap": f"metrics.k8s.io unavailable: {safe_error(exc)}"}
     usage: dict = {}

@@ -25,6 +25,7 @@ cluster-scoped, as `kubectl delete` does, with what each deletion takes with it 
 import re
 import time
 
+from ..stepkit import name_list
 from ..tools import governance, operations, policy
 from ..tools.typed_objects import ADMISSION_KINDS
 from .planned import Refuse, default_namespace, kind_words, stated, writes_kind
@@ -88,7 +89,7 @@ def kind_risks(kind: str, obj: dict, propagation: str | None = None) -> list[dic
     it states one (Orphan leaves what the object owns)."""
     f, ref = obj.get("facts") or {}, _ref(kind, obj)
     if kind == "StatefulSet" and f.get("claims_deleted") and propagation != "Orphan":
-        claims = ", ".join(f"{c}-{obj['name']}-<n>" for c in f["claims_deleted"][:10])
+        claims = name_list(f"{c}-{obj['name']}-<n>" for c in f["claims_deleted"])
         return [{"level": "critical", "message": f"{ref} has persistentVolumeClaimRetentionPolicy whenDeleted: Delete: its PersistentVolumeClaims ({claims}) "
                  "are deleted with it, and the data of each whose volume has reclaimPolicy Delete."}]
     if kind == "Namespace":
@@ -111,7 +112,7 @@ def kind_risks(kind: str, obj: dict, propagation: str | None = None) -> list[dic
         else:
             risks = [{"level": "critical", "message": f"{ref} is bound to PersistentVolume {volume}, whose reclaimPolicy could not be read ({policy_ or f.get('reclaim_policy_error')}): its data may be deleted."}]
         if f.get("used_by") or f.get("used_by_more"):
-            mounted = ", ".join(f.get("used_by", [])[:10]) + (" and maybe more: not every pod could be read" if f.get("used_by_more") else "")
+            mounted = name_list(f.get("used_by", [])) + (" and maybe more: not every pod could be read" if f.get("used_by_more") else "")
             risks.append({"level": "high", "message": f"Pods mount it ({mounted}): it stays Terminating (kubernetes.io/pvc-protection) until they are gone, and they cannot start again while it is."})
         return risks
     if kind == "PersistentVolume":
@@ -134,10 +135,10 @@ def kind_risks(kind: str, obj: dict, propagation: str | None = None) -> list[dic
         bound = f.get("bound_by") or []
         more = " (not every binding could be read: there may be more)" if f.get("bound_by_more") else ""
         return [{"level": "critical", "message": f"Everyone {ref} is bound to loses its permissions: "
-                 + (", ".join(bound[:10]) + (f" and {len(bound) - 10} more" if len(bound) > 10 else "") if bound else "no binding refers to it now") + more + "."}]
+                 + (name_list(bound) if bound else "no binding refers to it now") + more + "."}]
     if kind in ("RoleBinding", "ClusterRoleBinding"):
         role, subjects = f.get("role_ref") or {}, f.get("subjects") or []
-        who = ", ".join(f"{s.get('kind')} {s.get('namespace') + '/' if s.get('namespace') else ''}{s.get('name')}" for s in subjects[:10]) or "no subject"
+        who = name_list(f"{s.get('kind')} {s.get('namespace') + '/' if s.get('namespace') else ''}{s.get('name')}" for s in subjects) or "no subject"
         return [{"level": "critical", "message": f"{who} lose(s) {role.get('kind')} {role.get('name')} granted by {ref}."}]
     if kind in ADMISSION_KINDS:
         hooks = ", ".join(h["name"] for h in f.get("webhooks") or [] if h.get("name"))
@@ -391,19 +392,19 @@ class DeleteResource(RequestAction):
         notes = []
         held = [f"{_ref(name, o)}: {', '.join(o['finalizers'])}" for o in objects if o["finalizers"]]
         if held:
-            notes.append("Finalizers keep these until the controllers that added them finish their cleanup: " + "; ".join(held[:10]) + ".")
+            notes.append("Finalizers keep these until the controllers that added them finish their cleanup: " + name_list(held, separator="; ") + ".")
         if options.get("propagation") == "Orphan":
             notes.append("Propagation Orphan: what these objects own (a Deployment's ReplicaSets and pods, a Job's pods) is left running, with no owner.")
         elif options.get("propagation") == "Foreground":
             notes.append("Propagation Foreground: each object stays (Terminating) until everything it owns is deleted.")
         if len(objects) > operations.MAX_OPERATIONS:
             notes.append(f"{len(objects)} objects match, so they are deleted as one collection; the approval holds only if the same objects match then.")
-        listed = ", ".join(o["name"] for o in objects[:20]) + (f" and {len(objects) - 20} more" if len(objects) > 20 else "")
+        listed = name_list(o["name"] for o in objects)
         what = f"{name} {listed}{where}" if not (selector or every) else f"{len(objects)} {name}{where} ({('selector ' + selector) if selector else 'all'}: {listed})"
         single = objects[0] if len(objects) == 1 else {}
         return {
             "action_name": f"Delete {what}",
-            "before": {"objects": [{"name": o["name"], "namespace": o.get("namespace"), "uid": o["uid"]} for o in objects[:60]]},
+            "before": {"objects": [{"name": o["name"], "namespace": o.get("namespace"), "uid": o["uid"]} for o in objects]},
             "after": {"objects": "deleted"},
             "risks": risks,
             "notes": notes,

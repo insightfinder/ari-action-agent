@@ -93,8 +93,6 @@ MAX_MATCHED = 500
 MAX_COLLECTION = 5000
 # exec/attach stdin is shown to the approver whole; more than this cannot be read by a person.
 MAX_STDIN_CHARS = 16_000
-# What an approved get of a non-resource path returns at most, as text (a log or a profile is larger; the rest is cut).
-MAX_GET_BYTES = 64_000
 SECRET_REF = "$secretRef"
 
 _OPTIONS = {
@@ -1964,9 +1962,13 @@ _RUNS_PATH = re.compile(
 )
 
 
-def diff(before: dict | None, after: dict | None, limit: int = 60) -> dict:
+def diff(before: dict | None, after: dict | None, limit: int | None = 60, chars: int | None = 300) -> dict:
     """What an operation changes, from the sanitized object before it and the dry run's answer: one entry per
-    field that differs, status and server-kept metadata left out."""
+    field that differs, status and server-kept metadata left out. A proposal, which also shows the operation whole and
+    has a size limit, lists the first `limit` with values of at most `chars` characters (None: all of it)."""
+    def shown(value):
+        return bounded(value, chars) if chars is not None and isinstance(value, str) else value
+
     a, b = {}, {}
     _leaves(_stable(before or {}), "", a)
     _leaves(_stable(after or {}), "", b)
@@ -1976,13 +1978,13 @@ def diff(before: dict | None, after: dict | None, limit: int = 60) -> dict:
             continue
         entry: dict = {"path": path}
         if path in a:
-            entry["before"] = bounded(a[path], 300) if isinstance(a[path], str) else a[path]
+            entry["before"] = shown(a[path])
         if path in b:
-            entry["after"] = bounded(b[path], 300) if isinstance(b[path], str) else b[path]
+            entry["after"] = shown(b[path])
         changes.append(entry)
     # What runs, and what it may reach, first: when there are more changes than are listed, those are not the ones left out.
     changes.sort(key=lambda c: not _RUNS_PATH.search(c["path"]))
-    return {"changes": changes[:limit], "more": max(0, len(changes) - limit)}
+    return {"changes": changes[:limit], "more": max(0, len(changes) - limit) if limit is not None else 0}
 
 
 # ---------------------------------------------------------------- state, and the calls themselves
@@ -2113,7 +2115,7 @@ async def execute(kube, op: dict, dry_run: bool, scrub: tuple = ()) -> dict:
     if op["verb"] == "get":
         if dry_run:
             raise NotDryRunnable("a get of a non-resource path has no dry run")
-        return await kube.raw_get_any(op["path"], op.get("query"), (op.get("options") or {}).get("maxBytes") or MAX_GET_BYTES, scrub=scrub)
+        return await kube.raw_get_any(op["path"], op.get("query"), (op.get("options") or {}).get("maxBytes"), scrub=scrub)
     kind, verb = kind_of(op), op["verb"]
     namespace, name, sub, options = op.get("namespace"), op.get("name"), op.get("subresource"), op.get("options") or {}
     if dry_run and not_dry_runnable(op):

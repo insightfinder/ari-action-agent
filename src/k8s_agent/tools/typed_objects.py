@@ -9,7 +9,7 @@ a role's rules, a certificate request's subject). Never a Secret's value or an o
 import asyncio
 import time
 
-from ..stepkit import cluster_message
+from ..stepkit import cluster_message, name_list
 from . import discovery, operations
 from .client import api_status, get_client, safe_error
 from .redact import bounded
@@ -36,7 +36,7 @@ def _kind_view(kind) -> dict:
 def _conditions(obj: dict) -> list[dict]:
     return [
         {k: (bounded(str(c[k]), 300) if k == "message" else c.get(k)) for k in ("type", "status", "reason", "message") if c.get(k) is not None}
-        for c in ((obj.get("status") or {}).get("conditions") or [])[:12]
+        for c in ((obj.get("status") or {}).get("conditions") or [])
         if isinstance(c, dict)
     ]
 
@@ -177,7 +177,7 @@ async def _facts(kube, kind_name: str, obj: dict, group: str | None = None) -> d
         return {"role_ref": obj.get("roleRef") or {}, "subjects": obj.get("subjects") or []}
     if kind_name in ADMISSION_KINDS:
         hooks = obj.get("webhooks") or []
-        return {"webhooks": [{"name": h.get("name"), "failure_policy": h.get("failurePolicy")} for h in hooks[:20]],
+        return {"webhooks": [{"name": h.get("name"), "failure_policy": h.get("failurePolicy")} for h in hooks],
                 "policy": spec.get("policyName"), "failure_policy": spec.get("failurePolicy")}
     if kind_name == "APIService":
         service = spec.get("service") or {}
@@ -298,7 +298,7 @@ async def wait_deleted(ops: list, max_wait: float, snapshot: dict | None = None)
                 still = [m for m in state.get("matched") or [] if m.get("uid") in kept]
                 if still:
                     left.append({"target": operations.label(op), "state": f"{len(still)} of the approved object(s) still there: "
-                                 + ", ".join(str(m.get("name")) for m in still[:10])})
+                                 + name_list(m.get("name") for m in still)})
                 elif (was.get("count") or 0) > len(kept) and state.get("count"):
                     # More were approved than are kept by uid: whether what matches now is left over cannot be told.
                     left.append({"target": operations.label(op), "state": "unconfirmed",

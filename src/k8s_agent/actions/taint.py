@@ -13,6 +13,7 @@ there.
 
 import re
 
+from ..stepkit import name_list
 from ..tools import governance, operations, policy
 from . import planned
 from .planned import PlannedAction, Refuse, meta, stated, stated_word
@@ -200,7 +201,7 @@ class Taint(PlannedAction):
                     message += f"; {len(later)} tolerate it only for a time and are evicted when their tolerationSeconds pass (the shortest {later[0]['after_seconds']}s): {listed(later)}"
                 message += "."
                 if bare:
-                    message += f" {len(bare)} of them have no controller and are not recreated: {', '.join(p['name'] for p in bare[:10])}."
+                    message += f" {len(bare)} of them have no controller and are not recreated: {name_list(p['name'] for p in bare)}."
                 if own:
                     message += " The agent's own pod is among them."
                 risks.append({"level": level, "message": message})
@@ -240,5 +241,5 @@ class Taint(PlannedAction):
         gone, left = await planned.wait_for(deadline, probe)
         if gone:
             return {"status": "succeeded", "evicted": len(wanted)}
-        return {"status": "in_progress", "evicted": len(wanted) - len(left), "still_on_node": left[:20],
+        return {"status": "in_progress", "evicted": len(wanted) - len(left), "still_on_node": left,
                 "detail": f"{len(left)} pod(s) the NoExecute taint evicts were still on node {node} when the check ended (a toleration's tolerationSeconds, or a slow shutdown)."}

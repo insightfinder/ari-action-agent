@@ -52,6 +52,7 @@ can carry it out again.
 
 import asyncio
 import base64
+import collections
 import contextlib
 import contextvars
 import hashlib
@@ -91,7 +92,7 @@ PATCH_APPLY = "application/apply-patch+yaml"
 
 # Bounds of the calls that stream or return free text. A caller may ask for less, never for more.
 MAX_WATCH_SECONDS = 60
-MAX_WATCH_EVENTS = 200
+MAX_WATCH_EVENTS = 10_000
 # What one watch reads at most, all events together: the API server can send any number of large objects.
 MAX_WATCH_BYTES = 16_000_000
 # How long reading a watch may go on after its `timeoutSeconds`, by which the server ends the stream.
@@ -106,8 +107,12 @@ _METADATA_LIST_ACCEPT = "application/json;as=PartialObjectMetadataList;g=meta.k8
 # The API server's /metrics is several MB; a kubelet's a few hundred KB. Read at most this much of either.
 _MAX_METRICS_BYTES = 32_000_000
 MAX_STREAM_SECONDS = 120
+# What a request may send as text (a port-forward's payload).
 MAX_TEXT_BYTES = 64_000
-MAX_LOG_LINES = 2000
+# What a read keeps in memory: a log (its newest part) or a non-resource path.
+MAX_READ_BYTES = 8_000_000
+# What one approved exec, attach, proxy, port-forward or get of a path returns.
+MAX_OUTPUT_BYTES = 4_000_000
 
 _LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration"
 # Other appliers' copies of the manifest they applied (kapp, Rancher, banzaicloud's objectmatcher), compressed or not.
@@ -144,6 +149,12 @@ class Listing(list):
     incomplete: bool = False
     # The list's resourceVersion (its first page's): a watch from it reports what changed after the list was read.
     resource_version: str | None = None
+
+
+class LogText(str):
+    """A container's log. `cut` is True when it was larger than was kept: the oldest part is missing."""
+
+    cut: bool = False
 
 
 _IDENTITY_FIELDS = ("name", "namespace", "uid", "resourceVersion", "creationTimestamp", "deletionTimestamp", "ownerReferences")
@@ -461,7 +472,7 @@ def clean_table(kind, raw: dict, scrub: tuple = ()) -> dict:
     return {"columns": cleaned["columns"], "rows": cleaned["rows"], "items": Listing(), "incomplete": raw.get("incomplete", False)}
 
 
-def clean_text(text: str | None, scrub: tuple = (), limit: int = MAX_TEXT_BYTES, log: bool = True) -> str:
+def clean_text(text: str | None, scrub: tuple = (), limit: int | None = MAX_TEXT_BYTES, log: bool = True) -> str:
     """Free text from inside the cluster (a log, exec/attach or proxy output, a metrics page): bounded,
     scrubbed, and fenced so no model that reads it can take it for the agent's own words. `log` picks the
     fence: a container's own output (a log, exec, attach), or any other text from inside the cluster (a proxied
@@ -471,11 +482,16 @@ def clean_text(text: str | None, scrub: tuple = (), limit: int = MAX_TEXT_BYTES,
     tail starts: a value of `scrub` cut there is only partly in it, so a trailing fragment of one and a leading
     fragment of one that spans lines are replaced as well (`cut_fragments`). The patterns run before the text is
     bounded, so the bound never splits a credential they would recognise."""
+    out = scrub_text(text, scrub)
+    return untrusted_block((out if limit is None else bounded(out, limit)) or "", message=not log)
+
+
+def scrub_text(text: str | None, scrub: tuple = ()) -> str:
+    """The scrubbing of `clean_text` alone: not bounded, not fenced."""
     out = text or ""
     if scrub:
         out = cut_fragments(_replace_literals(out, scrub), scrub)
-    out = _UNBROKEN.sub(lambda m: f"[OMITTED {len(m.group(0))} unbroken characters]", out)
-    return untrusted_block(bounded(redact_text(out), limit) or "", message=not log)
+    return redact_text(_UNBROKEN.sub(lambda m: f"[OMITTED {len(m.group(0))} unbroken characters]", out))
 
 
 def cut_fragments(text: str, literals: tuple) -> str:
@@ -689,6 +705,26 @@ def _read_body(response, max_bytes: int | None, deadline: float | None) -> tuple
     return (data[:max_bytes] if max_bytes is not None else data), cut
 
 
+def _read_newest(response, max_bytes: int, deadline: float | None) -> tuple:
+    """`(bytes, cut)` of `response`'s body: all of it, or its last `max_bytes` from the start of a line (nothing when
+    they hold no line end: a Secret's value cut in the middle of a line could not be recognised). A body still coming at
+    `deadline` is cut as well."""
+    chunks, size, state, cut = collections.deque(), 0, {"eof": False}, False
+    try:
+        for chunk in _chunks(response, deadline, state):
+            chunks.append(chunk)
+            size += len(chunk)
+            while size - len(chunks[0]) >= max_bytes:
+                size -= len(chunks.popleft())
+                cut = True
+    finally:
+        _release(response, state["eof"])
+    data = b"".join(chunks)
+    if cut or len(data) > max_bytes:
+        cut, data = True, data[-max_bytes:].partition(b"\n")[2]
+    return data, cut or not state["eof"]
+
+
 def _watch_event(line: bytes, events: list) -> None:
     if not line.strip():
         return
@@ -794,8 +830,11 @@ class Kube:
     def _get_sync(self, kind, name, namespace, subresource=None) -> dict:
         return self._request("GET", kind.path(namespace, name, subresource))
 
-    def _list_sync(self, kind, namespace, label_selector, field_selector, max_items, accept: str = "application/json") -> Listing:
-        items = Listing()
+    def _list_sync(self, kind, namespace, label_selector, field_selector, max_items, accept: str = "application/json",
+                   max_chars: int | None = None, reduce=None) -> Listing:
+        """Every page, up to `max_items` objects. `reduce` is applied to each page before the next is read, and with
+        `max_chars` the reading also ends once the objects kept are that many JSON characters."""
+        items, chars = Listing(), 0
         token = None
         page_size = _METADATA_PAGE_SIZE if accept == _METADATA_LIST_ACCEPT else _PAGE_SIZE
         while True:
@@ -803,14 +842,25 @@ class Kube:
             if token:
                 query.append(("continue", token))
             page = self._request("GET", kind.path(namespace if kind.namespaced else None), query, accept=accept)
-            items.extend(page.get("items") or [])
+            found = page.get("items") or []
+            found = reduce(found) if reduce else found
+            items.extend(found)
+            if max_chars is not None:
+                chars += sum(len(json.dumps(item, default=str)) for item in found)
             if not token:
                 items.resource_version = (page.get("metadata") or {}).get("resourceVersion") or None
             token = (page.get("metadata") or {}).get("continue")
-            if not token or len(items) >= max_items:
+            if not token or len(items) >= max_items or (max_chars is not None and chars >= max_chars):
                 out = Listing(items[:max_items])
                 out.incomplete, out.resource_version = bool(token) or len(items) > max_items, items.resource_version
                 return out
+
+    def _list_page_sync(self, kind, namespace, label_selector, token, field_selector=None) -> tuple:
+        query = [("limit", _PAGE_SIZE), *self._selector_query(label_selector, field_selector)]
+        if token:
+            query.append(("continue", token))
+        page = self._request("GET", kind.path(namespace if kind.namespaced else None), query)
+        return page.get("items") or [], (page.get("metadata") or {}).get("continue") or None
 
     def _list_table_sync(self, kind, namespace, label_selector, field_selector, max_items) -> dict:
         """`{"columns", "rows", "items", "incomplete"}`: the Table's column definitions and rows, or (a server that
@@ -834,7 +884,10 @@ class Kube:
                 continue
             if page.get("kind") == "Table":
                 columns = columns if columns is not None else (page.get("columnDefinitions") or [])
-                rows.extend(page.get("rows") or [])
+                for row in page.get("rows") or []:
+                    # Dropped page by page (`clean_table` drops it anyway): it is most of what a long list weighs.
+                    ((row.get("object") or {}).get("metadata") or {}).pop("managedFields", None)
+                    rows.append(row)
             else:
                 items.extend(page.get("items") or [])
             token = (page.get("metadata") or {}).get("continue")
@@ -996,29 +1049,36 @@ class Kube:
         text = self._send("GET", f"/openapi/v3/{group_version}", [("hash", found.group(1))] if found else None, timeout=_FEATURE_METRICS_TIMEOUT_SECONDS)
         return json.loads(text)
 
-    def _log_sync(self, namespace, pod, container, previous, tail_lines, limit_bytes, since_seconds, timestamps=False) -> str:
+    def _log_sync(self, namespace, pod, container, previous, tail_lines, max_bytes, since_seconds, timestamps=False) -> LogText:
+        """The log as it is read, its newest `max_bytes` kept. The kubelet's own `limitBytes` is not used: it keeps the
+        oldest part."""
+        path = f"/api/v1/namespaces/{catalog.segment(namespace, 'namespace')}/pods/{catalog.segment(pod)}/log"
+        query = [("container", container)] if container else []
+        if tail_lines is not None:
+            query.append(("tailLines", int(tail_lines)))
+        if previous:
+            query.append(("previous", "true"))
+        if since_seconds:
+            query.append(("sinceSeconds", int(since_seconds)))
+        if timestamps:
+            query.append(("timestamps", "true"))
         started, status = time.monotonic(), None
+        deadline = started + _BODY_SECONDS
         try:
-            text = self._read_log(namespace, pod, container, previous, tail_lines, limit_bytes, since_seconds, timestamps)
-            status = 200
-            return text
+            response = self._open("GET", path, query, None, None, "text/plain, */*", None)
+            status = response.status
+            if not 200 <= status <= 299:
+                data, _ = _read_body(response, _MAX_ERROR_BYTES, deadline)
+                raise ApiException.from_response(http_resp=response, body=data.decode("utf-8", errors="replace"), data=None)
+            data, cut = _read_newest(response, max_bytes, deadline)
         except ApiException as exc:
             status = exc.status
             raise
         finally:
-            _log_call("GET", f"/api/v1/namespaces/{namespace}/pods/{pod}/log", None, None, status, started)
-
-    def _read_log(self, namespace, pod, container, previous, tail_lines, limit_bytes, since_seconds, timestamps) -> str:
-        kwargs = {"tail_lines": tail_lines, "limit_bytes": limit_bytes, "_request_timeout": _TIMEOUT_SECONDS}
-        if container:
-            kwargs["container"] = container
-        if previous:
-            kwargs["previous"] = True
-        if since_seconds:
-            kwargs["since_seconds"] = int(since_seconds)
-        if timestamps:
-            kwargs["timestamps"] = True
-        return self._core.read_namespaced_pod_log(pod, namespace, **kwargs)
+            _log_call("GET", path, query, None, status, started)
+        text = LogText(data.decode("utf-8", errors="replace"))
+        text.cut = cut
+        return text
 
     def _stream_sync(self, mode, namespace, pod, container, command, stdin, timeout_seconds, max_bytes) -> dict:
         # The stream helper swaps the ApiClient's `call_api` while it connects, so it gets a client of its own:
@@ -1147,7 +1207,8 @@ class Kube:
                 return values, True
         return values, False
 
-    def _pod_secret_values_sync(self, namespace, pod, namespace_secrets=None, spec=None) -> tuple:
+    def _pod_secret_values_sync(self, namespace, pod, namespace_secrets=None, spec=None, secrets=None) -> tuple:
+        secrets = {} if secrets is None else secrets
         ns = catalog.segment(namespace, "namespace")
         values: list[str] = []
         complete = True
@@ -1163,14 +1224,17 @@ class Kube:
         refs = pod_secret_refs(spec)
         complete = complete and len(refs) <= MAX_POD_SECRETS
         for name, keys in list(refs.items())[:MAX_POD_SECRETS]:
-            try:
-                data = self._request("GET", f"/api/v1/namespaces/{ns}/secrets/{catalog.segment(name)}").get("data") or {}
-            except Exception as exc:  # noqa: BLE001
-                # A Secret that does not exist is not in the pod either (an optional reference); one that could
-                # not be read is in the pod and cannot be scrubbed.
-                complete = complete and api_status(exc) == 404
-                continue
-            values += secret_texts(data, keys)
+            if (ns, name) not in secrets:
+                try:
+                    secrets[(ns, name)] = self._request("GET", f"/api/v1/namespaces/{ns}/secrets/{catalog.segment(name)}").get("data") or {}
+                except Exception as exc:  # noqa: BLE001
+                    # A Secret that does not exist is not in the pod either (an optional reference); one that could
+                    # not be read is in the pod and cannot be scrubbed.
+                    if api_status(exc) != 404:
+                        complete = False
+                        continue
+                    secrets[(ns, name)] = {}
+            values += secret_texts(secrets[(ns, name)], keys)
         referenced = list(dict.fromkeys(values))
         # The scrub list is capped: a pod whose own Secrets alone exceed it could print a value left out of it.
         complete = complete and len(referenced) <= MAX_SCRUBBED_VALUES
@@ -1191,6 +1255,11 @@ class Kube:
     async def list(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=5000) -> Listing:
         return await asyncio.to_thread(self._list_sync, _raw_kind(kind), namespace, label_selector, field_selector, max_items)
 
+    async def list_page(self, kind, namespace=None, label_selector=None, token: str | None = None, field_selector=None) -> tuple:
+        """`(items, token of the next page or None)`: one page of a list, for a caller that reduces each page before
+        it reads the next, so that a long list is never held whole."""
+        return await asyncio.to_thread(self._list_page_sync, _raw_kind(kind), namespace, label_selector, token, field_selector)
+
     async def patch(self, kind, name: str, namespace: str | None, body: dict, content_type: str, dry_run: bool, subresource: str | None = None) -> dict:
         return await asyncio.to_thread(self._patch_sync, _raw_kind(kind), name, namespace, body, content_type, dry_run, subresource)
 
@@ -1200,8 +1269,8 @@ class Kube:
         options = {"gracePeriodSeconds": grace_period_seconds, "preconditions": preconditions}
         return await asyncio.to_thread(self._delete_sync, _raw_kind(kind), name, namespace, dry_run, options)
 
-    async def pod_log(self, namespace, pod, container=None, previous=True, tail_lines=40, limit_bytes=8000, since_seconds=None) -> str:
-        return await asyncio.to_thread(self._log_sync, namespace, pod, container, previous, tail_lines, limit_bytes, since_seconds)
+    async def pod_log(self, namespace, pod, container=None, previous=True, tail_lines=None, max_bytes=MAX_READ_BYTES, since_seconds=None) -> str:
+        return await asyncio.to_thread(self._log_sync, namespace, pod, container, previous, tail_lines, max_bytes, since_seconds)
 
     async def server_version(self) -> dict:
         return await asyncio.to_thread(self._server_version_sync)
@@ -1232,8 +1301,14 @@ class Kube:
         raw = await asyncio.to_thread(self._get_sync, k, name, namespace, object_subresource(subresource))
         return clean(None if subresource else k, raw, scrub)
 
-    async def list_clean(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=500, scrub: tuple = ()) -> Listing:
+    async def list_clean(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=500, scrub: tuple = (),
+                         max_chars: int | None = None) -> Listing:
+        """The matching objects, sanitized. With `max_chars`, each page is sanitized before the next is read, so that a
+        long list is never held as it was sent, and the reading ends (`incomplete`) at that many JSON characters."""
         k = _kind(kind)
+        if max_chars is not None:
+            return await asyncio.to_thread(self._list_sync, k, namespace, label_selector, field_selector, max_items, max_chars=max_chars,
+                                           reduce=lambda page: clean(k, page, scrub))
         return clean(k, await asyncio.to_thread(self._list_sync, k, namespace, label_selector, field_selector, max_items), scrub)
 
     async def list_metadata(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=5000) -> Listing:
@@ -1262,9 +1337,9 @@ class Kube:
         return await asyncio.to_thread(self._count_sync, k, namespace, label_selector, field_selector, max_items)
 
     async def watch(self, kind, namespace=None, name=None, label_selector=None, field_selector=None, resource_version=None,
-                    timeout_seconds=10, max_events=50) -> dict:
+                    timeout_seconds=10, max_events=None) -> dict:
         k = _kind(kind)
-        seconds, events = _cap(timeout_seconds, MAX_WATCH_SECONDS, 10), _cap(max_events, MAX_WATCH_EVENTS, 50)
+        seconds, events = _cap(timeout_seconds, MAX_WATCH_SECONDS, 10), _cap(max_events, MAX_WATCH_EVENTS, MAX_WATCH_EVENTS)
         raw = await asyncio.to_thread(self._watch_sync, k, namespace, name, label_selector, field_selector, resource_version, seconds, events)
         return {**raw, "events": [{"type": e["type"], "object": clean(None if e["type"] == "ERROR" else k, e["object"])} for e in raw["events"]]}
 
@@ -1296,36 +1371,41 @@ class Kube:
         raw = await asyncio.to_thread(self._delete_collection_sync, k, namespace, label_selector, field_selector, dry_run, options)
         return clean(k, raw, scrub)
 
-    async def pod_logs(self, namespace, pod, container=None, previous=False, tail_lines=200, limit_bytes=MAX_TEXT_BYTES,
-                   since_seconds=None, timestamps=False, scrub: tuple = ()) -> str:
-        """A container's log, scrubbed. `scrub` are the pod's Secret values (`scrub_literals` of
+    async def pod_logs(self, namespace, pod, container=None, previous=False, tail_lines=None, max_bytes=MAX_READ_BYTES,
+                   since_seconds=None, timestamps=False, scrub: tuple = ()) -> LogText:
+        """A container's whole log, or its last `tail_lines` lines, scrubbed; of one larger than `max_bytes`, the newest
+        part (`LogText.cut`). `scrub` are the pod's Secret values (`scrub_literals` of
         `pod_secret_values`): a container can print what it mounts, and no pattern recognises an arbitrary value.
         The caller reads them first and does not ask for the log when they cannot all be read."""
-        lines, size = _cap(tail_lines, MAX_LOG_LINES, 200), _cap(limit_bytes, MAX_TEXT_BYTES, MAX_TEXT_BYTES)
-        catalog.segment(namespace, "namespace"), catalog.segment(pod)
+        lines = _cap(tail_lines, 10**9, 10**9) if tail_lines is not None else None
+        size = _cap(max_bytes, MAX_READ_BYTES, MAX_READ_BYTES)
         text = await asyncio.to_thread(self._log_sync, namespace, pod, container, bool(previous), lines, size, since_seconds, bool(timestamps))
-        return clean_text(text, scrub, limit=size)
+        # In a thread: scrubbing a long log takes seconds, and the worker's heartbeats run on this event loop.
+        out = LogText(await asyncio.to_thread(clean_text, text, scrub, None))
+        out.cut = getattr(text, "cut", False)
+        return out
 
     async def _streamed(self, mode, namespace, pod, container, command, stdin, timeout_seconds, max_output_bytes, scrub) -> dict:
-        seconds, size = _cap(timeout_seconds, MAX_STREAM_SECONDS, 30), _cap(max_output_bytes, MAX_TEXT_BYTES, MAX_TEXT_BYTES)
+        seconds, size = _cap(timeout_seconds, MAX_STREAM_SECONDS, 30), _cap(max_output_bytes, MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES)
         raw = await asyncio.to_thread(self._stream_sync, mode, namespace, pod, container, command, stdin, seconds, size)
-        return {**raw, "stdout": clean_text(raw["stdout"], scrub, size), "stderr": clean_text(raw["stderr"], scrub, size), "timeout_seconds": seconds}
+        stdout, stderr = [await asyncio.to_thread(clean_text, raw[channel], scrub, size) for channel in ("stdout", "stderr")]
+        return {**raw, "stdout": stdout, "stderr": stderr, "timeout_seconds": seconds}
 
-    async def exec(self, namespace, pod, command, container=None, stdin=None, timeout_seconds=30, max_output_bytes=MAX_TEXT_BYTES, scrub: tuple = ()) -> dict:
+    async def exec(self, namespace, pod, command, container=None, stdin=None, timeout_seconds=30, max_output_bytes=MAX_OUTPUT_BYTES, scrub: tuple = ()) -> dict:
         """Run `command` (an argv list, no shell) in a container: at most `timeout_seconds` and
         `max_output_bytes` of output, then the stream is closed whether or not the command has ended."""
         if not isinstance(command, (list, tuple)) or not command:
             raise ValueError("exec needs a command as a non-empty list of arguments")
         return await self._streamed("exec", namespace, pod, container, command, stdin, timeout_seconds, max_output_bytes, scrub)
 
-    async def attach(self, namespace, pod, container=None, stdin=None, timeout_seconds=30, max_output_bytes=MAX_TEXT_BYTES, scrub: tuple = ()) -> dict:
+    async def attach(self, namespace, pod, container=None, stdin=None, timeout_seconds=30, max_output_bytes=MAX_OUTPUT_BYTES, scrub: tuple = ()) -> dict:
         return await self._streamed("attach", namespace, pod, container, None, stdin, timeout_seconds, max_output_bytes, scrub)
 
     async def proxy(self, kind, name: str, namespace: str | None = None, path: str | None = None, method: str = "GET", query=None,
-                    body=None, port=None, scheme: str | None = None, max_bytes=MAX_TEXT_BYTES, scrub: tuple = ()) -> dict:
+                    body=None, port=None, scheme: str | None = None, max_bytes=MAX_OUTPUT_BYTES, scrub: tuple = ()) -> dict:
         """One request through the API server's proxy to a pod, a service or a node (what a port-forward is used
         for): one bounded answer, no connection kept open."""
-        k, size = _kind(kind), _cap(max_bytes, MAX_TEXT_BYTES, MAX_TEXT_BYTES)
+        k, size = _kind(kind), _cap(max_bytes, MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES)
         if k.plural == "nodes" and not k.group and kubelet_lists_pods(path):
             # The kubelet's pods are API objects: read whole (up to MAX_KUBELET_PODS_BYTES), cleaned as a list of them (env
             # name/value pairs, managedFields, last-applied), then scrubbed and bounded as text. What cannot be read whole
@@ -1337,19 +1417,20 @@ class Kube:
                 text = json.dumps(clean(None, json.loads(raw["body"])))
             except ValueError:
                 return {"body": KUBELET_PODS_WITHHELD, "truncated": bool(raw["truncated"])}
-            return {"body": clean_text(text, scrub, size, log=False), "truncated": len(text.encode("utf-8")) > size}
+            return {"body": await asyncio.to_thread(clean_text, text, scrub, size, False), "truncated": len(text.encode("utf-8")) > size}
         raw = await asyncio.to_thread(self._proxy_sync, k, name, namespace, path, method, query, body, size, port, scheme)
-        return {"body": clean_text(raw["body"], scrub, size, log=False), "truncated": raw["truncated"]}
+        return {"body": await asyncio.to_thread(clean_text, raw["body"], scrub, size, False), "truncated": raw["truncated"]}
 
-    async def raw_get(self, path: str, query=None, max_bytes=MAX_TEXT_BYTES) -> dict:
+    async def raw_get(self, path: str, query=None, max_bytes=MAX_READ_BYTES) -> dict:
         """A non-resource GET (/version, /healthz, /metrics, /openapi/v3, discovery documents)."""
-        size = _cap(max_bytes, MAX_TEXT_BYTES, MAX_TEXT_BYTES)
+        size = _cap(max_bytes, MAX_READ_BYTES, MAX_READ_BYTES)
         raw = await asyncio.to_thread(self._raw_get_sync, path, query, size)
         if "json" in raw:
             return {"json": clean(None, raw["json"]), "truncated": False}
-        return {"text": clean_text(raw["text"], limit=size, log=False), "truncated": raw["truncated"]}
+        return {"text": await asyncio.to_thread(clean_text, raw["text"], (), size, False), "truncated": raw["truncated"]}
 
-    async def pod_secret_values(self, namespace: str, pod: str, namespace_secrets: tuple | None = None, spec: dict | None = None) -> "tuple[list[str], bool]":
+    async def pod_secret_values(self, namespace: str, pod: str, namespace_secrets: tuple | None = None, spec: dict | None = None,
+                                secrets: dict | None = None) -> "tuple[list[str], bool]":
         """`(values, complete)`: the values of every Secret a pod references (env, envFrom, secret and projected
         volumes) and of the other Secrets of its namespace (a few pages, short values, best effort), as text;
         `complete` is False when the pod or a Secret it references could not be read, so that its output could
@@ -1358,7 +1439,7 @@ class Kube:
         Never returned or logged by the caller. `namespace_secrets`: the namespace's `(values, all_read)` when the
         caller has read them already (`namespace_secrets`), so they are not read again for every pod; `spec`: the pod's
         spec when the caller holds it from the same read, so the pod is not read again."""
-        return await asyncio.to_thread(self._pod_secret_values_sync, namespace, pod, namespace_secrets, spec)
+        return await asyncio.to_thread(self._pod_secret_values_sync, namespace, pod, namespace_secrets, spec, secrets)
 
     async def node_pod_secret_values(self, node: str) -> "tuple[list[str], bool]":
         """`(values, complete)` for every pod on `node` (`pod_secret_values` of each, a namespace's Secrets read once): the
@@ -1374,13 +1455,14 @@ class Kube:
         if pods.incomplete:
             return [], False
         namespaces: dict = {}
+        secrets: dict = {}
         values: list = []
         for pod in pods:
             meta = pod.get("metadata") or {}
             namespace, name = meta.get("namespace"), meta.get("name")
             if namespace not in namespaces:
                 namespaces[namespace] = self._namespace_secrets_sync(namespace)
-            found, complete = self._pod_secret_values_sync(namespace, name, namespaces[namespace], pod.get("spec"))
+            found, complete = self._pod_secret_values_sync(namespace, name, namespaces[namespace], pod.get("spec"), secrets)
             if not complete:
                 return [], False
             values += found
@@ -1429,14 +1511,14 @@ class Kube:
         raw = await asyncio.to_thread(self._request, "POST", path, [], body)
         return clean(kind, mask_credential_ids(raw))
 
-    async def raw_get_any(self, path: str, query=None, max_bytes=MAX_TEXT_BYTES, scrub: tuple = ()) -> dict:
+    async def raw_get_any(self, path: str, query=None, max_bytes=MAX_OUTPUT_BYTES, scrub: tuple = ()) -> dict:
         """A GET of any non-resource path the API server serves (`nonresource_path`): /logs/..., /debug/..., /flagz.
         Only an approved get operation calls this: such answers are not objects and can hold anything, so no read
         fetches them unapproved. Resource paths stay refused, so every object still comes through get and list, where a
         Secret's values are masked. JSON is cleaned like any answer, text is scrubbed (and of `scrub`), bounded and
         fenced; a binary answer (a heap profile, a gzip) is not returned at all, only its size: nothing in it could be
         scrubbed reliably."""
-        size = _cap(max_bytes, MAX_TEXT_BYTES, MAX_TEXT_BYTES)
+        size = _cap(max_bytes, MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES)
         sub = nonresource_path(path)
         pairs = [(str(k), str(v)) for k, v in (query.items() if isinstance(query, dict) else query or [])]
         data, cut = await asyncio.to_thread(self._send_capped, "GET", "/" + sub, pairs, None, None, "application/json, text/plain, */*",
@@ -1453,7 +1535,7 @@ class Kube:
                 return {"json": clean(None, json.loads(text), scrub), "truncated": False}
             except ValueError:
                 pass
-        return {"text": clean_text(text, scrub, limit=size, log=False), "truncated": cut}
+        return {"text": await asyncio.to_thread(clean_text, text, scrub, size, False), "truncated": cut}
 
     def _port_forward_sync(self, namespace, pod, port, payload, timeout_seconds, max_bytes) -> dict:
         # A client of its own, as for exec: the helper swaps the ApiClient's request function while it connects.
@@ -1512,7 +1594,7 @@ class Kube:
         return {"data": received, "bytes_sent": sent, "ended": ended, "error": forward.error(port)}
 
     async def port_forward(self, namespace: str, pod: str, port: int, payload: str | None = None, timeout_seconds=10,
-                           max_bytes=MAX_TEXT_BYTES, scrub: tuple = ()) -> dict:
+                           max_bytes=MAX_OUTPUT_BYTES, scrub: tuple = ()) -> dict:
         """A raw TCP exchange with one port of a pod through the API server (`kubectl port-forward`, for one
         exchange): connect, send `payload` (text, optional), read what comes back until the pod closes the
         connection, `max_bytes` arrive, it stays quiet for a moment after answering, or `timeout_seconds` pass;
@@ -1523,7 +1605,7 @@ class Kube:
             raise ValueError("a port-forward needs a port between 1 and 65535")
         if payload is not None and (not isinstance(payload, str) or len(payload) > MAX_TEXT_BYTES):
             raise ValueError(f"a port-forward payload is text of at most {MAX_TEXT_BYTES} characters")
-        seconds, size = _cap(timeout_seconds, MAX_STREAM_SECONDS, 10), _cap(max_bytes, MAX_TEXT_BYTES, MAX_TEXT_BYTES)
+        seconds, size = _cap(timeout_seconds, MAX_STREAM_SECONDS, 10), _cap(max_bytes, MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES)
         raw = await asyncio.to_thread(self._port_forward_sync, namespace, pod, port, payload, seconds, size)
         data = raw["data"]
         out = {"bytes_sent": raw["bytes_sent"], "bytes_received": len(data), "truncated": len(data) > size, "ended": raw["ended"], "timeout_seconds": seconds}
@@ -1535,7 +1617,7 @@ class Kube:
                 # A multi-byte character cut by the size limit is still text.
                 text = data[: exc.start].decode("utf-8") if exc.start >= size - 4 else None
         out["binary"] = text is None
-        out["output"] = clean_text(text, scrub, size) if text is not None else None
+        out["output"] = await asyncio.to_thread(clean_text, text, scrub, size) if text is not None else None
         if raw.get("error"):
             # The kubelet's words about the forward (nothing listening on the port), not the pod's.
             out["error"] = forward_error(raw["error"], scrub)
@@ -1657,8 +1739,10 @@ def secret_texts(data: dict, keys=None) -> list:
 POD_TEXT_WITHHELD = (
     "[withheld: the Secrets this pod can read could not all be read, so this text could not be scrubbed of their values]"
 )
-# For how many pods one answer reads Secrets. Text of further pods is withheld, not shown unscrubbed.
-MAX_SCRUBBED_PODS = 50
+# For how many pods one answer reads Secrets (some requests per pod). Text of further pods is withheld, not shown unscrubbed.
+MAX_SCRUBBED_PODS = 2_000
+# How many objects of one answer are scrubbed at once: each pod costs a request or two.
+_SCRUBBED_AT_ONCE = 10
 # Components whose events about a pod are their own words (why it was not scheduled, that a node is being added),
 # never text the pod produced.
 _OWN_WORDS_SOURCES = frozenset({"default-scheduler", "cluster-autoscaler"})
@@ -1690,20 +1774,26 @@ class PodText:
     def __init__(self, kube):
         self._kube = kube
         scope = _pod_text_scope.get()
-        shared = scope.setdefault(id(kube), {"known": {}, "namespaces": {}, "forms": {}}) if scope is not None else None
+        shared = scope.setdefault(id(kube), {"known": {}, "namespaces": {}, "secrets": {}, "forms": {}}) if scope is not None else None
         self._known: dict = shared["known"] if shared else {}
         self._namespaces: dict = shared["namespaces"] if shared else {}
+        # Each Secret is read once, however many pods mount it.
+        self._secrets: dict = shared["secrets"] if shared else {}
         self._forms: dict = shared["forms"] if shared else {}
+        # One reader per pod and per namespace, the others wait for what it finds.
+        self._locks: dict = {}
+        self._slots = asyncio.Semaphore(_SCRUBBED_AT_ONCE)
         # The pods this instance (one answer) asked about: at most MAX_SCRUBBED_PODS, whatever the others read.
         self._asked: set = set()
 
     async def _namespace(self, namespace) -> tuple:
-        if namespace not in self._namespaces:
-            try:
-                values, all_read = await self._kube.namespace_secrets(namespace)
-            except Exception:  # noqa: BLE001 — unread is not all read
-                values, all_read = [], False
-            self._namespaces[namespace] = (list(values), bool(all_read))
+        async with self._locks.setdefault(namespace, asyncio.Lock()):
+            if namespace not in self._namespaces:
+                try:
+                    values, all_read = await self._kube.namespace_secrets(namespace)
+                except Exception:  # noqa: BLE001 — unread is not all read
+                    values, all_read = [], False
+                self._namespaces[namespace] = (list(values), bool(all_read))
         return self._namespaces[namespace]
 
     def _literals(self, values) -> tuple:
@@ -1722,13 +1812,23 @@ class PodText:
             if len(self._asked) >= MAX_SCRUBBED_PODS:
                 return (), False
             self._asked.add(key)
-        if key not in self._known:
-            try:
-                found, complete = await self._kube.pod_secret_values(namespace, pod, namespace_secrets=await self._namespace(namespace), spec=spec)
-            except Exception:  # noqa: BLE001 — unread is unscrubbed
-                found, complete = [], False
-            self._known[key] = (self._literals(found), bool(complete))
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            if key not in self._known:
+                try:
+                    found, complete = await self._kube.pod_secret_values(
+                        namespace, pod, namespace_secrets=await self._namespace(namespace), spec=spec, secrets=self._secrets)
+                except Exception:  # noqa: BLE001 — unread is unscrubbed
+                    found, complete = [], False
+                self._known[key] = (self._literals(found), bool(complete))
         return self._known[key]
+
+    async def each(self, scrub, items) -> list:
+        """`scrub(item)` for every item, in their order, several at once."""
+        async def one(item):
+            async with self._slots:
+                return await scrub(item)
+
+        return list(await asyncio.gather(*(one(item) for item in items)))
 
     async def scrub(self, namespace, pod, text, spec: dict | None = None):
         if not isinstance(text, str) or not text.strip():
@@ -1792,11 +1892,11 @@ class PodText:
         if one is None:
             return value
         if isinstance(value, Listing):
-            out = Listing([await one(item) for item in value])
+            out = Listing(await self.each(one, value))
             out.incomplete = value.incomplete
             return out
         if isinstance(value, list):
-            return [await one(item) for item in value]
+            return await self.each(one, value)
         if isinstance(value, dict) and isinstance(value.get("events"), list) and "kind" not in value:
             return {**value, "events": [{**e, "object": await one(e.get("object"))} if isinstance(e, dict) else e for e in value["events"]]}
         return await one(value)

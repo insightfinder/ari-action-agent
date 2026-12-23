@@ -64,7 +64,7 @@ from .. import actions
 from ..actions import kube_operations, planned, request_level
 from ..actions.base import API_VERSIONS, CLUSTER_SCOPED
 from ..actions.node import covers
-from ..stepkit import finish, options, refusal, request_only, request_text, resolved_target, scrubbed_errors
+from ..stepkit import finish, name_list, options, refusal, request_only, request_text, resolved_target, scrubbed_errors
 from ..tools import capacity, governance, operations, persistence, policy, quantities, sealing
 from ..tools.client import api_status, safe_error
 from ..tools.flux import FLUX_KINDS
@@ -354,10 +354,10 @@ def _unclear_target(ctx: StepContext, target: dict) -> dict | None:
     if found.get("unique_in_request"):
         return None
     chosen = f"{target['namespace']}/{target['name']}" + ("" if (target.get("kind") or "Deployment") == "Deployment" else f" ({target['kind']})")
-    candidates = list(dict.fromkeys([*(found.get("quote_fits") or []), *(found.get("candidates") or []), chosen]))[:20]
+    candidates = list(dict.fromkeys([*(found.get("quote_fits") or []), *(found.get("candidates") or []), chosen]))
     return refusal(
         "Which workload to change is not clear: the request does not name it as it is called in the cluster; "
-        f"candidates: {', '.join(candidates)}. Nothing was proposed.",
+        f"candidates: {name_list(candidates)}. Nothing was proposed.",
         candidates=candidates,
     )
 
@@ -582,7 +582,7 @@ async def _proposal(ctx: StepContext, spec, state: dict, action: dict, facts: di
     failed = (dry_run or {}).get("failed") if isinstance(dry_run, dict) else None
     if failed:
         tier = policy.raise_tier(tier, "high")
-        risks.append({"level": "high", "message": "The dry run could not do all of it, so the change will end incomplete: " + "; ".join(f"{f.get('pod')}: {f.get('error')}" for f in failed[:10])})
+        risks.append({"level": "high", "message": "The dry run could not do all of it, so the change will end incomplete: " + name_list((f"{f.get('pod')}: {f.get('error')}" for f in failed), separator="; ")})
 
     pending_action = {
         "id": str(uuid.uuid4()),

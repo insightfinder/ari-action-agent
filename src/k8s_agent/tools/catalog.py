@@ -480,7 +480,7 @@ _ALL = [
 
 KINDS: dict[str, Kind] = {k.name: k for k in _ALL}
 # Container is not an API kind: one row per container of every matching Pod, joined with metrics.k8s.io
-# usage (see table.container_rows). It is what "CPU and memory limits and usage of every pod" asks for.
+# usage (see table.container_rows). It is what "CPU and memory limits of every pod" asks for; a Pod row has usage too.
 CONTAINER = "Container"
 
 

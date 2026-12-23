@@ -51,7 +51,6 @@ _ERROR_TTL_SECONDS = 120.0
 # Kubelet metrics are read for the nodes a request is about, or for a sample of these many nodes (one per distinct
 # kubelet version first): a kubelet's metrics are a few hundred KB and a cluster can have hundreds of nodes.
 MAX_NODES_READ = int(os.getenv("K8S_FEATURES_MAX_NODES", "6"))
-_MAX_NODE_NAMES = 10
 _VERSION = re.compile(r"v?(\d+)\.(\d+)")
 _GATE = re.compile(r"[A-Za-z0-9]{1,100}")
 
@@ -336,8 +335,7 @@ def collapse(entries: dict) -> list[dict]:
         key = json.dumps({k: v for k, v in entry.items() if k != "source"}, sort_keys=True)
         group = groups.setdefault(key, {**entry, "source": "static" if entry.get("source") == "static" else "kubelet", "nodes": [], "node_count": 0})
         group["node_count"] += 1
-        if len(group["nodes"]) < _MAX_NODE_NAMES:
-            group["nodes"].append(node)
+        group["nodes"].append(node)
     return list(groups.values())
 
 

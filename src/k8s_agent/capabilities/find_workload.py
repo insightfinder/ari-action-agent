@@ -355,7 +355,7 @@ async def _pvc_resolution(ctx: StepContext, default_ns: str | None) -> dict | No
         return finish(
             {
                 "resolution": None,
-                "candidates": [f"{h['namespace']}/{h['name']} (PersistentVolumeClaim)" for h in hits][:20],
+                "candidates": [f"{h['namespace']}/{h['name']} (PersistentVolumeClaim)" for h in hits],
                 "reasoning": "several PVCs of this name; name the namespace",
             }
         )
@@ -451,7 +451,7 @@ async def _flux_resolution(ctx: StepContext, default_ns: str | None) -> dict | N
             return finish(
                 {
                     "resolution": None,
-                    "candidates": ([f"{h['namespace']}/{h['name']} ({h['kind']})" for h in hits] + [_label(w) for w in workloads])[:20],
+                    "candidates": ([f"{h['namespace']}/{h['name']} ({h['kind']})" for h in hits] + [_label(w) for w in workloads]),
                     "reasoning": "the name is a Flux object's and a workload's; name the kind",
                 }
             )
@@ -470,7 +470,7 @@ async def _flux_resolution(ctx: StepContext, default_ns: str | None) -> dict | N
     return finish(
         {
             "resolution": None,
-            "candidates": [f"{h['namespace']}/{h['name']} ({h['kind']})" for h in hits][:20],
+            "candidates": [f"{h['namespace']}/{h['name']} ({h['kind']})" for h in hits],
             "reasoning": "several Flux objects match; name the kind and the namespace",
         }
     )
@@ -515,10 +515,10 @@ async def run(ctx: StepContext) -> dict:
             return finish(
                 {
                     "resolution": _resolution(there[0]),
-                    "candidates": [_label(h) for h in hits][:20],
+                    "candidates": [_label(h) for h in hits],
                     "reasoning": "several workloads have the name in the request; the background sent with it names this one's namespace",
                     "named_by": "model",
-                    "quote_fits": [_label(h) for h in hits][:20],
+                    "quote_fits": [_label(h) for h in hits],
                     "unique_in_request": False,
                     "namespace_named": False,
                 }
@@ -651,10 +651,10 @@ async def run(ctx: StepContext) -> dict:
     return finish(
         {
             "resolution": resolution,
-            "candidates": candidates[:20],
+            "candidates": candidates,
             "reasoning": "matched by the model among the cluster's workloads" if resolution else "no confident match",
             "named_by": "model",
-            "quote_fits": (fits or [])[:20],
+            "quote_fits": fits or [],
             "unique_in_request": bool(resolution and chosen and fits == [_label(chosen)]),
             "namespace_named": namespace_named,
         }

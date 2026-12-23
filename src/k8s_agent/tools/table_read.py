@@ -13,7 +13,7 @@ import re
 
 from . import discovery, table
 from .client import PodText, api_status, get_client, safe_error
-from .read import KindNotServed, ReadForbidden, _retry
+from .read import MAX_LISTED, KindNotServed, ReadForbidden, _retry
 
 
 _KIND_NAME = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,62}")
@@ -57,15 +57,16 @@ async def _events_scrubbed(kube, listed: dict) -> dict:
         return listed
     at, about = names.index("message"), names.index("object") if "object" in names else None
     source = names.index("source") if "source" in names else None
-    rows = []
-    for row in listed.get("rows") or []:
+
+    async def scrubbed(row):
         cells = list(row.get("cells") or [])
         subject = str(cells[about]) if about is not None and about < len(cells) and cells[about] is not None else ""
         own_words = source is not None and source < len(cells) and str(cells[source] or "").split(",")[0].strip() in ("default-scheduler", "cluster-autoscaler")
         if at < len(cells) and cells[at] and not own_words and (about is None or subject.lower().startswith("pod/")):
             cells[at] = await text.scrub(row.get("namespace"), subject.split("/", 1)[1] if "/" in subject else None, str(cells[at]))
-        rows.append({**row, "cells": cells})
-    return {**listed, "rows": rows}
+        return {**row, "cells": cells}
+
+    return {**listed, "rows": await text.each(scrubbed, listed.get("rows") or [])}
 
 
 async def list_table(plural: str, api_version: str, namespace: str | None = None, label_selector: str | None = None) -> dict:
@@ -76,7 +77,7 @@ async def list_table(plural: str, api_version: str, namespace: str | None = None
     kube = get_client()
     kind = await discovery.resolve(kube, plural, api_version)
     try:
-        listed = await _retry(lambda: kube.list_table(kind, namespace if kind.namespaced else None, label_selector))
+        listed = await _retry(lambda: kube.list_table(kind, namespace if kind.namespaced else None, label_selector, max_items=MAX_LISTED))
     except Exception as exc:  # noqa: BLE001
         status = api_status(exc)
         if status == 403:

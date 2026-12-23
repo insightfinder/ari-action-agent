@@ -343,7 +343,7 @@ def _within_name(text: str, at: int, end: int) -> bool:
 
 
 _TOP_WORDS = (
-    re.compile(r"(?i)(?P<verb>\bkubectl\s+top\b|\btop\s+(?:\d+\s+)?(?:pods?|nodes?|containers?)\b)"),
+    re.compile(r"(?i)(?P<verb>\bkubectl\s+top\b|\btop\s+(?:(?:\d[\d,]*|a\s+(?:dozen|hundred)|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty|thirty|fifty)\s+)?(?:pods?|nodes?|containers?)\b)"),
     # "which nodes are using the most memory": a node's usage is the node's own figure, not a sum of a capped
     # container table.
     re.compile(

@@ -21,8 +21,9 @@ bounded read like the others, which the model and the plan cannot turn into anyt
 
 The model only says which reads the request asks for. Each one goes through `kube_read`, that is through the
 client's sanitized verbs: a Secret's values are masked ("[MASKED len<16 hmac=...]"), credentials elsewhere
-are scrubbed, logs and other free text are fenced as untrusted, and every answer is bounded. Nothing here needs
-an approval because nothing here can change the cluster or run anything in it; exec, attach and proxy are not
+are scrubbed, and logs and other free text are fenced as untrusted. Every answer is whole: a list ends early or a log is
+its last lines only when the request states a number, or past what the worker can hold (`kube_read.MAX_RESULT_CHARS`) or
+one result can carry (`tools/carry.py`), and then the answer says so. Nothing here needs an approval because nothing here can change the cluster or run anything in it; exec, attach and proxy are not
 reads and are proposed through `propose_change`.
 """
 
@@ -35,19 +36,20 @@ from common.capabilities_base import StepContext
 from common.llm_json import extract
 
 from ..stepkit import finish, options, refusal, request_only, request_text, scrubbed_errors
-from ..tools import policy
+from ..tools import policy, table_filters
 from ..tools.client import clean_value, safe_error
 from .find_workload import _NOT_A_NAMESPACE, _stated_namespaces
 from .query_resources import _ALL_NAMESPACES
-from ..tools.kube_read import fit
+from ..tools.kube_read import MAX_RESULT_CHARS, fit, fit_together
 
 _SENTINEL = "READS_JSON:"
-MAX_READS = 5
-# All reads of one request together, as JSON characters (each read is bounded by kube_read as well): the
-# result is an A2A artifact, a Temporal payload and part of the response step's prompt.
-_TOTAL_CHARS = 90_000
+MAX_READS = 20
+# What a read takes only from the request: a number the model made up would cut the answer.
+_STATED = ("limit", "tailLines", "headLines", "maxEvents")
+# How a request states how far back a log goes; without one, a `sinceSeconds` is the model's own.
+_SINCE_STATED = re.compile(r"(?i)\d\s*(?:s|m|h|d)\b|\b(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|today|yesterday|since|recent(?:ly)?|just now)\b")
 _KEYS = ("verb", "kind", "apiVersion", "namespace", "name", "subresource", "labelSelector", "fieldSelector", "limit", "container",
-         "previous", "tailLines", "sinceSeconds", "timestamps", "timeoutSeconds", "maxEvents", "resourceVersion", "path", "query", "gate",
+         "previous", "tailLines", "headLines", "sinceSeconds", "timestamps", "timeoutSeconds", "maxEvents", "resourceVersion", "path", "query", "gate",
          "for", "field", "operation", "sortBy", "containers", "revision", "resourceVerb", "group",
          # Kept so that a can-i about someone else is refused by kube_read, not answered for the agent itself.
          "as", "asGroups", "asUid", "user", "groups", "uid", "impersonate")
@@ -82,7 +84,7 @@ async def _features(ctx: StepContext, request: dict, limit: int) -> dict:
 
 def _top_read(prompt: str, default_ns: str | None) -> dict:
     """The `top` read a top request asks for, from its words: nodes or pods, the namespace it names, the sort, how many."""
-    text = prompt.lower()
+    text = table_filters.numbers_in_digits(prompt)
     nodes = bool(re.search(r"\btop\s+(?:\d+\s+)?nodes?\b|\bkubectl\s+top\s+nodes?\b", text))
     stated = sorted(_stated_namespaces(prompt))
     sort = "memory" if re.search(r"\b(?:memory|mem|ram)\b", text) else ("cpu" if re.search(r"\bcpu\b", text) else None)
@@ -91,13 +93,33 @@ def _top_read(prompt: str, default_ns: str | None) -> dict:
         read["namespace"] = stated[0] if len(stated) == 1 else default_ns
         if re.search(r"\bcontainers?\b", text):
             read["containers"] = True
-    count = re.search(r"\btop\s+(\d{1,4})\b|(?<![\w.-])(?<!than )(?<!with )(?<!over )(\d{1,4})\s+(?:[a-z]+\s+){0,2}(?:pods?|nodes?|containers?)\b", text)
+    count = re.search(r"\btop\s+(\d{1,6})\b|(?<![\w.-])(?<!than )(?<!with )(?<!over )(\d{1,6})\s+(?:[a-z]+\s+){0,2}(?:pods?|nodes?|containers?)\b", text)
     if count and int(count.group(1) or count.group(2)):
         read["limit"] = int(count.group(1) or count.group(2))
         sort = sort or "cpu"  # the first N of an unsorted list are not the top N
     if sort:
         read["sortBy"] = sort
     return read
+
+
+# The count each read takes: its field, and what the request counts (None: the kind the read lists).
+_COUNTED = {
+    "list": ("limit", None), "watch": ("maxEvents", "events"), "describe": ("maxEvents", "events"), "logs": ("tailLines", "lines"),
+    "rollout-history": ("limit", "revisions"), "api-resources": ("limit", "kinds"),
+}
+
+
+def _with_stated_count(read: dict, prompt: str) -> dict:
+    """The read with the count the request states for it, when the model left it out ("the yaml of 3 configmaps")."""
+    field, counted = _COUNTED.get(_verb(read), (None, None))
+    if field is None or any(read.get(f) is not None for f in _STATED):
+        return read
+    if field == "tailLines":
+        first = table_filters.stated_count(prompt, "lines", r"\bfirst\s+")
+        if first:
+            return {**read, "headLines": first}
+    count = table_filters.stated_count(prompt, counted or str(read.get("kind") or ""))
+    return {**read, field: count} if count else read
 
 
 _TOP_PLACE = re.compile(r"(?<![\w-])(?:in|within|from|of|for)\s+(?:the\s+)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?![\w-]|\.\w)")
@@ -165,23 +187,23 @@ async def run(ctx: StepContext) -> dict:
         f"Which reads answer it (at most {MAX_READS})? End your response with a line reading exactly '{_SENTINEL}' "
         'followed by ONLY a JSON object: {"reads": [<read>, ...]}. A read is one of\n'
         '- {"verb": "get", "kind": "<kind, plural or short name>", "apiVersion": "<only when needed>", "namespace": "<null for a cluster-scoped kind>", "name": "<name>"}\n'
-        '- {"verb": "list", "kind": ..., "namespace": "<null for all namespaces>", "labelSelector": "<optional>", "fieldSelector": "<optional>", "limit": <max items, default 50, at most 200>}\n'
-        '- {"verb": "logs", "namespace": ..., "name": "<pod>", "container": "<optional>", "previous": true|false, "tailLines": <n>, "sinceSeconds": <n>}\n'
-        '- {"verb": "watch", "kind": ..., "namespace": ..., "name": "<optional>", "timeoutSeconds": <at most 60>, "maxEvents": <n>} '
+        '- {"verb": "list", "kind": ..., "namespace": "<null for all namespaces>", "labelSelector": "<optional>", "fieldSelector": "<optional>", "limit": <only a number the request states>}\n'
+        '- {"verb": "logs", "namespace": ..., "name": "<pod>", "container": "<optional>", "previous": true|false, "tailLines": <the last lines, only a number the request states>, "headLines": <the first lines, only a number the request states>, "sinceSeconds": <only a time the request states>} (the whole log otherwise)\n'
+        '- {"verb": "watch", "kind": ..., "namespace": ..., "name": "<optional>", "timeoutSeconds": <at most 60>, "maxEvents": <only a number the request states>} '
         '(what changes from now on; a named object starts with its current state)\n'
         '- {"verb": "raw", "path": "/version" | "/healthz" | "/readyz" | "/livez" | "/metrics[/...]" | "/openapi/v3[/...]" | "/api" | "/apis" | '
-        '"/.well-known/openid-configuration" | "/openid/v1/jwks"} (objects are read with get or list; control-plane logs, /debug and '
+        '"/.well-known/openid-configuration" | "/openid/v1/jwks", "limit": <first lines of a text answer, only a number the request states>} (objects are read with get or list; control-plane logs, /debug and '
         'other paths are not read here: they are proposed as a change)\n'
-        '- {"verb": "api-resources"} for the kinds the API server serves.\n'
-        '- {"verb": "describe", "kind": ..., "namespace": ..., "name": ...} for an object with its events, owners and (a pod) container states.\n'
+        '- {"verb": "api-resources", "limit": <only a number the request states>} for the kinds the API server serves.\n'
+        '- {"verb": "describe", "kind": ..., "namespace": ..., "name": ..., "maxEvents": <only a number of events the request states>} for an object with its events, owners and (a pod) container states.\n'
         '- {"verb": "explain", "kind": ..., "field": "<optional dotted path, as spec.template.spec.containers.resources>"} for a schema.\n'
         '- {"verb": "wait", "kind": ..., "namespace": ..., "name": "<or labelSelector>", "for": "condition=Ready" | "condition=Available=False" | '
         '"jsonpath={.status.phase}=Running" | "delete" | "create" | "rollout", "timeoutSeconds": <at most 300>} '
         '({"verb": "rollout-status", ...} waits for a rollout).\n'
         '- {"verb": "diff", "operation": {"verb": "create" | "update" | "patch" | "apply", "kind", "namespace", "name", "body", "patch_type": "merge" | "strategic" | "json" | "apply"}} '
         'for what a change would do (a dry run; nothing is changed).\n'
-        '- {"verb": "top", "kind": "pods" | "nodes", "namespace": ..., "sortBy": "cpu" | "memory", "containers": true|false} for CPU and memory use.\n'
-        '- {"verb": "rollout-history", "kind": "Deployment" | "StatefulSet" | "DaemonSet", "namespace": ..., "name": ..., "revision": <optional>}\n'
+        '- {"verb": "top", "kind": "pods" | "nodes", "namespace": ..., "sortBy": "cpu" | "memory", "containers": true|false, "limit": <only a number the request states>} for CPU and memory use.\n'
+        '- {"verb": "rollout-history", "kind": "Deployment" | "StatefulSet" | "DaemonSet", "namespace": ..., "name": ..., "revision": <optional>, "limit": <only a number of revisions the request states>}\n'
         '- {"verb": "can-i", "resourceVerb": "<get, create, delete, ...>", "kind": "<kind or *>", "namespace": ..., "name": "<optional>", '
         '"subresource": "<optional>"} or {"verb": "can-i", "resourceVerb": "get", "path": "/healthz"}: what the agent itself may do; '
         '{"verb": "can-i-list", "namespace": ...} lists it; {"verb": "whoami"} is the agent\'s identity.\n'
@@ -196,25 +218,35 @@ async def run(ctx: StepContext) -> dict:
         parsed = {}
     gaps: list[str] = []
     wanted = parsed.get("reads") if isinstance(parsed, dict) else None
-    wanted = [r for r in wanted if isinstance(r, dict)][:MAX_READS] if isinstance(wanted, list) else []
+    wanted = [r for r in wanted if isinstance(r, dict)] if isinstance(wanted, list) else []
     if policy.asks_top(ctx.prompt) and not any(str(r.get("verb") or "").strip().lower() == "top" for r in wanted):
         # kubectl's top is the metrics read, whatever the model chose instead (a list of the pods, for one).
         wanted = [_top_read(ctx.prompt, default_ns)]
         gaps += await _top_place(ctx, wanted[0])
+    elif policy.asks_top(ctx.prompt) and len(wanted) == 1 and wanted[0].get("limit") is None:
+        # "top 5 pods": the number is in the request, whether or not the model passed it on.
+        stated = _top_read(ctx.prompt, default_ns)
+        if stated.get("limit"):
+            wanted = [{**wanted[0], "limit": stated["limit"], "sortBy": wanted[0].get("sortBy") or stated["sortBy"]}]
+    if len(wanted) == 1:
+        wanted = [_with_stated_count(wanted[0], ctx.prompt)]
     if policy.asks_rollout_status(ctx.prompt) and not any(_is_rollout_status(r) for r in wanted):
         # kubectl's rollout status, whatever the model chose instead (a get or a describe of the Deployment).
         rollout = _rollout_status_read(wanted, resolved)
         if rollout:
-            wanted = [rollout, *wanted][:MAX_READS]
+            wanted = [rollout, *wanted]
     if not wanted:
         return refusal(
             "The request does not name something to read from the cluster. Nothing was read. Ask again naming the "
             "kind and, for one object, its name and namespace (for example 'show configmap app-config in namespace shop')."
         )
+    if len(wanted) > MAX_READS:
+        gaps.append(f"the request takes {len(wanted)} reads, more than one answer makes ({MAX_READS}): the last {len(wanted) - MAX_READS} were not made")
+        wanted = wanted[:MAX_READS]
     reads = []
     started = time.monotonic()
     budget = (ctx.step_deadline_seconds or _DEFAULT_STEP_SECONDS) - _STEP_MARGIN_SECONDS
-    limit = _TOTAL_CHARS // len(wanted)
+    limit = MAX_RESULT_CHARS // len(wanted)
 
     async def one(request: dict) -> tuple:
         verb = str(request.get("verb") or "").strip().lower().replace("_", "-").replace(" ", "-")
@@ -223,17 +255,23 @@ async def run(ctx: StepContext) -> dict:
             # impersonation field under any spelling) instead of answering for the agent itself.
             request = {k: v for k, v in request.items() if isinstance(k, str) and v is not None}
         else:
-            request = {k: request[k] for k in _KEYS if request.get(k) is not None}
+            request = {k: request[k] for k in _KEYS if request.get(k) is not None and (k not in _STATED or table_filters.number_stated(request[k], ctx.prompt))}
+            if not _SINCE_STATED.search(ctx.prompt):
+                request.pop("sinceSeconds", None)
         if str(request.get("verb") or "").strip().lower().replace("_", "-") in ("wait", "rollout-status"):
             # A wait cannot outlast the step: what is left of it (less a margin for the rest) caps its own limit.
             left = max(1, int(budget - (time.monotonic() - started)))
             asked = request.get("timeoutSeconds")
             request["timeoutSeconds"] = min(asked, left) if isinstance(asked, int) and not isinstance(asked, bool) and asked > 0 else min(30, left)
-        result = await _features(ctx, request, limit) if request.get("verb") == "features" else fit(await ctx.tool("kube_read")(request), limit)
+        result = await _features(ctx, request, limit) if request.get("verb") == "features" else await ctx.tool("kube_read")(request, limit)
         return request, result
 
     # The reads are independent: they run at once (a wait among them is bounded by what is left of the step).
-    for request, result in await asyncio.gather(*(one(r) for r in wanted)):
+    answers = await asyncio.gather(*(one(r) for r in wanted))
+    results, cut = fit_together([result for _, result in answers])
+    if cut:
+        gaps.append("the answer is larger than one result can carry: what is marked truncated is not whole. Ask for less at a time")
+    for (request, _), result in zip(answers, results):
         shown = clean_value({k: v for k, v in request.items() if k != "operation"})
         if "operation" in request:
             # A diff's operation is echoed as a proposal displays it (a Secret's values as [SET ...]), never as written.

@@ -34,7 +34,7 @@ _KEPT_ANNOTATION_PREFIXES = (
     "autoscaling.keda.sh/paused",
     "deployment.kubernetes.io/revision",
 )
-_MESSAGE_CHARS = 600
+_MESSAGE_CHARS = 4096
 
 
 def _meta(raw: dict) -> dict:
