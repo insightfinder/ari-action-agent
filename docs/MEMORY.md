@@ -9263,6 +9263,7 @@ Asked for by the mcp-service side, which picks the columns a user sees and needs
 - `common/orchestration/payload_codec.py` (every agent kind): a payload over 256 KB is masked, then compressed with xz.
   Temporal refuses payloads over 2 MB and a run's last payload holds the table twice: 5,000 pods did not fit before. Such
   a payload is not readable in Temporal's UI. The API and the worker must both have this version before one is sent.
+  A payload unpacks to at most 128 MB, so a small crafted one cannot use up the process's memory.
 - `query_resources`: every Pod listing also reads PodMetrics, beside the pod list. Metrics that cannot be read are a gap
   only when there are rows. The query prompt keeps a request for pods with their usage on kind `Pod`; `Container` is for a
   request per container and for the configured requests or limits, which a Pod row does not have.

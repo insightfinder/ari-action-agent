@@ -63,12 +63,25 @@ _ENCRYPTED_PREFIX = "enc:v1:"
 _NONCE_SIZE = 12  # standard for AES-GCM
 _COMPRESSED_ENCODING = b"binary/xz"
 COMPRESS_FROM_BYTES = 256 * 1024
+# What a compressed payload may unpack to. A few KB can be made to unpack to gigabytes, which would end the process; the
+# largest result (8,000,000 characters, held twice) stays below this.
+MAX_UNPACKED_BYTES = 128 * 1024 * 1024
 # The fast preset, with a window wide enough that a result held twice in one payload costs little more than once.
 _FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 1, "dict_size": 32 * 1024 * 1024}]
 
 
 def compress(data: bytes) -> bytes:
     return lzma.compress(data, filters=_FILTERS)
+
+
+def decompress(data: bytes) -> bytes:
+    unpacker = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+    out = unpacker.decompress(data, max_length=MAX_UNPACKED_BYTES + 1)
+    if len(out) > MAX_UNPACKED_BYTES:
+        raise ValueError(f"a compressed payload unpacks to more than {MAX_UNPACKED_BYTES} bytes")
+    if not unpacker.eof:
+        raise ValueError("a compressed payload is incomplete")
+    return out
 
 
 class EncryptionCodec(PayloadCodec):
@@ -87,15 +100,18 @@ class EncryptionCodec(PayloadCodec):
     async def _pack(payload: Payload) -> Payload:
         if len(payload.data) <= COMPRESS_FROM_BYTES:
             return payload
+        whole = payload.SerializeToString()
+        if len(whole) > MAX_UNPACKED_BYTES:
+            raise ValueError(f"a payload of {len(whole)} bytes is larger than the {MAX_UNPACKED_BYTES} that can be read back")
         # In a thread: a worker's heartbeats and an API's other requests run on this event loop.
-        data = await asyncio.to_thread(compress, payload.SerializeToString())
+        data = await asyncio.to_thread(compress, whole)
         return Payload(metadata={"encoding": _COMPRESSED_ENCODING}, data=data)
 
     @staticmethod
     async def _unpack(payload: Payload) -> Payload:
         if payload.metadata.get("encoding") != _COMPRESSED_ENCODING:
             return payload
-        return Payload.FromString(await asyncio.to_thread(lzma.decompress, payload.data))
+        return Payload.FromString(await asyncio.to_thread(decompress, payload.data))
 
     def _transform(self, payload: Payload, value_fn) -> Payload:
         if payload.metadata.get("encoding") != _JSON_ENCODING:
