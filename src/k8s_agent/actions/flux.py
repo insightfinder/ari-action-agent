@@ -34,7 +34,7 @@ import asyncio
 import time
 from datetime import datetime, timezone
 
-from ..stepkit import cluster_message, refusal
+from ..stepkit import cluster_message, name_list, refusal
 from ..tools import discovery, operations, policy, rollout
 from ..tools import flux as fluxtools
 from ..tools.client import safe_error
@@ -134,12 +134,12 @@ def _source_risks(users: list[dict], read_all: bool) -> tuple[str, bool, list[di
     if not users:
         return "low", True, []
     tier, reversible = "medium", True
-    listed = ", ".join(_ref(u) for u in users[:10]) + (f" and {len(users) - 10} more" if len(users) > 10 else "")
+    listed = name_list([_ref(u) for u in users])
     risks = [{"level": "medium", "message": f"A new revision it brings is applied at once by what uses it, unseen at approval: {listed}."}]
     pruning = [_ref(u) for u in users if u.get("prune")]
     if pruning:
         tier, reversible = "high", False
-        risks.append({"level": "high", "message": f"spec.prune is on for {', '.join(pruning[:10])}: objects that revision removes are deleted from the cluster."})
+        risks.append({"level": "high", "message": f"spec.prune is on for {name_list(pruning)}: objects that revision removes are deleted from the cluster."})
     for user in users:
         own, why = _self_entries(user)
         if own:

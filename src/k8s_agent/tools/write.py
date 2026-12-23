@@ -127,6 +127,7 @@ async def dry_run_operations(requested: list) -> dict:
         raise operations.OperationRejected(operations.MAX_OPERATIONS, f"one proposal holds at most {operations.MAX_OPERATIONS} operations")
     me = operations.self_identity()
     exact, shown, runs, states, targets, risks = [], [], [], [], [], []
+    short: dict = {}  # each dry run's diff with its longest parts left out, for a proposal too large to hold it whole
     tier, reversible, touches, secrets = "medium", True, False, False
     for i, raw in enumerate(requested):
         op = await operations.normalize(kube, raw, i, exact)
@@ -186,9 +187,10 @@ async def dry_run_operations(requested: list) -> dict:
         else:
             run.update(status="ok", result=operations.summarize(op, answer))
             if op["verb"] in ("create", "update", "patch") and not op.get("subresource") and isinstance(answer, dict):
-                run["diff"] = operations.settle_diff(operations.diff(before, answer), op)
+                run["diff"] = operations.settle_diff(operations.diff(before, answer, limit=None, chars=None), op)
+                short[i] = operations.settle_diff(operations.diff(before, answer), op)
         if op["verb"] == "deletecollection":
-            run.update(matched=state["matched"][:200], count=state["count"], incomplete=state["incomplete"])
+            run.update(matched=state["matched"], count=state["count"], incomplete=state["incomplete"])
         facts = operations.risk(op)
         copied = operations.ref_facts(op, me)
         if copied["exposes"]:
@@ -221,8 +223,16 @@ async def dry_run_operations(requested: list) -> dict:
     # step's prompt, so it has a size; past it the proposal is refused, never cut.
     # Counted with the operations: what rides beside them in the proposal and grows with them (each dry run's diff,
     # each target's state with the objects a selector matches, the risks).
-    sizes = [operations.shown_size(entry) + operations.shown_size(run) + operations.shown_size(state) for entry, run, state in zip(shown, runs, states)]
-    total = sum(sizes) + operations.shown_size(risks) + operations.shown_size(targets)
+    def measured() -> tuple:
+        each = [operations.shown_size(entry) + operations.shown_size(run) + operations.shown_size(state) for entry, run, state in zip(shown, runs, states)]
+        return each, sum(each) + operations.shown_size(risks) + operations.shown_size(targets)
+
+    sizes, total = measured()
+    if total > operations.MAX_SHOWN_CHARS and short:
+        # The diffs repeat what the operations show whole: they are shortened (and say so) before a proposal is refused.
+        for i, diff in short.items():
+            runs[i]["diff"] = diff
+        sizes, total = measured()
     if total > operations.MAX_SHOWN_CHARS:
         raise operations.OperationRejected(sizes.index(max(sizes)), operations.too_large_to_show(total, max(sizes)))
     notes = []

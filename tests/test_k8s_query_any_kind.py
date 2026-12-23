@@ -7,6 +7,7 @@ This capability only reads: no test here records a write, and none of the change
 reversibility, touches_secrets, touches_agent_itself) belong to it; the last test pins that they are absent.
 """
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -24,6 +25,7 @@ import test_k8s_capabilities as base  # noqa: E402
 import yaml  # noqa: E402
 from test_k8s_capabilities import ScriptedLLM, _ctx  # noqa: E402
 
+from common.orchestration.payload_codec import compress  # noqa: E402
 from k8s_agent.capabilities import query_resources  # noqa: E402
 from k8s_agent.tools import table  # noqa: E402
 
@@ -323,14 +325,15 @@ async def test_text_the_cluster_wrote_is_bounded_and_headers_become_safe_names(c
     assert json.loads(t["rows"][0][t["columns"].index("colour")]) == {"nested": "object"}
 
 
-async def test_a_big_table_is_cut_to_a_size_a_prompt_and_an_artifact_can_carry(crds):
-    crds.objects["Widget"] = [_widget(f"bulk-{i}", size=i, label="x" * 400) for i in range(200)]
+async def test_only_a_table_larger_than_a_result_can_carry_is_cut(crds, monkeypatch):
+    monkeypatch.setattr(table, "MAX_PACKED_BYTES", 20_000)
+    crds.objects["Widget"] = [_widget(f"bulk-{i}", size=i, label=hashlib.sha256(str(i).encode()).hexdigest() * 6) for i in range(400)]
     crds.table_columns["Widget"] = [("Name", "string", "name")] + [(f"Col {i}", "string", "spec.label") for i in range(20)]
     result = await _run("list all widgets", {"kind": "Widget"})
     t = result["table"]
-    assert t["matched"] == 200 and 1 <= t["returned"] < 200 and t["truncated"] is True
-    assert len(json.dumps(t["rows"])) <= table.MAX_RESULT_CHARS + 2000
-    assert any("rows were cut at" in n for n in t["notes"])
+    assert t["matched"] == 400 and 1 < t["returned"] < 400 and t["returned"] == len(t["rows"]) and t["truncated"] is True
+    assert len(compress(json.dumps(t["rows"]).encode() * 2)) <= table.MAX_PACKED_BYTES
+    assert any("larger than one result can carry" in n for n in t["notes"])
 
 
 async def test_text_discovery_returns_is_bounded_before_it_reaches_the_result(crds):
@@ -405,10 +408,10 @@ async def test_without_a_table_a_credential_in_a_field_is_masked(crds):
 # ---------------------------------------------------------------- caps: rows, columns, what one listing reads
 
 
-async def test_rows_are_capped_and_the_count_says_so(crds):
+async def test_every_row_is_returned(crds):
     crds.objects["Widget"] = [_widget(f"bulk-{i}", size=i) for i in range(250)]
     t = (await _run("list all widgets", {"kind": "Widget"}))["table"]
-    assert t["matched"] == 250 and t["returned"] == table.MAX_ROWS and t["truncated"] is True
+    assert t["matched"] == 250 and t["returned"] == 250 and t["truncated"] is False and t["query"]["limit"] is None
 
 
 async def test_a_limit_the_request_states_is_applied(crds):

@@ -11,6 +11,7 @@ endpoints someone kept by hand). The check after the write reads the Service's E
 
 import re
 
+from ..stepkit import name_list
 from ..tools import policy
 from . import planned
 from .planned import PlannedAction, Refuse, meta, selects
@@ -65,9 +66,9 @@ class SetSelector(PlannedAction):
         if not after:
             risks.append({"level": "high", "message": f"No pod in namespace {where['namespace']} matches the new selector: Service {where['name']} has no endpoints and its traffic fails."})
         elif before and not set(before) & set(after):
-            risks.append({"level": "high", "message": f"The new selector matches none of the pods the Service sends traffic to now: all of its traffic moves to {', '.join(after[:10])}."})
+            risks.append({"level": "high", "message": f"The new selector matches none of the pods the Service sends traffic to now: all of its traffic moves to {name_list(after)}."})
         else:
-            risks.append({"level": "medium", "message": f"The Service's traffic goes to the pods the new selector matches: {', '.join(after[:10])}."})
+            risks.append({"level": "medium", "message": f"The Service's traffic goes to the pods the new selector matches: {name_list(after)}."})
         if not old:
             risks.append({"level": "high", "message": f"Service {where['name']} has no selector now (its endpoints are kept by hand or by another controller); with one, the endpoints controller manages them."})
         body = {"spec": {"selector": {**{k: None for k in old if k not in new}, **new}}}
@@ -75,8 +76,8 @@ class SetSelector(PlannedAction):
         return {
             "operations": [planned.operation(where, "patch", body, "merge")],
             "action_name": f"set selector of Service {where['namespace']}/{where['name']} to {selector_text}",
-            "before": {"selector": old, "pods": before[:50]},
-            "after": {"selector": new, "pods": after[:50]},
+            "before": {"selector": old, "pods": before},
+            "after": {"selector": new, "pods": after},
             "risks": risks,
             "risk_tier": "medium",
             "target": {"kind": "Service", "namespace": where["namespace"], "name": where["name"]},

@@ -592,10 +592,11 @@ CronJob, a NotReady or cordoned node.
 | `scope` | `{type, namespace, deployment}`; `type` is `deployment`, `workload` (adds `kind`, `name`), `node` (adds `kind: "Node"`, `name`), `namespace`, `cluster`, or `unresolved` (adds `candidates`; nothing was checked, `findings` is empty and `gaps` says why). |
 | `as_of` | When the report was made (ISO 8601). |
 | `summary` | `deployments`, `deployments_degraded`, `workloads`, `workloads_degraded` (StatefulSets and DaemonSets), `pods`, `pods_unhealthy`, `findings`, `warning_events`, `settled_events` (counts). Info findings count in neither `pods_unhealthy` nor `deployments_degraded`. |
-| `findings` | Up to 40 (30 for the whole cluster), most severe first; `findings_omitted` is how many more there were. |
-| `pods` | One row per pod of the scope, healthy ones included, unhealthy first, then by namespace and name: `{namespace, name, phase, ready ("<ready containers>/<containers>", native sidecars counted), restarts (summed over containers, and init containers while they run), node}`, plus `deleting: true` for a pod being deleted and `usage` (`{<container>: {cpu, memory}}`) when metrics-server reports it. Up to 50 (30 for the whole cluster); `pods_omitted` is how many more there were. |
-| `warning_events` | Up to 15 groups of Warning events of the last 60 minutes that are still current, most frequent first. |
-| `settled_events` | Up to 10 groups that the cluster shows are over. |
+| `limits` | The quantities the request stated, any of `findings`, `pods`, `events`, `log_lines`; `{}` when it stated none. `summary` counts everything either way. |
+| `findings` | All of them, most severe first, or the first `limits.findings`. `findings_omitted` counts the rest; without a limit it is 0, except in a report too large for one result (see Limits below). |
+| `pods` | One row per pod of the scope, healthy ones included, unhealthy first, then by namespace and name: `{namespace, name, phase, ready ("<ready containers>/<containers>", native sidecars counted), restarts (summed over containers, and init containers while they run), node}`, plus `deleting: true` for a pod being deleted and `usage` (`{<container>: {cpu, memory}}`) when metrics-server reports it. Every pod has a row; `pods_omitted` is 0, except in a report too large for one result (see Limits below). |
+| `warning_events` | Every group of Warning events of the last 60 minutes that is still current, most frequent first. |
+| `settled_events` | Every group that the cluster shows is over. |
 | `container_resources` | `{"<namespace>/<deployment>": [{container, requests, limits}]}` for each flagged Deployment: the values a follow-up change is stated against. |
 | `gaps` | What could not be checked (a gap is never "healthy"). |
 
@@ -622,8 +623,8 @@ wrote it), and when they apply:
   eligible node. `request` is the exact request that would get it proposed (Deployment pods only). No `to` when the
   container has no memory limit or no node can give more. `pattern`: `early` (killed within an hour of starting),
   `long_run` (after an hour or more; more like a leak or growth with load), `unknown`.
-- `previous_log_tail`: the previous container's log tail, fenced, for crash-looping or probe-killed containers (at most 5
-  per report; `options.include_logs: false` turns it off). Scrubbed of the pod's Secret values, or the withheld text of
+- `previous_log_tail`: the previous container's log tail (its last 2,000 lines, at most 64,000 characters; a `logs` read
+  with `previous` returns the whole log), fenced, for every crash-looping or probe-killed container (`options.include_logs: false` turns it off). Scrubbed of the pod's Secret values, or the withheld text of
   [section 8.2](#82-what-is-scrubbed) in its place.
 - `scheduling` (Pending pods): parsed scheduler counts (as for events, below) plus `cause` (`scaling_up`,
   `autoscaler_cannot_help`, `node_provisioning_failed`, `failed_scheduling`) and `autoscaler` (Cluster Autoscaler's event
@@ -644,7 +645,11 @@ and, in `settled_events` only, `settled`: why it is over (the pod no longer exis
 the pod's containers started on a pod now running and ready; the node it names no longer exists).
 
 Limits: events are read for the last 60 minutes (Kubernetes expires them after about an hour, so none recorded is not
-"healthy"); more pods than one listing reads (5,000) is a gap.
+"healthy"). A report lists everything it found. It leaves something out only when a kind has more than 20,000 objects, when the
+previous logs take longer than 120 s or more than 4,000,000 characters to read, or when the report is larger than one result
+can carry (about 1.5 MB after compression, both copies of it counted). Then `gaps` says what is left out, and `findings_omitted` and
+`pods_omitted` count it: log tails are shortened first, then the rows at the end of `pods`, `settled_events`,
+`warning_events` and `findings`. More than 20,000 pods is a gap too.
 
 ### 4.4 query_resources: tables
 
@@ -661,6 +666,21 @@ Any kind the API server serves can be listed. Named as the request names it: a k
 container of every pod not Succeeded or Failed, with CPU/memory request, limit, usage, and usage as % of request and
 limit.
 
+**Usage on a Pod row.** A `Pod` table has six usage columns, named and typed as the `Container` table's: `cpu_usage` and
+`memory_usage` are the sum over the pod's containers; `cpu_usage_pct_of_request`, `cpu_usage_pct_of_limit`,
+`memory_usage_pct_of_request` and `memory_usage_pct_of_limit` are the **highest** value among its containers (a container
+is killed at its own memory limit, so 950Mi of 1Gi beside a sidecar at 10Mi of 1Gi reads 92.8, not 46.9). Such a
+percentage is therefore not `memory_usage` divided by anything on the row. The containers counted are those of the
+`Container` table (init containers and native sidecars are not). `null`: no container has a value (no metric, or no
+request or limit set), or the pod is Succeeded or Failed; the row stays. When metrics cannot be read all six are `null`
+and `gaps` has a line starting "usage columns are empty:". The configured requests and limits are on `Container` only.
+
+**Default order.** When the request states no order, `Pod` and `Container` tables are sorted by `restarts`, then
+`memory_usage_pct_of_limit`, `cpu_usage_pct_of_limit`, `memory_usage_pct_of_request`, `cpu_usage_pct_of_request`, all
+descending, `null` last. It is applied before any cut, also to a limit the request states ("list 10 pods" gives
+the 10 with the most restarts), and `query.sort` shows it like a stated sort. A stated order replaces it whole. `Event`
+tables are sorted by `last_seen`, newest first. Other kinds have no default order (`query.sort` is empty).
+
 **`query_result`** (data only; how to render it is the caller's choice; no `id`):
 
 | Field | Meaning |
@@ -668,13 +688,13 @@ limit.
 | `schema` | `"k8s.query_result/v1"`; changes only with an incompatible change. |
 | `kind`, `api_version` | The kind listed and its apiVersion (`null` for `Container`). |
 | `source` | `catalog` (the agent's own columns for a common kind), `server_table` (the columns the API server prints for the kind, as `kubectl get -o wide`, a custom resource's `additionalPrinterColumns` included), or `fields` (the server prints no table: name, namespace, age and the object's top-level scalar fields, `spec.<key>` and `status.<key>`). |
-| `query` | As applied: `namespace`, `all_namespaces`, `label_selector`, `filters: [{column, op, value, value_is_column?}]`, `sort: [{column, desc}]`, `limit`. `op` is one of `=`, `!=`, `>`, `>=`, `<`, `<=`, `contains`, `not_contains`. `value` is as applied: `1GB` becomes `1G`, a duration on a time column becomes the moment it means (said in `notes`), `null` means not set; `value_is_column: true` compares with another column of the same row (`ready` `<` `replicas`). |
+| `query` | As applied: `namespace`, `all_namespaces`, `label_selector`, `filters: [{column, op, value, value_is_column?}]`, `sort: [{column, desc}]`, `limit` (`null` when the request states none). `op` is one of `=`, `!=`, `>`, `>=`, `<`, `<=`, `contains`, `not_contains`. `value` is as applied: `1GB` becomes `1G`, a duration on a time column becomes the moment it means (said in `notes`), `null` means not set; `value_is_column: true` compares with another column of the same row (`ready` `<` `replicas`). |
 | `ignored` | A list of strings. Parts of the model's query that were not applied, each with why. A namespace, label selector, filter value or limit is applied only when the request states it in its own words; `options.namespace` is applied as the caller's default, with a note, except when the request asks for every namespace ("all namespaces", `-A`, `--all-namespaces`, "every namespace", "across the cluster", "cluster-wide"): then `all_namespaces` is true and `notes` says the default was not applied. Null, true/false, 0 and another column's name need not be stated. A filter that cannot be compared with its column is listed here with the reason, never applied as matching nothing. A column that does not exist is listed here with the real column names. |
 | `columns` | Column names, once. `namespace` (namespaced kinds), `name`, the server's columns by header (lower case, other characters as `_`, at most 60 characters, at most 40 columns), `created_at`. |
 | `column_types` | One type per column, same order (table below). |
-| `rows` | Lists in column order; `null` for a missing value, never NaN. A cell is at most 500 characters. |
-| `matched`, `returned`, `truncated` | Rows that matched, rows returned (at most 200), whether rows were cut. |
-| `gaps` | A list of strings. A kind the agent may not list (403), the cluster serves in no version (404; a common kind served only in another version is listed as `server_table`, with a note), metrics unavailable, or more objects than one listing reads (5,000; then `matched` counts only those read). Never an empty table in place of an error. |
+| `rows` | Lists in column order; `null` for a missing value, never NaN. A cell is at most 4,096 characters. |
+| `matched`, `returned`, `truncated` | Rows that matched, rows returned, whether rows were cut. Every matching row is returned unless the request states a limit; there is no fixed cap, so expect thousands of rows on a large cluster. The one other cut is a table too large for one result (past roughly 20,000 pods): `truncated` is true and `notes` says "the table is larger than one result can carry". |
+| `gaps` | A list of strings. A kind the agent may not list (403), the cluster serves in no version (404; a common kind served only in another version is listed as `server_table`, with a note), metrics unavailable, or more objects than one listing reads (20,000; then `truncated` is true and `matched` counts only those read). Never an empty table in place of an error. |
 | `notes` | Plain notes (for example "nothing of this kind matched in namespace shop"). |
 
 Filters, sort and columns name a column as `kubectl get` headers it (`Nominated Node` or `nominated_node`; `spec.size`
@@ -717,7 +737,7 @@ Ask: "show the yaml of deployment checkout in namespace shop", "show secret db-c
 container app, previous run", "describe pod web-1 in shop", "explain spec.replicas of a Deployment", "wait until the
 rollout of checkout finishes", "what would this patch change", "top pods in shop by memory", "rollout history of
 checkout", "are you allowed to delete pods in shop", "does this cluster support in-place pod resize". Read-only, no approval. A
-request names at most 5 reads. A request for kubectl's top ("top pods ...", "top 5 nodes ...", "kubectl top ...", "which nodes are using the most
+request makes at most 20 reads; when it takes more, `gaps` says how many were not made. A request for kubectl's top ("top pods ...", "top 5 nodes ...", "kubectl top ...", "which nodes are using the most
 memory", "the busiest nodes") is
 always answered here with a `top` read (pods or nodes, the namespace it names, `sortBy` from "cpu" or "memory"), not
 as a `query_resources` table, whatever the planner or the model would choose. A request for a schema ("explain the
@@ -726,26 +746,38 @@ HelmRelease") always runs this capability, so the answer comes from the schema t
 from the model's memory; "explain why ..." and "explain the incident" are not schema requests.
 
 **`resources`:** `{"reads": [{"request", "result"}], "gaps": [...]}`. `request` is the read as run (a `diff`'s operation
-as a proposal displays it); `result` is one of the shapes below, or `{"error": "..."}` (also listed in `gaps`). Each
-result is cut to fit: a list loses items from its end (`truncated: true`, `returned`, `of`), anything else becomes
-`{"truncated": true, "size", "preview"}`. One read's result is at most 60,000 JSON characters, and all reads of a
-request together at most 90,000.
+as a proposal displays it); `result` is one of the shapes below, or `{"error": "..."}` (also listed in `gaps`).
+
+Every result is whole, so an answer can be several million characters. `limit`, `tailLines`, `headLines` and `maxEvents` apply only
+when the request states the number ("the last 100 lines"), and `sinceSeconds` only when it states a time
+([asking for a limited quantity](#48-asking-for-a-limited-quantity)). What can still cut a result, and is then always marked:
+
+- The reads of one request together return at most 8,000,000 JSON characters (shared equally between them), a bound for
+  the worker's memory.
+- One result carries about 1.5 MB after compression, both copies of it counted. Repetitive text such as a log compresses to a
+  small part of its size, so most answers reach the first bound before this one. The largest reads are then shortened and
+  `gaps` says so.
+- A list reads at most 20,000 objects (`incomplete: true`).
+
+A list that is cut loses items from its end (`truncated: true`, `returned`, `of`, or `incomplete: true`). A log or text
+keeps its newest part, starts with a line that says how much is left out, and has `truncated: true`. Anything else becomes
+`{"truncated": true, "size", "preview"}`.
 
 | Read (`verb`) | Request fields | Result |
 |---|---|---|
 | `get` | `kind`, `apiVersion?`, `namespace`, `name`, `subresource?` (`status` or `scale`) | `{"object"}`: the whole object, sanitized |
-| `list` | `kind`, `namespace` (null: all), `labelSelector?`, `fieldSelector?`, `limit?` (default 50, at most 200) | `{"items", "count", "incomplete"}` |
-| `logs` | `namespace`, `name` (pod), `container?`, `previous?`, `tailLines?` (default 200, at most 2,000), `sinceSeconds?`, `timestamps?` | `{"log"}`: scrubbed (of the pod's Secret values too, [section 8.2](#82-what-is-scrubbed)), fenced, at most 64,000 bytes. When the Secrets the pod can read cannot all be read, the log is not read: `{"log": null, "withheld": "the Secrets this pod can read could not all be read, so its log could not be scrubbed of their values and was not read"}` |
-| `watch` | `kind`, `namespace`, `name?`, `labelSelector?`, `fieldSelector?`, `resourceVersion?`, `timeoutSeconds?` (default 10, at most 60), `maxEvents?` (default 50, at most 200) | `{"events": [{type, object}], "truncated", "timeout_seconds"}`. A watch of a collection reports what changes after it starts (from `resourceVersion` when given, else from the collection's current one), never the objects already there (read those with `list`); a watch of one named object starts with its current state as `ADDED`. It ends when `timeoutSeconds` pass, at `maxEvents` events or at 16 MB of events (then `truncated: true`). |
-| `raw` | `path`: `/version`, `/healthz`, `/livez`, `/readyz`, `/metrics...`, `/openapi/...`, `/api`, `/apis`, `/.well-known/openid-configuration`, `/openid/v1/jwks`; `query?` | `{"json"}` or `{"text"}`, scrubbed, fenced, at most 64 KB |
-| `api-resources` | none | `{"resources"}`: the kinds the API server serves, each in its group's preferred version, or the first that serves it |
-| `describe` | `kind`, `namespace`, `name` | `object`, `owners: [{apiVersion, kind, name, uid, controller, exists, note?}]`, `events: [{type, reason, message, count, first, last, from, field}]` (the last 50), `events_total`, `events_error?`, `containers?` (pods: `name`, `type` init/app/ephemeral, `image`, `ready`, `started`, `restartCount`, `state`, `lastState`) |
+| `list` | `kind`, `namespace` (null: all), `labelSelector?`, `fieldSelector?`, `limit?` (all without it) | `{"items", "count", "incomplete"}`; `incomplete` is true when there are more than were returned. Events with a `limit` are the newest ones, newest first; other kinds are the first in the API's order |
+| `logs` | `namespace`, `name` (pod), `container?`, `previous?`, `tailLines?` (the last lines), `headLines?` (the first lines; the whole log without either), `sinceSeconds?`, `timestamps?` | `{"log"}`: scrubbed (of the pod's Secret values too, [section 8.2](#82-what-is-scrubbed)), fenced. `truncated: true` and a `note` when the log is larger than one read returns: then it is its newest part. When the Secrets the pod can read cannot all be read, the log is not read: `{"log": null, "withheld": "the Secrets this pod can read could not all be read, so its log could not be scrubbed of their values and was not read"}` |
+| `watch` | `kind`, `namespace`, `name?`, `labelSelector?`, `fieldSelector?`, `resourceVersion?`, `timeoutSeconds?` (default 10, at most 60), `maxEvents?` (default and at most 10,000) | `{"events": [{type, object}], "truncated", "timeout_seconds"}`. A watch of a collection reports what changes after it starts (from `resourceVersion` when given, else from the collection's current one), never the objects already there (read those with `list`); a watch of one named object starts with its current state as `ADDED`. It ends when `timeoutSeconds` pass, at `maxEvents` events or at 16 MB of events (then `truncated: true`). |
+| `raw` | `path`: `/version`, `/healthz`, `/livez`, `/readyz`, `/metrics...`, `/openapi/...`, `/api`, `/apis`, `/.well-known/openid-configuration`, `/openid/v1/jwks`; `query?`, `limit?` (the first lines of a text answer) | `{"json"}` or `{"text"}`, scrubbed, fenced |
+| `api-resources` | `limit?` | `{"resources"}` (with a `limit` that cuts it, `returned` and `of`, how many there are): the kinds the API server serves, each in its group's preferred version, or the first that serves it |
+| `describe` | `kind`, `namespace`, `name`, `maxEvents?` (the newest events only) | `object`, `owners: [{apiVersion, kind, name, uid, controller, exists, note?}]`, `events: [{type, reason, message, count, first, last, from, field}]` (all of them, oldest first; the last `maxEvents` when given), `events_total` (how many there are), `events_error?`, `containers?` (pods: `name`, `type` init/app/ephemeral, `image`, `ready`, `started`, `restartCount`, `state`, `lastState`) |
 | `explain` | `kind`, `apiVersion?`, `field?` (dotted, `spec.template.spec.containers`) | `kind`, `apiVersion`, `field`, `type`, `description`, `fields: [{field, type, required}]`, `field_descriptions`, `enum?` |
 | `wait` | `kind`, `namespace`, `name` or `labelSelector`, `for`: `condition=<Type>[=<Status>]`, `jsonpath={.path}[=<value>]`, `delete`, `create` or `rollout`; `timeoutSeconds` (default 30, at most 300) | `satisfied`, `timed_out`, `failed?`, `waited_seconds`, `timeout_seconds`, `objects: [{name, namespace, satisfied, observed}]` |
 | `rollout-status` | as `wait`, `for: rollout` implied | as `wait` |
 | `diff` | `operation`: a create, update, patch or apply written as for `kube_operations` ([section 5.10](#510-generic-operations-kube_operations)) | `operation` (as displayed), `summary`, `category`, `exists`, `dry_run: true`, `result`, `diff: {changes, more}`, `risk_tier`, `risks`, `reversible`, `touches_agent_itself`, `touches_secrets` |
-| `top` | `kind`: `pods` or `nodes`, `namespace?`, `labelSelector?`, `sortBy?`: `cpu` or `memory`, `containers?`, `limit?` | `metrics`, `rows: [{name, namespace?, cpu, memory, cpu_m, memory_bytes, cpu_percent?, memory_percent?}]` (with `containers`: `pod` and `container` instead of `name`), 50 rows unless `limit` says otherwise, at most 200; `count`, `incomplete` (more rows than returned), `window`, `timestamp` |
-| `rollout-history` | `kind`: Deployment, StatefulSet or DaemonSet, `namespace`, `name`, `revision?` | `revisions: [{revision, name, change_cause, created, images, current, ...}]`, `current_revision`, `detail?: {revision, template}` |
+| `top` | `kind`: `pods` or `nodes`, `namespace?`, `labelSelector?`, `sortBy?`: `cpu` or `memory`, `containers?`, `limit?` | `metrics`, `rows: [{name, namespace?, cpu, memory, cpu_m, memory_bytes, cpu_percent?, memory_percent?}]` (with `containers`: `pod` and `container` instead of `name`), every row unless the request states a `limit`; `count`, `incomplete` (more rows than returned), `window`, `timestamp` |
+| `rollout-history` | `kind`: Deployment, StatefulSet or DaemonSet, `namespace`, `name`, `revision?`, `limit?` (the newest revisions only) | `revisions: [{revision, name, change_cause, created, images, current, ...}]`, `revisions_total`, `current_revision`, `detail?: {revision, template}` |
 | `can-i` | `resourceVerb`, `kind` or `*`, `namespace?`, `name?`, `subresource?`; or `resourceVerb` and `path` | `allowed`, `denied`, `reason`, `asked` |
 | `can-i-list` | `namespace` | `resourceRules`, `nonResourceRules`, `incomplete` |
 | `whoami` | none | `userInfo` (credential id masked) |
@@ -779,8 +811,8 @@ Errors a read answers (`result.error`; nothing is sent to the cluster for them):
   value that is masked or redacted), and a dry run's answer could be used to test a guess of the value there now; the
   API server checks it only when it runs"); of the data of an immutable Secret or ConfigMap: "`<Kind>` `<name>` is
   immutable: its data cannot be changed, whatever the value. Delete it and create it again instead (a patch of its
-  labels or annotations alone is still possible)"; of an operation of more than 30,000 characters as shown: "no diff can be shown for `<operation>`:
-  it is `<n>` characters as shown, more than a read returns of one operation (30000); propose it as a change instead,
+  labels or annotations alone is still possible)"; of an operation of more than 4,000,000 characters as shown: "no diff can be shown for `<operation>`:
+  it is `<n>` characters as shown, more than a read returns of one operation (4000000); propose it as a change instead,
   where it is shown whole"; of another verb: "diff shows what a create, update, patch or apply would change; `<verb>` is
   proposed as a change"; of a KEDA-generated HPA: the refusal a proposal gets ([section 5.10](#510-generic-operations-kube_operations)).
 - `wait`: "for is one of condition=`<type>`[=`<status>`], jsonpath={.path}[=`<value>`], delete, create, rollout"; "a rollout is
@@ -821,6 +853,27 @@ Each path checks the change against API discovery, dry-runs it where the API ser
 Runs only on a confirmation. It takes the stored proposal, re-reads every target, refuses if anything the change
 depends on moved since the proposal, writes once, and verifies. Its output is `action_result`
 ([section 7](#7-results-action_result)); its refusals end the task FAILED ([section 7.5](#75-refused-at-apply-time)).
+
+### 4.8 Asking for a limited quantity
+
+Without a number in the request, every capability returns everything it found. To get less, say how many in the request's
+own words; there is no separate parameter. A number is read in digits ("1000", "1,000") or in words ("ten", "a hundred"),
+and "the latest event" is one. A number the request does not state is never applied.
+
+| Say | Get | Echoed in |
+|---|---|---|
+| "check the health of namespace shop, only the 3 most severe problems" | the 3 most severe findings, with the crash logs of those only | `limits.findings` |
+| "show 4 unhealthy pods in namespace shop and what is wrong with them", "... and the last 5 warning events", "... with the last 20 lines of each log" | that many pods, event groups, lines of each crash log | `limits.pods`, `limits.events`, `limits.log_lines` |
+| "list 10 pods in namespace shop", "the 5 pods using the most memory" | the first rows in the table's order (stated or default) | `query.limit` |
+| "show the last 5 events in namespace shop" | the newest events | `query.limit`, or the read's `request.limit` |
+| "show the full yaml of 3 configmaps in namespace shop" | 3 whole objects | `request.limit` |
+| "show the last 100 lines of the log of pod web-1 in namespace shop", "the first 20 lines ...", "... from the last 10 minutes" | that part of the log | `request.tailLines`, `request.headLines`, `request.sinceSeconds` |
+| "top 5 pods by memory in namespace shop" | the 5 highest | `request.limit` |
+| "describe pod web-1 in namespace shop with its last 5 events" | the object with its 5 newest events | `request.maxEvents` |
+| "the last 3 revisions of deployment web in namespace shop" | the 3 newest revisions | `request.limit` |
+
+A single object, a schema, a permission check and a proposal have no quantity: they are always whole. The output of an
+approved command is limited by the command itself (`tail -n 100`).
 
 ## 5. Changes: typed actions and generic operations
 
@@ -1565,12 +1618,12 @@ written anyway. The worker needs its sealing key; without it a generic proposal 
 | `patch` | `fieldManager`, `force` (apply only) | `patch_type` `merge`, `strategic`, `json` (JSON patch), `apply` (server-side apply) |
 | `delete` | `gracePeriodSeconds`, `propagationPolicy` (Foreground, Background, Orphan), `preconditions` (`uid`, `resourceVersion`) | sent in the DeleteOptions body, the dry run included |
 | `deletecollection` | `gracePeriodSeconds`, `propagationPolicy`, `labelSelector`, `fieldSelector` | no selector: every object of the kind in the namespace (or cluster) |
-| `exec` | `timeoutSeconds` (default 30, at most 120), `maxOutputBytes` (at most 64,000) | `command` is an argv list (no shell unless the command names one); `stdin` at most 16,000 characters |
+| `exec` | `timeoutSeconds` (default 30, at most 120), `maxOutputBytes` (default and at most 4,000,000) | `command` is an argv list (no shell unless the command names one); `stdin` at most 16,000 characters |
 | `attach` | as `exec` | ends by its time limit, which is not a failure |
-| `proxy` | `maxBytes` | one HTTP request to a Pod, Service or Node through the API server's proxy: `method` (GET, HEAD, POST, PUT, PATCH, DELETE), `path`, `query`, `body`, `port`, `scheme`. The answer is read as it arrives, up to `maxBytes` and for at most 60 s (then `truncated: true`). To a Node, a kubelet path that serves one pod's output, and the kubelet's `/pods`, are scrubbed of those pods' Secrets ([section 8.2](#82-what-is-scrubbed)) |
-| `portforward` | `timeoutSeconds` (default 10, at most 120), `maxBytes` (at most 64,000) | one raw TCP exchange with a Pod's `port` (1-65535; named ports are not resolved): `payload` is sent, the answer read until the connection closes, goes idle (2 s), reaches `maxBytes` or the time limit |
+| `proxy` | `maxBytes` (default and at most 4,000,000) | one HTTP request to a Pod, Service or Node through the API server's proxy: `method` (GET, HEAD, POST, PUT, PATCH, DELETE), `path`, `query`, `body`, `port`, `scheme`. The answer is read as it arrives, up to `maxBytes` and for at most 60 s (then `truncated: true`). To a Node, a kubelet path that serves one pod's output, and the kubelet's `/pods`, are scrubbed of those pods' Secrets ([section 8.2](#82-what-is-scrubbed)) |
+| `portforward` | `timeoutSeconds` (default 10, at most 120), `maxBytes` (default and at most 4,000,000) | one raw TCP exchange with a Pod's `port` (1-65535; named ports are not resolved): `payload` is sent, the answer read until the connection closes, goes idle (2 s), reaches `maxBytes` or the time limit |
 | `cp` | `timeoutSeconds` (as exec) | `direction` `from` or `to`, `path` (one absolute line, at most 4,096 characters), `content` (to only, text, at most 16,000 characters), `container?`. Shown and run as the exec it is: `["cat", "--", path]` (from) or `["sh", "-c", "printf %s \"$2\" > \"$1\"", "sh", path, content]` (to), with `copy: {direction, path, chars?}` beside it. Copying in needs `sh` and `printf` in the image. |
-| `get` | `maxBytes` | a non-resource path that `raw` does not serve (`/logs/...`, `/debug/...`, `/flagz`, `/statusz`, ...): `path`, `query?` only; the display has `kind: "NonResourceURL"`. The answer is read as it arrives, up to `maxBytes` and for at most 60 s |
+| `get` | `maxBytes` (default and at most 4,000,000) | a non-resource path that `raw` does not serve (`/logs/...`, `/debug/...`, `/flagz`, `/statusz`, ...): `path`, `query?` only; the display has `kind: "NonResourceURL"`. The answer is read as it arrives, up to `maxBytes` and for at most 60 s |
 
 The review kinds (SubjectAccessReview, LocalSubjectAccessReview, SelfSubjectAccessReview, SelfSubjectRulesReview,
 SelfSubjectReview, TokenReview) are created without a name (`{"verb": "create", "kind": <review kind>, "body": {"spec":
@@ -1677,7 +1730,7 @@ undone."
 first operation, "+N more"); `namespace` is the first target's (null when cluster-scoped); `deployment` is null; `target` is
 the first of `targets`; `verbs` has one entry per operation, in order; `dry_run` has per operation `index`, `summary`, `status`
 (`ok`, `not_dry_runnable`, `skipped`), `reason`, `result` and, for a create/update/patch that ran, `diff: {changes: [{path,
-before?, after?}], more}`; a deletecollection also lists `matched` (the first 200 by name), `count` and `incomplete`.
+before?, after?}], more}`; a deletecollection also lists `matched` (by name, up to 500), `count` and `incomplete`.
 `snapshot.targets` has per operation `exists`, `uid`, and `generation` or, for a kind without one, a keyed `fingerprint`;
 for a deletecollection the matched objects (up to 500), their `count` and a digest of every matched uid.
 
@@ -1707,11 +1760,11 @@ moment between that comparison and the delete is deleted with the rest.
 | Operation | `outcome` | `result` | `verification` |
 |---|---|---|---|
 | create, update, patch, delete, deletecollection | `done`; `failed` (the API refused it; that one changed nothing); `unknown` (the call broke off: it may have been applied) | the identity of the object written (`kind`, `namespace`, `name`, `uid`); a deletecollection: `deleted` and `skipped` | `{ok, state: "present" \| "gone" \| "terminating" \| "still present" \| "not found", differs?}`: `differs` lists the fields of a create, update, merge patch or apply whose live value is not the one written; a quantity the API server wrote another way (`0.5` CPU as `500m`) counts as the same in the fields that hold quantities (resource requests and limits, storage, a quota's `hard` and `used`, `capacity` and `allocatable`, a LimitRange item, a pod's overhead, an emptyDir's `sizeLimit`, a metric target), while every other field, labels, annotations and ConfigMap data included, is compared as written, and metadata the API server sets itself (`creationTimestamp`, `generation`, `uid`, `resourceVersion`, ...) is not compared. `{ok: true, checked: false, superseded_by: <index>}` when a later operation of the proposal wrote the same object |
-| exec, attach | `done`; `failed` on a non-zero exit or an exec timeout | `exit_code`, `stdout`, `stderr`, `truncated`, `timed_out` (output scrubbed, fenced, bounded) | `{ok: true, checked: false}` |
+| exec, attach | `done`; `failed` on a non-zero exit or an exec timeout | `exit_code`, `stdout`, `stderr`, `truncated`, `timed_out` (output scrubbed, fenced; whole up to `maxOutputBytes`, and only shortened, with a line that says so, when it is larger than one result can carry) | `{ok: true, checked: false}` |
 | cp | as exec | as exec; from: `stdout` is the file's text, `null` with `binary: true` for a binary file | `{ok: true, checked: false}` |
 | proxy | `done`; `failed` on any HTTP error, which counts as sent (`sent: true`) because the backend may have acted | `body` (scrubbed, fenced), `truncated` | `{ok: true, checked: false}` |
 | portforward | `done`; `failed` when the kubelet answered an error (nothing listening, the pod gone); `unknown` when the connection broke off | `{output, binary, bytes_sent, bytes_received, truncated, ended: "closed" \| "idle" \| "limit" \| "time", error?, timeout_seconds}`; a binary answer has `output: null` | `{ok: true, checked: false}` |
-| non-resource get | `done`; `failed` when refused (403, 404); `unknown` on a 5xx or a broken-off call | `{text, truncated}` or `{json, truncated}` (at most 64,000 bytes) or `{binary: true, bytes, truncated}` (`bytes` read, at most `maxBytes`) | `{ok: true, checked: false}` |
+| non-resource get | `done`; `failed` when refused (403, 404); `unknown` on a 5xx or a broken-off call | `{text, truncated}` or `{json, truncated}` (at most `maxBytes`) or `{binary: true, bytes, truncated}` (`bytes` read, at most `maxBytes`) | `{ok: true, checked: false}` |
 | review kinds | `done`; `failed` when the API refused it | `{status: {...}}`: `allowed`, `denied`, `reason`, or `authenticated`, `user` (credential id masked) | `{ok: true, checked: false}` |
 
 Before an exec, attach or cp runs in a pod, the values of every Secret the pod references and of the other Secrets in its
@@ -1810,7 +1863,8 @@ image that is not a plain image reference, a hostPath or a webhook URL holding a
 scrubbing would change. One field is shown masked by design: a webhook's `caBundle`. An image reference (`[registry/]path[:tag][@digest]`, no part of it credential-shaped) and a
 volume's `secretName` are shown as they are everywhere, in reads too.
 
-The `diff` of a dry run lists at most 60 changed fields (`more` counts the rest); fields that decide what runs
+The `diff` of a dry run lists every changed field, whole. Only when the proposal would otherwise be too large to show does it list
+at most 60 changed fields of at most 300 characters (`more` counts the rest); fields that decide what runs
 (containers, volumes, the node's namespaces, the ServiceAccount, security contexts, RBAC rules and subjects, webhooks)
 are listed first, so they are never the ones left out.
 
@@ -2081,16 +2135,16 @@ is scrubbed of its namespace's Secrets (best effort). A request through a Node's
 pod's output (`containerLogs|run|exec|attach|portForward/<namespace>/<pod>/...`, `logs/pods/<namespace>_<pod>_<uid>/...`,
 `logs/containers/<pod>_<namespace>_<container>-<id>.log`) is scrubbed like an exec into that pod, and not sent when its
 Secrets cannot all be read. The kubelet's `/pods` (every pod on the node in full) is cleaned as a list of Pods and scrubbed
-of the Secret values of every pod on the node, and not sent when those cannot all be read or the node runs more than 50 pods
+of the Secret values of every pod on the node, and not sent when those cannot all be read or the node runs more than 2,000 pods
 (the step fails with "the Secrets of the pods on this node could not all be read (or the node runs more pods than one
 answer scrubs), so the kubelet's answer could not be scrubbed of their values; nothing was sent to the node"). Its answer is
 read whole (up to 32 MB), cleaned as Pods, and only then bounded to `maxBytes` (`truncated: true` when cut); an answer
 that cannot be read whole or parsed comes back as "[withheld: the kubelet's pod list could not be read whole and parsed as
 Pods, so it could not be cleaned as them]".
 
-Output and logs can arrive cut by a size limit (a log's 64,000 bytes, `maxOutputBytes`, `maxBytes`): a Secret value cut
+Output and logs can arrive cut by a size limit (`maxOutputBytes`, `maxBytes`): a Secret value cut
 there, at the end of the text, is replaced from its first 4 characters on, and so is the end of a value spanning lines
-cut where a log tail starts.
+cut where a log tail starts. A log larger than one read returns loses its oldest part and starts at a whole line.
 
 **Text a pod itself produced, in reads nobody approves**, is scrubbed the same way (literally, of the values of the
 Secrets the pod references and of the other Secrets of its namespace): a container's log (`logs`, check_health's
@@ -2105,7 +2159,7 @@ Details:
   namespace's Secret values, and withheld unless every Secret of the namespace was read.
 - Events about a Pod written by `default-scheduler` or `cluster-autoscaler` are those components' own words and are
   shown as they are.
-- One answer reads Secrets for at most 50 pods; the text of further pods is withheld.
+- One answer reads Secrets for at most 2,000 pods; the text of further pods is withheld.
 - Values shorter than 4 characters are not scrubbed literally.
 
 An image reference under an `image` key (or in an `images` map) and a volume's `secretName` are identifiers, not
@@ -2410,13 +2464,14 @@ What the agent does not do, and why (every kubectl command is mapped in [K8S_CAP
 - **No Helm client**: releases change through a Flux HelmRelease; the objects a release made can be read and changed.
 - **No client-side work**: kustomize rendering, kubeconfig, shell completion, plugins.
 - **Bounds**: one object per typed proposal (no `--all`, except `delete` by selector); at most 20 generic operations; a
-  deletecollection or delete by selector over at most 5,000 objects; at most 200 table rows and 5,000 objects per
-  listing; at most 5 reads per request; a watch of at most 60 s, 200 events and 16 MB; a wait of at most 300 s; exec and
-  port-forward of at most 120 s and 64,000 bytes of output; text in what runs at most 16,000 characters; one sealed
+  deletecollection or delete by selector over at most 5,000 objects; at most 20,000 objects per table (every
+  matching row is returned), per list read and per kind in a health check; at most 20 reads per request, 8,000,000 characters
+  together; a watch of at most 60 s, 10,000 events and 16 MB; a wait of at most 300 s; exec and
+  port-forward of at most 120 s and 4,000,000 bytes of output; text in what runs at most 16,000 characters; one sealed
   proposal at most 256 KiB of operations; what a proposal shows of its operations at most 262,144 JSON
   characters (256 KiB) in all, past which it is refused, never cut (a larger ConfigMap or CustomResourceDefinition is
   proposed in smaller steps or applied another way; [section 6.3](#63-operations_display) says where the figure comes
-  from); a `diff` read shows an operation of at most 30,000 characters.
+  from); a `diff` read shows an operation of at most 4,000,000 characters.
 - **No dry run or diff of a hidden value**: a write that sets a Secret's data, or any value reads mask or redact, is
   proposed without a dry run and checked by the API server only when it runs; the data of an immutable Secret or
   ConfigMap is not changed at all (delete and create it again).
@@ -2443,6 +2498,9 @@ was built against and refuse to run, or warn, on a version it does not know. Thi
 | A directly applied typed action's `risk_tier` includes the GitOps or Helm owner's `medium` risk, as for every other risk: a scale of a Helm-rendered Deployment is `medium`, not `low`. | [6.4](#64-risk_tier-risks-and-reversible) |
 | Access is API keys only (`x-api-key`). No signed request tokens (`Authorization: Bearer` is not accepted) and no signed approvals: a confirmation is `confirm_pending_action {"id"}`, used once; an `approval_token` in it is ignored. `action_result` has no `approval` field, artifacts have no `metadata.digest`, and the card has no `bearerAuth` scheme and no signed-approvals extension. Builds of 0.2.0 on test before 2026-12-15 had these; they were never released past test. | [2.2](#22-headers), [3](#3-authentication-and-confirmation) |
 | Fields added in the last 0.2.0 builds (additions only): `requested.computed` and `autoscaler` on a `scale`, `replaces_request` on an `expand_pvc`, `init_container` on a health finding, `summary.workloads` and `summary.workloads_degraded`, `pods` and `pods_omitted` on a health report, `refusal.controller`, `filters[].value_is_column` on a table's query. `expand_pvc` is `reversible: false`. | [4.3](#43-check_health-pod-health), [4.4](#44-query_resources-tables), [5.2](#52-rules-every-typed-action-follows), [5.4](#54-expand_pvc) |
+| `Pod` tables have six usage columns, and `Pod` and `Container` tables have a default order, shown in `query.sort` (an addition; `k8s.query_result/v1` is unchanged). Tables return every matching row instead of at most 200, and `query.limit` is `null` when the request states no limit (it was 200). | [4.4](#44-query_resources-tables) |
+| Health reports, reads and operation outputs are whole; the shapes are unchanged. A health report has every finding, pod, event group and crash log tail (was 40, 50, 15 and 5). A read returns the whole list or log (was 50 items, 200 lines, 60,000 characters) and a request makes up to 20 reads (was 5). A command's or a proxied answer is up to 4,000,000 bytes (was 64,000). A table cell is up to 4,096 characters (was 500). Results are therefore much larger than before. | [4.3](#43-check_health-pod-health), [4.4](#44-query_resources-tables), [4.5](#45-read_resources-full-reads), [5.10](#510-generic-operations-kube_operations) |
+| A request can state how much it wants, for every capability that returns several things. New: `limits` on a health report, `headLines` on `logs`, `maxEvents` on `describe`, `limit` on `rollout-history`, `api-resources` and a text `raw` answer, `revisions_total`. Events are newest first in tables and in a limited list. A proposal's `diff` is whole unless the proposal would be too large. | [4.8](#48-asking-for-a-limited-quantity), [6.3](#63-operations_display) |
 
 **Reading a status a caller does not know.** Every `action_result.status`, known or not, means the change was or may
 have been sent to the API server, wholly or in part ([section 7.4](#74-status-values)); a confirmed change refused before

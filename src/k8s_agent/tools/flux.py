@@ -31,7 +31,7 @@ REQUESTED_AT = "reconcile.fluxcd.io/requestedAt"
 FORCE_AT = "reconcile.fluxcd.io/forceAt"
 RESET_AT = "reconcile.fluxcd.io/resetAt"
 
-_MAX_MESSAGE = 600
+_MAX_MESSAGE = 4096
 # An inventory larger than this is counted, not kept entry by entry.
 _MAX_INVENTORY_ENTRIES = 5000
 # The most Flux objects of one kind listed; more is an error, never a list taken for all of them.

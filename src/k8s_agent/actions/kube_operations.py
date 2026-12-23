@@ -57,8 +57,8 @@ import structlog
 from common.capabilities_base import StepContext, StepRefused
 from common.llm_json import extract
 
-from ..stepkit import finish, options, refusal, request_text, untrusted_block
-from ..tools import operations, quantities, rollout, sealing
+from ..stepkit import finish, name_list, options, refusal, request_text, untrusted_block
+from ..tools import carry, operations, quantities, rollout, sealing
 from ..tools.client import MASK_PREFIX, clean_value
 from ..tools.redact import REDACTED, bounded
 from .base import ActionSpec
@@ -251,7 +251,7 @@ async def _ask(ctx: StepContext, target: dict, candidates: list) -> tuple[list |
             elif impossible := _impossible(request):
                 result = {"error": impossible}
             else:
-                result = await ctx.tool("kube_read")(request)
+                result = await ctx.tool("kube_read")(request, _READS_PROMPT_CHARS)
             reads.append({"request": clean_value(request), "result": result})
     return None, reads
 
@@ -589,7 +589,7 @@ def _drift(ops: list[dict], snapshot: dict, observed: list[dict], strict: bool =
             sampled = max(was.get("count") or 0, now.get("count") or 0) <= operations.MAX_MATCHED or not was.get("uids")
             added = [m.get("name") for m in now.get("matched") or [] if m.get("uid") not in then] if sampled else []
             if added:
-                changes.append(f"the selector of the {op['kind']} delete now also matches {', '.join(str(n) for n in added[:10])}")
+                changes.append(f"the selector of the {op['kind']} delete now also matches {name_list(added)}")
             if sampled and then - current:
                 changes.append(f"{len(then - current)} {op['kind']} object(s) the delete matched are gone")
             if not sampled and was.get("uids") != now.get("uids"):
@@ -830,7 +830,7 @@ def _result(proposal: dict, payload: dict, results: list[dict], verification: di
         # A typed action names the object the change is about (an HPA's workload, a Service's selector target).
         "target": (proposal.get("target") or target) if spec is not None else target,
         "targets": targets,
-        "operations": results,
+        "operations": carry.fit_texts(results)[0],
         "applied": applied or counts,
         "status": verification.get("status"),
         "verification": verification,

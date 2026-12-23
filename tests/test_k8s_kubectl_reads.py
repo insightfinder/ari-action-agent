@@ -386,6 +386,12 @@ async def test_rollout_history_of_a_deployment(cluster):
     assert _leaks(out, detail) == []
 
 
+async def test_rollout_history_gives_the_stated_number_of_the_newest_revisions(cluster):
+    asked = {"verb": "rollout-history", "kind": "Deployment", "namespace": "shop", "name": "checkout", "limit": 1}
+    whole, some = await read_(**{**asked, "limit": None}), await read_(**asked)
+    assert len(whole["revisions"]) == whole["revisions_total"] == some["revisions_total"] > 1 and some["revisions"] == whole["revisions"][-1:]
+
+
 async def test_rollout_history_of_a_statefulset_from_controller_revisions(cluster):
     out = await read_(verb="rollout-history", kind="sts", namespace="shop", name="db", revision=1)
     assert [(r["revision"], r["images"], r["current"]) for r in out["revisions"]] == [(1, ["registry.example/db:15"], False), (2, ["registry.example/db:16"], True)]
@@ -525,6 +531,16 @@ async def test_a_top_request_keeps_the_models_top_read(cluster, clock):
     asked = {"verb": "top", "kind": "pods", "namespace": "shop", "sortBy": "cpu", "containers": True}
     result = await read_resources.run(_read_ctx("top pods in shop by cpu, per container", asked))
     assert [r["request"]["verb"] for r in result["resources"]["reads"]] == ["top"] and result["resources"]["reads"][0]["request"]["containers"] is True
+
+
+async def test_a_top_request_takes_its_number_from_the_request(cluster, clock):
+    asked = {"verb": "top", "kind": "pods", "namespace": "shop"}
+    async def request(prompt, **more):
+        return (await read_resources.run(_read_ctx(prompt, {**asked, **more})))["resources"]["reads"][0]["request"]
+
+    assert (await request("top 2 pods in shop"))["limit"] == 2 and (await request("top five pods in shop", sortBy="memory")) == {**asked, "limit": 5, "sortBy": "memory"}
+    assert "limit" not in await request("top pods in shop", limit=20)
+    assert read_resources._top_read("top 1,000 pods", None)["limit"] == 1000
 
 
 async def test_a_rollout_status_request_gets_the_rollout_read_whatever_the_model_chose(cluster, clock):

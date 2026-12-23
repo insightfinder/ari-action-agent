@@ -28,10 +28,16 @@ it still renders as ordinary JSON to any viewer; only those specific field
 values are unreadable. `decode()` reverses exactly that transformation,
 so activities/workflows see the real plaintext secret when they actually
 need it (e.g. `git clone` with the PAT, calling the LLM with the API key).
+
+A payload over `COMPRESS_FROM_BYTES` after masking is also compressed (`binary/xz`), because Temporal refuses one over
+2 MB and a step's result is carried several times (a run's final payload holds a published result twice). Only such a
+payload is unreadable in Temporal's UI.
 """
 
+import asyncio
 import base64
 import json
+import lzma
 import os
 from collections.abc import Sequence
 from typing import Any
@@ -55,6 +61,14 @@ _SENSITIVE_SUFFIXES = ("_agent_api_key", "_api_key")
 _FAILURE_ATTRIBUTE_KEYS = frozenset({"message", "stack_trace"})
 _ENCRYPTED_PREFIX = "enc:v1:"
 _NONCE_SIZE = 12  # standard for AES-GCM
+_COMPRESSED_ENCODING = b"binary/xz"
+COMPRESS_FROM_BYTES = 256 * 1024
+# The fast preset, with a window wide enough that a result held twice in one payload costs little more than once.
+_FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 1, "dict_size": 32 * 1024 * 1024}]
+
+
+def compress(data: bytes) -> bytes:
+    return lzma.compress(data, filters=_FILTERS)
 
 
 class EncryptionCodec(PayloadCodec):
@@ -64,10 +78,24 @@ class EncryptionCodec(PayloadCodec):
         self._aesgcm = AESGCM(key)
 
     async def encode(self, payloads: Sequence[Payload]) -> list[Payload]:
-        return [self._transform(p, self._encrypt_value) for p in payloads]
+        return [await self._pack(self._transform(p, self._encrypt_value)) for p in payloads]
 
     async def decode(self, payloads: Sequence[Payload]) -> list[Payload]:
-        return [self._transform(p, self._decrypt_value) for p in payloads]
+        return [self._transform(await self._unpack(p), self._decrypt_value) for p in payloads]
+
+    @staticmethod
+    async def _pack(payload: Payload) -> Payload:
+        if len(payload.data) <= COMPRESS_FROM_BYTES:
+            return payload
+        # In a thread: a worker's heartbeats and an API's other requests run on this event loop.
+        data = await asyncio.to_thread(compress, payload.SerializeToString())
+        return Payload(metadata={"encoding": _COMPRESSED_ENCODING}, data=data)
+
+    @staticmethod
+    async def _unpack(payload: Payload) -> Payload:
+        if payload.metadata.get("encoding") != _COMPRESSED_ENCODING:
+            return payload
+        return Payload.FromString(await asyncio.to_thread(lzma.decompress, payload.data))
 
     def _transform(self, payload: Payload, value_fn) -> Payload:
         if payload.metadata.get("encoding") != _JSON_ENCODING:

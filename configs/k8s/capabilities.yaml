@@ -52,8 +52,8 @@ capabilities:
     module: k8s_agent.capabilities.query_resources
     description: >
       Lists the objects of any kind the API server serves as a table, with
-      the columns kubectl get prints: pods, per-container CPU/memory requests,
-      limits and usage (kind Container), Deployments, StatefulSets, Jobs,
+      the columns kubectl get prints: pods with their CPU/memory usage,
+      per-container CPU/memory requests, limits and usage (kind Container), Deployments, StatefulSets, Jobs,
       Services, Ingresses, PVCs, nodes, events, HPAs, ScaledObjects, and every
       other kind including custom resources (Certificates, Applications,
       Kustomizations, any CRD), RBAC, ServiceAccounts and Secrets (names,

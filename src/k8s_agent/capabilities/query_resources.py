@@ -10,7 +10,9 @@ got the unhealthy pods only), so:
 - a namespace, label selector or filter value the request does not itself state is not applied (it would
   narrow the list on the model's guess); what was dropped is listed in `ignored`;
 - a kind the agent may not read (HTTP 403) or that the cluster does not serve is a gap, never an empty table;
-- the table says how many rows matched and how many are returned (at most `table.MAX_ROWS`).
+- every row that matched is returned, unless the request states a limit or the table is larger than one result can carry
+  (`table.carried`), which is said; pods and containers come with the most restarts first unless the request states an
+  order, so rows that are cut are the least interesting ones.
 
 Two sources of columns. The kinds in the catalog have hand-written views and columns (`catalog.py`). Every other
 kind (the rest of the built-in API, any custom resource, an aggregated API, Secrets) is found through API
@@ -51,18 +53,21 @@ async def _extract(ctx: StepContext) -> dict:
         f"{request_text(ctx)}"
         "Kinds you can list, with their columns:\n"
         f"{_kinds_prompt()}\n\n"
-        "Use `Container` for per-container CPU/memory requests, limits and usage (one row per container of "
-        "each running pod), `Pod` for pod status. Any other kind the cluster serves (a custom resource, RBAC, "
-        "ServiceAccounts, Secrets: their names, types and key counts only, never values) is listed too: give "
+        "Use `Pod` for pods, also with their CPU/memory usage or usage as a % of request or limit. Use `Container` (one "
+        "row per container of each running pod) only when the request asks per container, or for the CPU/memory "
+        "requests or limits that are set (which ones have no limit, what the limits are). Any other kind the cluster "
+        "serves (a custom resource, RBAC, ServiceAccounts, Secrets: their names, types and key counts only, never values) is listed too: give "
         "`kind` as the request names it (e.g. Certificate, certificates.cert-manager.io, rolebindings). Its "
         "columns are the ones `kubectl get` prints and are not known beforehand, so name a filter, sort or "
-        "column only when the request states it, using the header `kubectl get` would show.\n"
+        "column only when the request states it, using the header `kubectl get` would show. For every kind, give a "
+        "`sort` only when the request states an order, and `columns` only when it names the columns to show: mentioning "
+        "usage does not (code has its own default order).\n"
         f"End your response with a line reading exactly '{_SENTINEL}' followed by ONLY a JSON object:\n"
         '{"kind": "<a kind above, or any other kind the request names>", "namespace": "<namespace the request names, or null for all>", '
         '"label_selector": "<k=v[,k2=v2] exactly as written in the request, or null>", '
         '"filters": [{"column": "<column or header>", "op": "= | != | > | >= | < | <= | contains | not_contains", '
         '"value": "<see below>"}], '
-        '"sort": [{"column": "<column or header>", "desc": true|false}], '
+        '"sort": [{"column": "<column or header>", "desc": true|false}] or [] when the request states no order, '
         '"columns": ["<column or header>", ...] or null for all, "limit": <int the request states, or null>, '
         '"reasoning": "<one line>"}\n'
         "A filter's value is what the request says, unit included (\"1GB\", \"500 millicores\", \"10 minutes\", \"90%\"); code "
@@ -86,12 +91,6 @@ async def _extract(ctx: StepContext) -> dict:
 def _in_prompt(value, prompt: str) -> bool:
     text = str(value if value is not None else "").strip()
     return bool(text) and re.sub(r"\s+", " ", text).casefold() in re.sub(r"\s+", " ", prompt or "").casefold()
-
-
-def _number_text(value) -> str:
-    if isinstance(value, float) and value == int(value):
-        return str(int(value))
-    return str(value)
 
 
 def _column(name, cols: list[str]) -> str | None:
@@ -194,7 +193,7 @@ async def run(ctx: StepContext) -> dict:
                 return refusal(
                     f"Namespace {namespace!r} does not exist in this cluster."
                     + (f" Similar: {', '.join(close)}." if close else ""),
-                    namespaces=names if len(names) <= 100 else names[:100],
+                    namespaces=names,
                 )
             if names is None:
                 notes.append("namespaces could not be listed (not permitted), so the namespace name was not checked")
@@ -206,13 +205,15 @@ async def run(ctx: StepContext) -> dict:
         selector = None
 
     # ---- limit
-    limit = table.MAX_ROWS
+    limit = None
     raw_limit = query.get("limit")
     if isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool) and raw_limit >= 1:
-        if table_filters.word_in(_number_text(raw_limit), ctx.prompt):
-            limit = min(int(raw_limit), table.MAX_ROWS)
+        if table_filters.number_stated(raw_limit, ctx.prompt):
+            limit = int(raw_limit)
         else:
             ignored.append(f"limit {raw_limit} (not stated in the request)")
+    if limit is None:  # "list 10 pods": the number is in the request, whether or not the model passed it on
+        limit = table_filters.stated_count(ctx.prompt, display)
 
     # ---- read
     source, types, count, incomplete = "catalog", None, 0, False
@@ -224,8 +225,11 @@ async def run(ctx: StepContext) -> dict:
         source, cols, types, rows = listed["source"], listed["columns"], listed["types"], listed["rows"]
         count, incomplete = len(rows), listed["incomplete"]
 
+    metrics: dict = {}
     try:
-        if not found and kind != catalog.CONTAINER:
+        if kind == "Pod":
+            (listed, found), metrics = await asyncio.gather(_views(ctx, kind, namespace, selector), ctx.tool("get_pod_metrics")(namespace))
+        elif not found and kind != catalog.CONTAINER:
             listed, found = await _views(ctx, kind, namespace, selector)
         if found:
             await read_table()
@@ -238,13 +242,13 @@ async def run(ctx: StepContext) -> dict:
         elif kind == catalog.CONTAINER:
             listed, metrics = await asyncio.gather(ctx.tool("list_views")("Pod", namespace, selector), ctx.tool("get_pod_metrics")(namespace))
             count, incomplete = len(listed), getattr(listed, "incomplete", False)
-            if metrics.get("gap"):
-                gaps.append(f"usage columns are empty: {metrics['gap']}")
             rows = table.container_rows(listed, metrics.get("usage"))
             notes.append("one row per container of each pod that is not Succeeded/Failed")
         else:
             count, incomplete = len(listed), getattr(listed, "incomplete", False)
-            rows = table.rows_from_views(kind, listed)
+            rows = table.pod_rows(listed, metrics.get("usage")) if kind == "Pod" else table.rows_from_views(kind, listed)
+        if rows and not found and metrics.get("gap"):
+            gaps.append(f"usage columns are empty: {metrics['gap']}")
     except (read.ReadForbidden, read.KindNotServed) as exc:
         gaps.append(str(exc))
         rows = []
@@ -274,6 +278,8 @@ async def run(ctx: StepContext) -> dict:
             sort.append({"column": column, "desc": bool(s.get("desc"))})
         elif isinstance(s, dict):
             ignored.append(f"sort {s.get('column')} (unknown column{available})")
+    # A discovered kind's columns are the server's own; the default orders are about the catalog's.
+    sort = sort or (table.default_sort(display, cols) if display != "Event" or not found else [])
     select = []
     for name in query.get("columns") or []:
         column = _column(name, cols)
@@ -284,10 +290,12 @@ async def run(ctx: StepContext) -> dict:
 
     result = table.apply(
         display, rows, cols, filters, sort, select or None, limit, types=types,
-        identity=table.DISCOVERED_IDENTITY if found else None, max_chars=table.MAX_RESULT_CHARS if found else None,
+        identity=table.DISCOVERED_IDENTITY if found else None,
     )
-    if found and result["returned"] < min(result["matched"], limit):
-        notes.append(f"rows were cut at {result['returned']} to keep the result under {table.MAX_RESULT_CHARS} characters; narrow the query to see the rest")
+    kept = await asyncio.to_thread(table.carried, result["rows"])
+    if kept < result["returned"]:
+        result.update(rows=result["rows"][:kept], returned=kept, truncated=True)
+        notes.append(f"the table is larger than one result can carry: its first {kept} rows are returned; narrow the query to see the rest")
     if incomplete:
         # The API had more than one read takes: `matched` counts only what was read.
         listed_kind = "Pod" if kind == catalog.CONTAINER else display

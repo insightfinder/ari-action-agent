@@ -156,7 +156,7 @@ class Expose(PlannedAction):
             "operations": [{"verb": "create", "apiVersion": "v1", "kind": "Service", "namespace": namespace, "name": service, "body": body}],
             "action_name": f"expose {what} as {service_type} Service {service} ({shown_ports})",
             "before": {"service": None},
-            "after": {"service": service, "type": service_type, "selector": selector, "ports": ports, "pods": sorted(meta(p).get("name") for p in pods)[:50]},
+            "after": {"service": service, "type": service_type, "selector": selector, "ports": ports, "pods": sorted(meta(p).get("name") for p in pods)},
             "risks": risks,
             "risk_tier": "low",
             "target": {"kind": kind, "namespace": namespace, "name": name},

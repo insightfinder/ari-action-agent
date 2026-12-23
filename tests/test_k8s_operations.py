@@ -8,6 +8,7 @@ test_k8s_client.py.
 
 import base64
 import json
+import random
 import sys
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from test_k8s_capabilities import ScriptedLLM, _change, _ctx, _resolved  # noqa:
 from k8s_agent import actions, meta as k8s_meta, stepkit  # noqa: E402
 from k8s_agent.actions import kube_operations, request_level  # noqa: E402
 from k8s_agent.capabilities import apply_approved_change, propose_change, read_resources  # noqa: E402
-from k8s_agent.tools import catalog, client, discovery, kube_read, operations, read, rollout, sealing, typed_objects, write  # noqa: E402
+from k8s_agent.tools import carry, catalog, client, discovery, kube_read, operations, read, rollout, sealing, table_filters, typed_objects, write  # noqa: E402
 
 KEY = "test-sealing-key-0123456789-abcdefghij"  # gitleaks:allow
 # Nothing a scrubbing pattern recognises: only literal replacement can keep it out of an answer.
@@ -1176,7 +1177,7 @@ async def test_full_objects_are_scrubbed(cluster):
 @pytest.mark.asyncio
 async def test_logs_watch_raw_and_api_resources_are_reads(cluster):
     result = await read_resources.run(_read_ctx(
-        "logs of checkout-1, watch pods, version, kinds",
+        "the last 50 lines of the log of checkout-1 from the last 10 minutes, watch pods, version, kinds",
         {"verb": "logs", "namespace": "shop", "name": "checkout-1", "container": "app", "tailLines": 50, "sinceSeconds": 600},
         {"verb": "watch", "kind": "Pod", "namespace": "shop", "timeoutSeconds": 5},
         {"verb": "raw", "path": "/version"},
@@ -1208,11 +1209,133 @@ async def test_exec_is_not_a_read_and_errors_are_gaps(cluster):
 
 
 @pytest.mark.asyncio
-async def test_a_large_list_is_cut_and_says_so(cluster):
-    cluster.objects["ConfigMap"] = [_configmap(f"cm-{i}", {"text": "word " * 400}) for i in range(120)]
-    result = await read_resources.run(_read_ctx("list configmaps", {"verb": "list", "kind": "cm", "namespace": "shop", "limit": 500}))
+async def test_a_read_is_whole_unless_the_request_states_a_number(cluster):
+    cluster.objects["ConfigMap"] = [_configmap(f"cm-{i}", {"text": "word " * 400}) for i in range(620)]
+    listing = {"verb": "list", "kind": "cm", "namespace": "shop", "limit": 50}
+    log = {"verb": "logs", "namespace": "shop", "name": "checkout-1", "tailLines": 200}
+    result = await read_resources.run(_read_ctx("list configmaps, and the log of checkout-1", listing, log))
     out = result["resources"]["reads"][0]["result"]
-    assert out["truncated"] is True and out["of"] == 120 and 0 < out["returned"] < 120 and len(json.dumps(out)) <= 90_000
+    assert out["count"] == len(out["items"]) == 620 and out["incomplete"] is False and "truncated" not in out
+    assert cluster.log_calls[-1]["tail_lines"] is None and result["resources"]["gaps"] == []
+    stated = await read_resources.run(_read_ctx("list 50 configmaps", listing))
+    assert stated["resources"]["reads"][0]["result"]["count"] == 50
+
+
+@pytest.mark.asyncio
+async def test_reads_larger_than_one_result_are_cut_as_little_as_needed_and_say_so(cluster, monkeypatch):
+    noise = random.Random(1)
+    cluster.objects["ConfigMap"] = [_configmap(f"cm-{i}", {"text": " ".join(f"{noise.getrandbits(40):x}" for _ in range(50))}) for i in range(200)]
+    cluster.logs["checkout-1"] = "\n".join(f"line {i} {noise.getrandbits(80):x}" for i in range(4000))
+    monkeypatch.setattr(carry, "MAX_PACKED_BYTES", 60_000)
+    result = await read_resources.run(_read_ctx(
+        "list configmaps, the log of checkout-1, the version", {"verb": "list", "kind": "cm", "namespace": "shop"},
+        {"verb": "logs", "namespace": "shop", "name": "checkout-1"}, {"verb": "raw", "path": "/version"}))
+    listed, log, version = [r["result"] for r in result["resources"]["reads"]]
+    assert listed["truncated"] is True and listed["of"] == 200 and 0 < listed["returned"] < 200
+    # Of a log the newest lines are kept, inside its fence.
+    assert log["truncated"] is True and "line 3999 " in log["log"] and "line 0 " not in log["log"]
+    assert log["log"].startswith(stepkit.UNTRUSTED_BEGIN) and log["log"].endswith(stepkit.UNTRUSTED_END) and "earlier characters left out" in log["log"]
+    assert "truncated" not in str(version).replace("'truncated': False", "") and any("larger than one result can carry" in g for g in result["resources"]["gaps"])
+    assert 30_000 < carry.packed(result["resources"]["reads"]) <= 60_000
+
+
+@pytest.mark.parametrize("number, request_, stated", [
+    (10, "the last 10 events", True), (10, "the last ten events", True), (1000, "1,000 lines", True), (100, "a hundred lines", True),
+    (300, "three hundred lines", True), (12, "a dozen pods", True), (10.0, "10 pods", True), (1, "show the latest event", True), (1, "just one pod", True),
+    (50, "show the events", False), (5, "the last 50 events", False), (1, "show the latest events", False), (True, "1 pod", False), (200, "port 100,200", True),
+])
+def test_a_count_is_stated_in_digits_or_words(number, request_, stated):
+    assert table_filters.number_stated(number, request_) is stated
+
+
+@pytest.mark.parametrize("request_, kind, count", [
+    ("show the full yaml of 3 configmaps in namespace shop", "configmaps", 3), ("the yaml of 3 config maps", "ConfigMap", 3), ("show ten network policies", "NetworkPolicy", 10),
+    ("list 10 running pods", "Pod", 10), ("show the last 1,000 lines", "lines", 1000), ("get 2 ingresses", "Ingress", 2), ("the last 5 warning events", "events", 5),
+    ("list 3 certificates", "certificates.cert-manager.io", 3), ("show all configmaps", "configmaps", None), ("are 3 pods down in shop?", "Pod", None),
+    ("list pods with more than 3 restarts", "Pod", None), ("show the last 10 minutes of events", "events", None), ("why are 2 of 3 pods down", "Pod", None),
+    ("list pods on 3 nodes", "Pod", None), ("show 2 pods and then list 5 pods", "Pod", None), ("show pods with 2 containers", "Pod", None),
+])
+def test_the_count_a_request_states_for_a_kind(request_, kind, count):
+    assert table_filters.stated_count(request_, kind) == count
+
+
+@pytest.mark.parametrize("request_, read_, field, count", [
+    ("the yaml of 3 configmaps", {"verb": "list", "kind": "configmaps"}, "limit", 3), ("the last 20 lines of the log of p", {"verb": "logs", "name": "p"}, "tailLines", 20),
+    ("the first 20 lines of the log of p", {"verb": "logs", "name": "p"}, "headLines", 20), ("describe pod p with its last 2 events", {"verb": "describe", "kind": "Pod", "name": "p"}, "maxEvents", 2),
+    ("the last 2 revisions of web", {"verb": "rollout-history", "name": "web"}, "limit", 2), ("show 5 kinds", {"verb": "api-resources"}, "limit", 5),
+])
+def test_a_count_the_model_left_out_is_taken_from_the_request(request_, read_, field, count):
+    assert read_resources._with_stated_count(read_, request_) == {**read_, field: count}
+    assert read_resources._with_stated_count(read_, "show it") == read_
+
+
+async def _one_read(request_, read_):
+    [answer] = (await read_resources.run(_read_ctx(request_, read_)))["resources"]["reads"]
+    return answer["request"], answer["result"]
+
+
+@pytest.mark.asyncio
+async def test_every_read_is_whole_and_takes_a_stated_number(cluster):
+    cluster.logs["checkout-1"] = "\n".join(f"line {i}" for i in range(300))
+    # The API lists events by name: the newest ones are not its first.
+    cluster.objects["Event"] = [{**fx.event("BackOff", "checkout-1", f"event {i}", minutes_ago=(i * 7) % 30), "metadata": {"name": f"e{i:02d}", "namespace": "shop"}} for i in range(30)]
+    ages = {f"event {i}": (i * 7) % 30 for i in range(30)}
+    seen = lambda rows: [ages[next(m for m in sorted(ages, key=len, reverse=True) if m in r["message"])] for r in rows]  # noqa: E731
+
+    listing = {"verb": "list", "kind": "Event", "namespace": "shop", "limit": 4}
+    _, whole = await _one_read("list the events", listing)
+    _, some = await _one_read("the last 4 events in shop", listing)
+    assert whole["count"] == 30 and seen(some["items"]) == [0, 1, 2, 3] and some["incomplete"] is True
+
+    described = {"verb": "describe", "kind": "Pod", "namespace": "shop", "name": "checkout-1", "maxEvents": 3}
+    _, whole = await _one_read("describe pod checkout-1", described)
+    _, some = await _one_read("describe pod checkout-1 with its last 3 events", described)
+    assert len(whole["events"]) == whole["events_total"] == some["events_total"] == 30 and seen(some["events"]) == [2, 1, 0]
+
+    kinds = {"verb": "api-resources", "limit": 2}
+    _, whole = await _one_read("which kinds are served", kinds)
+    _, some = await _one_read("show 2 of the kinds served", kinds)
+    assert "of" not in whole and some["resources"] == whole["resources"][:2] and some["of"] == len(whole["resources"]) > 2
+
+    head = {"verb": "logs", "namespace": "shop", "name": "checkout-1", "headLines": 5}
+    _, whole = await _one_read("the log of checkout-1", head)
+    _, some = await _one_read("the first five lines of the log of checkout-1", head)
+    assert whole["log"].count("line ") == 300 and some["log"].split("\n")[1:-1] == [f"line {i}" for i in range(5)]
+    assert some["log"].startswith(stepkit.UNTRUSTED_BEGIN) and some["log"].endswith(stepkit.UNTRUSTED_END)
+
+    text = {"verb": "raw", "path": "/metrics", "limit": 1}
+    assert "apiserver_requests" in (await _one_read("show /metrics", text))[1]["text"]
+    assert "apiserver_requests" not in (await _one_read("the first 1 lines of /metrics", text))[1]["text"]
+
+    since = {"verb": "logs", "namespace": "shop", "name": "checkout-1", "sinceSeconds": 600}
+    assert "sinceSeconds" not in (await _one_read("the log of checkout-1", since))[0]
+    assert (await _one_read("the log of checkout-1 of the last 10 minutes", since))[0]["sinceSeconds"] == 600
+
+
+@pytest.mark.asyncio
+async def test_more_reads_than_one_answer_makes_are_a_gap(cluster):
+    reads = [{"verb": "get", "kind": "Pod", "namespace": "shop", "name": "checkout-1"}] * (read_resources.MAX_READS + 3)
+    result = await read_resources.run(_read_ctx("show the pods", *reads))
+    assert len(result["resources"]["reads"]) == read_resources.MAX_READS and any("last 3 were not made" in g for g in result["resources"]["gaps"])
+
+
+@pytest.mark.asyncio
+async def test_a_long_command_output_is_whole_and_one_no_result_can_carry_is_shortened(monkeypatch):
+    results = [{"index": 0, "outcome": "done", "result": {"exit_code": 0, "stdout": stepkit.untrusted_block("row of output\n" * 100_000)}}]
+    assert carry.fit_texts(results) == (results, False)
+    monkeypatch.setattr(carry, "MAX_PACKED_BYTES", 40_000)
+    noise = random.Random(1)
+    results[0]["result"]["stdout"] = stepkit.untrusted_block(" ".join(f"{noise.getrandbits(40):x}" for _ in range(50_000)) + " the end")
+    [entry], cut = carry.fit_texts(results)
+    assert cut is True and entry["outcome"] == "done" and entry["result"]["stdout"].endswith("the end\n" + stepkit.UNTRUSTED_END)
+    assert entry["result"]["stdout"].startswith(stepkit.UNTRUSTED_BEGIN)
+
+
+def test_the_summary_prompt_gets_the_end_of_a_long_log():
+    log = stepkit.untrusted_block("\n".join(f"line {i}" for i in range(50_000)))
+    seen = stepkit.prompt_view({"read_resources": {"resources": {"reads": [{"result": {"log": log}}]}}})["read_resources"]["resources"]["reads"][0]["result"]["log"]
+    assert len(seen) < 25_000 and "line 49999\n" in seen and "line 0\n" not in seen
+    assert seen.startswith(stepkit.UNTRUSTED_BEGIN) and seen.endswith(stepkit.UNTRUSTED_END) and "bounded_for_this_summary" in seen
 
 
 # ---------------------------------------------------------------- edge cases

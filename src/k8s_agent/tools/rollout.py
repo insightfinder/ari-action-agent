@@ -253,7 +253,7 @@ def assess(dep: dict, target: dict, pods: list[dict], sched_events: list[dict], 
     new_pods = _new_pods(pods, applied_at)
     failing = _failing(new_pods)
     if failing:
-        return {"done": True, "status": "new_pods_failing", "failing": failing[:10], "replicas": counts}
+        return {"done": True, "status": "new_pods_failing", "failing": failing, "replicas": counts}
 
     pending = _pending(new_pods)
     scheduling = None
@@ -336,7 +336,7 @@ async def wait_rollout(
                 return {
                     "done": True,
                     "status": "new_pods_failing",
-                    "failing": restarted[:10],
+                    "failing": restarted,
                     "detail": f"new pods restarted within {round(time.monotonic() - stable_since)}s of becoming ready",
                     "replicas": verdict.get("replicas"),
                     "waited_seconds": elapsed,
@@ -571,7 +571,7 @@ async def wait_pod_replaced(
         base = {"pod": pod, "replacement": sorted(p.get("name") for p in new), "waited_seconds": elapsed}
         failing = _failing(new)
         if failing:
-            return {**base, "done": True, "status": "new_pods_failing", "failing": failing[:10]}
+            return {**base, "done": True, "status": "new_pods_failing", "failing": failing}
         scheduling = await _scheduling(namespace, _pending(new))
         if scheduling and scheduling.get("stop_waiting"):
             return {**base, "done": True, "status": "unschedulable", "scheduling": scheduling}
@@ -584,7 +584,7 @@ async def wait_pod_replaced(
                     **base,
                     "done": True,
                     "status": "new_pods_failing",
-                    "failing": restarted[:10],
+                    "failing": restarted,
                     "detail": f"the replacement restarted within {round(time.monotonic() - stable_since)}s of becoming ready",
                 }
         if old_gone and any(pod_ready(p) for p in new):
@@ -772,7 +772,7 @@ async def wait_workload_rollout(
         base = {"replicas": counts, "waited_seconds": elapsed}
         failing = _failing(new)
         if failing:
-            return {**base, "done": True, "status": "new_pods_failing", "failing": failing[:10]}
+            return {**base, "done": True, "status": "new_pods_failing", "failing": failing}
         scheduling = await _scheduling(namespace, _pending(new))
         if scheduling and scheduling.get("stop_waiting"):
             return {**base, "done": True, "status": "unschedulable", "scheduling": scheduling}
@@ -783,7 +783,7 @@ async def wait_workload_rollout(
                     **base,
                     "done": True,
                     "status": "new_pods_failing",
-                    "failing": restarted[:10],
+                    "failing": restarted,
                     "detail": f"new pods restarted within {round(time.monotonic() - stable_since)}s of becoming ready",
                 }
         scaled = (target or {}).get("kind") == "replicas"
@@ -964,7 +964,7 @@ async def wait_job(
         pods = await read.list_pods(namespace, selector=f"job-name={name}")
         failing = _failing(pods)
         if failing:
-            return {**base, "done": True, "status": "new_pods_failing", "failing": failing[:10]}
+            return {**base, "done": True, "status": "new_pods_failing", "failing": failing}
         scheduling = await _scheduling(namespace, _pending(pods))
         if scheduling and scheduling.get("stop_waiting"):
             return {**base, "done": True, "status": "unschedulable", "scheduling": scheduling}
@@ -1042,7 +1042,7 @@ async def wait_drain(
         on_node = await read.list_node_pods(node)
         left = governance.drain_plan(on_node)["evict"]
         terminating = [p for p in on_node if p.get("deleting") and p.get("owner_kind") != "DaemonSet"]
-        base = {"node": node, "waited_seconds": elapsed, "remaining": sorted(f"{p['namespace']}/{p['name']}" for p in left)[:30],
+        base = {"node": node, "waited_seconds": elapsed, "remaining": sorted(f"{p['namespace']}/{p['name']}" for p in left),
                 "terminating": len(terminating)}
         if left:
             return {

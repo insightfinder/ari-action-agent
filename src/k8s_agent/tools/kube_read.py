@@ -36,7 +36,7 @@ import re
 import time
 
 from ..stepkit import cluster_message
-from . import discovery, operations, views
+from . import carry, discovery, operations, read, views
 from .client import (
     PodText,
     api_status,
@@ -48,7 +48,6 @@ from .client import (
     without_fingerprints,
 )
 from .quantities import cpu_millis, format_cpu, format_memory, memory_bytes
-from .redact import bounded
 
 READ_VERBS = (
     "get", "list", "logs", "watch", "raw", "api-resources", "describe", "explain", "wait", "diff", "top", "rollout-history",
@@ -58,17 +57,13 @@ _VERB_ALIASES = {
     "auth-can-i": "can-i", "rules": "can-i-list", "auth-can-i-list": "can-i-list", "auth-whoami": "whoami",
     "history": "rollout-history", "rollout-status": "rollout-status",
 }
-DEFAULT_LIST_ITEMS = 50
-MAX_LIST_ITEMS = 200
-# One read's answer, as JSON characters: it lands in a model prompt, an A2A artifact and Temporal history.
-MAX_RESULT_CHARS = 60_000
+# One request's reads together, as JSON characters: what the worker holds in memory (512Mi in the chart) several times over
+# while it sanitizes them. Everything that was asked for is returned below it.
+MAX_RESULT_CHARS = 8_000_000
 MAX_WAIT_SECONDS = 300
 # One watch of a wait: the API server holds it open this long unless the object changes sooner.
 _WAIT_ROUND_SECONDS = 5
-MAX_DESCRIBE_EVENTS = 50
 MAX_OWNER_DEPTH = 5
-MAX_EXPLAIN_FIELDS = 200
-MAX_HISTORY = 100
 # Fields that would make a self review about someone else. Refused, never dropped: an answer for the agent given to
 # a question about another user would be wrong.
 _IMPERSONATION = ("as", "asGroup", "asGroups", "asUid", "user", "groups", "uid", "impersonate", "extra")
@@ -78,8 +73,8 @@ _WORKLOADS = ("Deployment", "StatefulSet", "DaemonSet")
 
 
 def fit(result: dict, limit: int = MAX_RESULT_CHARS) -> dict:
-    """`result` cut to `limit`: a list loses items from its end (and says how many it had), anything else
-    becomes a preview."""
+    """`result` cut to `limit`: a list loses items from its end (and says how many it had), a log or another text its
+    oldest part, anything else becomes a preview."""
     size = len(json.dumps(result, default=str))
     if size <= limit:
         return result
@@ -93,10 +88,27 @@ def fit(result: dict, limit: int = MAX_RESULT_CHARS) -> dict:
                     break
                 kept.append(item)
             return {**result, key: kept, "truncated": True, "returned": len(kept), "of": len(result[key])}
+    for key in ("log", "text"):
+        if isinstance(result.get(key), str):
+            over = size - limit + 200
+            return {**result, key: carry.shorten(result[key], max(1, len(result[key]) - over)), "truncated": True}
     return {"truncated": True, "size": size, "preview": json.dumps(result, default=str)[: limit // 2]}
 
 
-def _limit(value, default: int = DEFAULT_LIST_ITEMS, maximum: int = MAX_LIST_ITEMS) -> int:
+def fit_together(results: list) -> tuple:
+    """`(results, cut)`: the answers of one request, the largest of them cut (`fit`) until one result can carry them all."""
+    results, cut = list(results), False
+    for _ in range(20):
+        packed = carry.packed(results)
+        if packed <= carry.MAX_PACKED_BYTES:
+            break
+        cut, sizes = True, [len(json.dumps(r, default=str)) for r in results]
+        share = min(0.9, 0.95 * carry.MAX_PACKED_BYTES / packed)
+        results = [fit(r, max(1_000, int(size * share))) if size * 2 >= max(sizes) else r for r, size in zip(results, sizes)]
+    return results, cut
+
+
+def _limit(value, default: int, maximum: int) -> int:
     try:
         number = int(value) if value is not None and not isinstance(value, bool) else default
     except (TypeError, ValueError):
@@ -104,10 +116,10 @@ def _limit(value, default: int = DEFAULT_LIST_ITEMS, maximum: int = MAX_LIST_ITE
     return max(1, min(number, maximum))
 
 
-async def kube_read(request: dict) -> dict:
-    """One read: `{"verb": <one of READ_VERBS>, ...}` (see the module docstring). An answer the request itself rules
-    out (an unknown kind, a missing name, a 403 or 404 from the API server) comes back as `{"error": ...}`; only a
-    failure to reach the API server raises."""
+async def kube_read(request: dict, limit: int = MAX_RESULT_CHARS) -> dict:
+    """One read: `{"verb": <one of READ_VERBS>, ...}` (see the module docstring), of at most `limit` JSON characters. An
+    answer the request itself rules out (an unknown kind, a missing name, a 403 or 404 from the API server) comes back
+    as `{"error": ...}`; only a failure to reach the API server raises."""
     kube = get_client()
     if not isinstance(request, dict):
         return {"error": "a read is an object"}
@@ -122,11 +134,11 @@ async def kube_read(request: dict) -> dict:
                 "changes, and so are portforward and cp)"
             )
         if verb in _HANDLERS:
-            return fit(await _HANDLERS[verb](kube, request))
+            return fit(await _HANDLERS[verb](kube, request), limit)
         if verb == "api-resources":
-            return fit({"resources": (await discovery.index(kube)).table()})
+            return fit(_first({"resources": (await discovery.index(kube)).table()}, "resources", request), limit)
         if verb == "raw":
-            return fit(await _raw(kube, request.get("path"), request.get("query")))
+            return fit(await _raw(kube, request.get("path"), request.get("query"), limit, request.get("limit")), limit)
         kind = await discovery.resolve(kube, request.get("kind") or ("Pod" if verb == "logs" else ""), request.get("apiVersion"))
         namespace = request.get("namespace") if kind.namespaced else None
         name = request.get("name")
@@ -143,8 +155,14 @@ async def kube_read(request: dict) -> dict:
                     "the Secrets this pod can read could not all be read, so its log could not be scrubbed of their values and "
                     "was not read")}
             text = await kube.pod_logs(namespace, name, request.get("container"), bool(request.get("previous")), request.get("tailLines"),
-                                   since_seconds=request.get("sinceSeconds"), timestamps=bool(request.get("timestamps")), scrub=literals)
-            return {"log": text}
+                                   max_bytes=limit, since_seconds=request.get("sinceSeconds"), timestamps=bool(request.get("timestamps")),
+                                   scrub=literals)
+            out = {"log": text}
+            if request.get("headLines") is not None:
+                out["log"] = _first_lines(text, request["headLines"])
+            if getattr(text, "cut", False):
+                out.update(truncated=True, note="the log is larger than one read returns: this is its newest part")
+            return fit(out, limit)
         needed = "watch" if verb == "watch" else verb
         if needed not in kind.verbs:
             raise ValueError(f"the API server does not serve {needed} for {kind.name} (it serves: {', '.join(kind.verbs) or 'nothing'})")
@@ -156,13 +174,16 @@ async def kube_read(request: dict) -> dict:
             # portforward and proxy open a connection and are never reads.
             if subresource and (subresource not in ("status", "scale") or subresource not in kind.subresource_verbs):
                 raise ValueError(f"{kind.name} has no readable subresource {subresource!r} (status and scale are read this way)")
-            return fit({"object": await PodText(kube).objects(kind, await kube.get_clean(kind, name, namespace, subresource))})
+            return fit({"object": await PodText(kube).objects(kind, await kube.get_clean(kind, name, namespace, subresource))}, limit)
         selectors = (request.get("labelSelector"), request.get("fieldSelector"))
         if verb == "watch":
             watched = await kube.watch(kind, namespace, name, *selectors, request.get("resourceVersion"), request.get("timeoutSeconds"), request.get("maxEvents"))
-            return fit(await PodText(kube).objects(kind, watched))
-        items = await PodText(kube).objects(kind, await kube.list_clean(kind, namespace, *selectors, max_items=_limit(request.get("limit"))))
-        return fit({"items": list(items), "count": len(items), "incomplete": bool(getattr(items, "incomplete", False))})
+            return fit(await PodText(kube).objects(kind, watched), limit)
+        if kind.name == "Event" and kind.group in ("", "events.k8s.io") and request.get("limit") is not None:
+            return fit(await _newest_events(kube, kind, namespace, selectors, request, limit), limit)
+        items = await PodText(kube).objects(kind, await kube.list_clean(
+            kind, namespace, *selectors, max_items=_limit(request.get("limit"), read.MAX_LISTED, read.MAX_LISTED), max_chars=limit))
+        return fit({"items": list(items), "count": len(items), "incomplete": bool(getattr(items, "incomplete", False))}, limit)
     except (ValueError, KeyError, TypeError) as exc:
         return {"error": str(exc)}
     except Exception as exc:  # noqa: BLE001
@@ -172,7 +193,32 @@ async def kube_read(request: dict) -> dict:
         raise RuntimeError(f"read failed: {safe_error(exc)}") from None
 
 
-async def _raw(kube, path, query) -> dict:
+def _first(result: dict, key: str, request: dict) -> dict:
+    """`result` with the first `limit` items of its list `key`, and how many there are (`of`), when the request has a limit."""
+    rows = result[key]
+    count = _limit(request.get("limit"), max(1, len(rows)), max(1, len(rows)))
+    return result if count >= len(rows) else {**result, key: rows[:count], "returned": count, "of": len(rows)}
+
+
+async def _newest_events(kube, kind, namespace, selectors: tuple, request: dict, limit: int) -> dict:
+    """The `limit` newest events, newest first: the API lists them by name, so its first ones are not the latest."""
+    items = await kube.list_clean(kind, namespace, *selectors, max_items=read.MAX_LISTED, max_chars=limit)
+    count = _limit(request.get("limit"), read.MAX_LISTED, read.MAX_LISTED)
+    newest = sorted(items, key=lambda e: str(views.event_time(e) or ""), reverse=True)[:count]
+    shown = await PodText(kube).objects(kind, newest)
+    return {"items": shown, "count": len(shown), "incomplete": len(items) > count or bool(getattr(items, "incomplete", False))}
+
+
+def _first_lines(text: str, count) -> str:
+    """The first `count` lines of a text, inside its fence when it has one."""
+    lines = str(text).rstrip("\n").split("\n")
+    fenced = len(lines) >= 2 and lines[0].startswith("<<<") and lines[-1].startswith("<<<END")
+    body = lines[1:-1] if fenced else lines
+    kept = body[: _limit(count, max(1, len(body)), max(1, len(body)))]
+    return "\n".join([lines[0], *kept, lines[-1]] if fenced else kept)
+
+
+async def _raw(kube, path, query, limit: int, most=None) -> dict:
     """A non-resource GET of a path that is safe to show unapproved: version, health (/healthz, /livez, /readyz),
     metrics, OpenAPI documents, API discovery (/api, /apis) and the service-account issuer's public discovery
     (/.well-known/openid-configuration, /openid/v1/jwks). Anything else (control-plane logs, /debug, /flagz,
@@ -188,7 +234,8 @@ async def _raw(kube, path, query) -> dict:
             f"{path!r} is not read without approval: control-plane logs, debug and configuration endpoints can hold sensitive "
             "data. Propose it as a change instead (a get operation of that path), which a person approves"
         ) from None
-    return await kube.raw_get(path, query)
+    out = await kube.raw_get(path, query, limit)
+    return {**out, "text": _first_lines(out["text"], most)} if most is not None and isinstance(out.get("text"), str) else out
 
 
 async def _one(kube, request: dict, verb: str):
@@ -221,7 +268,7 @@ async def _describe(kube, request: dict) -> dict:
     text = PodText(kube)
     obj = await text.objects(kind, await kube.get_clean(kind, name, namespace))
     out = {"object": obj, "owners": await _owners(kube, obj, namespace)}
-    out.update(await _events_of(kube, kind, obj, text))
+    out.update(await _events_of(kube, kind, obj, text, request.get("maxEvents")))
     if kind.name == "Pod" and not kind.group:
         out["containers"] = _container_states(obj)
     return out
@@ -239,7 +286,7 @@ async def _owners(kube, obj: dict, namespace: str | None) -> list:
         ref = next((r for r in refs if r.get("controller")), refs[0])
         entry = {k: ref.get(k) for k in ("apiVersion", "kind", "name", "uid", "controller") if ref.get(k) is not None}
         if len(refs) > 1:
-            entry["other_owners"] = [f"{r.get('kind')}/{r.get('name')}" for r in refs if r is not ref][:10]
+            entry["other_owners"] = [f"{r.get('kind')}/{r.get('name')}" for r in refs if r is not ref]
         chain.append(entry)
         if ref.get("uid") and ref["uid"] in seen:
             break
@@ -264,8 +311,8 @@ async def _owners(kube, obj: dict, namespace: str | None) -> list:
     return chain
 
 
-async def _events_of(kube, kind, obj: dict, text: PodText) -> dict:
-    """The core events about the object, oldest first, the last MAX_DESCRIBE_EVENTS of them. A cluster-scoped
+async def _events_of(kube, kind, obj: dict, text: PodText, most=None) -> dict:
+    """The core events about the object, oldest first (the last `most` of them, when given). A cluster-scoped
     object's events are looked for in every namespace (a Node's land in default).
 
     The kubelet's own events about its Node (disk pressure, a restart) carry no uid, or the node's name as one, so a
@@ -276,7 +323,7 @@ async def _events_of(kube, kind, obj: dict, text: PodText) -> dict:
     selector = ",".join(filter(None, [f"involvedObject.uid={uid}" if uid and not node else None, f"involvedObject.name={name}", f"involvedObject.kind={kind.name}"]))
     try:
         event_kind = await discovery.resolve(kube, "Event", "v1")
-        items = await kube.list_clean(event_kind, meta.get("namespace") if kind.namespaced else None, None, selector, max_items=500)
+        items = await kube.list_clean(event_kind, meta.get("namespace") if kind.namespaced else None, None, selector, max_items=read.MAX_LISTED)
         items = await text.objects(event_kind, items)
     except Exception as exc:  # noqa: BLE001
         why = _answerable(exc)
@@ -292,7 +339,7 @@ async def _events_of(kube, kind, obj: dict, text: PodText) -> dict:
 
     mine = sorted((e for e in items if isinstance(e, dict) and about(e)), key=lambda e: str(views.event_time(e) or ""))
     rows = []
-    for event in mine[-MAX_DESCRIBE_EVENTS:]:
+    for event in mine[-_limit(most, max(1, len(mine)), max(1, len(mine))):]:
         source = event.get("source") if isinstance(event.get("source"), dict) else {}
         rows.append({
             "type": event.get("type"), "reason": event.get("reason"), "message": cluster_message(event.get("message")),
@@ -383,21 +430,21 @@ async def _explain(kube, request: dict) -> dict:
         walked.append(part)
     required = set(node.get("required") or [])
     fields, descriptions = [], []
-    for field, schema in list((node.get("properties") or {}).items())[:MAX_EXPLAIN_FIELDS]:
+    for field, schema in (node.get("properties") or {}).items():
         _, field_label = _shape(schema, schemas)
         fields.append({"field": field, "type": field_label, "required": field in required})
         text = _deref(schema, schemas).get("description")
         if text:
-            descriptions.append(f"{field}: {bounded(' '.join(str(text).split()), 300)}")
+            descriptions.append(f"{field}: {' '.join(str(text).split())}")
     out = {
         "kind": kind.name, "apiVersion": kind.api_version, "field": ".".join(walked) or None, "type": label,
         # Text the cluster serves (a custom resource's author wrote it): fenced like any other text from inside it.
-        "description": clean_text(str(node["description"]), limit=4000, log=False) if node.get("description") else None,
+        "description": clean_text(str(node["description"]), limit=None, log=False) if node.get("description") else None,
         "fields": fields,
-        "field_descriptions": clean_text("\n".join(descriptions), limit=40_000, log=False) if descriptions else None,
+        "field_descriptions": clean_text("\n".join(descriptions), limit=None, log=False) if descriptions else None,
     }
     if isinstance(node.get("enum"), list):
-        out["enum"] = node["enum"][:50]
+        out["enum"] = node["enum"]
     return clean(None, out)
 
 
@@ -536,7 +583,7 @@ async def _current(kube, kind, namespace, name, selector, text: PodText) -> tupl
                 return {}, None
             raise
         return {(obj.get("metadata") or {}).get("uid") or name: obj}, None
-    listed = await kube.list_clean(kind, namespace, selector, None, max_items=MAX_LIST_ITEMS)
+    listed = await kube.list_clean(kind, namespace, selector, None, max_items=read.MAX_LISTED)
     version = getattr(listed, "resource_version", None)
     items = await text.objects(kind, listed)
     return {(o.get("metadata") or {}).get("uid") or (o.get("metadata") or {}).get("name"): o for o in items}, version
@@ -657,7 +704,7 @@ async def _diff(kube, request: dict) -> dict:
         raise ValueError(f"no diff can be shown for {operations.label(op)} ({why}); propose it as a change instead")
     shown = operations.display(op)
     if operations.shown_size(shown) > MAX_RESULT_CHARS // 2:
-        # A read's answer is bounded (`fit`), and it is read by a model: a change this large is shown whole only as a proposal.
+        # Beside the operation, the answer holds its diff.
         raise ValueError(
             f"no diff can be shown for {operations.label(op)}: it is {operations.shown_size(shown)} characters as shown, more than a "
             f"read returns of one operation ({MAX_RESULT_CHARS // 2}); propose it as a change instead, where it is shown whole"
@@ -695,7 +742,7 @@ async def _diff(kube, request: dict) -> dict:
         out["risks"].append(item["message"])
         out["risk_tier"] = operations.raise_tier(out["risk_tier"], item["level"])
     if not op.get("subresource") and isinstance(answer, dict):
-        out["diff"] = operations.settle_diff(operations.diff(before, answer), op)
+        out["diff"] = operations.settle_diff(operations.diff(before, answer, limit=None, chars=None), op)
     return out
 
 
@@ -716,7 +763,7 @@ async def _top(kube, request: dict) -> dict:
         ), "metrics_api": False}
     namespace = None if nodes else (request.get("namespace") or None)
     try:
-        items = await kube.list_clean(kind, namespace, request.get("labelSelector"), request.get("fieldSelector"), max_items=2000)
+        items = await kube.list_clean(kind, namespace, request.get("labelSelector"), request.get("fieldSelector"), max_items=read.MAX_LISTED)
     except Exception as exc:  # noqa: BLE001
         status = api_status(exc)
         if status in (404, 503):
@@ -745,7 +792,7 @@ async def _top(kube, request: dict) -> dict:
         rows.sort(key=lambda r: r["cpu_m" if sort == "cpu" else "memory_bytes"], reverse=True)
     for row in rows:
         row["cpu"], row["memory"] = format_cpu(row["cpu_m"]), format_memory(row["memory_bytes"])
-    limit = _limit(request.get("limit"))
+    limit = _limit(request.get("limit"), max(1, len(rows)), max(1, len(rows)))
     out = {"metrics": "nodes" if nodes else "pods", "rows": rows[:limit], "count": len(rows), "incomplete": bool(getattr(items, "incomplete", False)) or len(rows) > limit}
     if items and isinstance(items[0], dict):
         out["window"], out["timestamp"] = items[0].get("window"), items[0].get("timestamp")
@@ -757,7 +804,7 @@ async def _node_shares(kube, rows: list) -> None:
     try:
         node_kind = await discovery.resolve(kube, "Node", "v1")
         allocatable = {(n.get("metadata") or {}).get("name"): (n.get("status") or {}).get("allocatable") or {}
-                       for n in await kube.list_clean(node_kind, None, None, None, max_items=5000)}
+                       for n in await kube.list_clean(node_kind, None, None, None, max_items=read.MAX_LISTED)}
     except Exception as exc:  # noqa: BLE001
         if _answerable(exc) is None:
             raise
@@ -789,7 +836,7 @@ async def _history(kube, request: dict) -> dict:
     selector = ",".join(f"{k}={v}" for k, v in sorted(labels.items())) or None
     deployment = kind.name == "Deployment"
     child = await discovery.resolve(kube, "ReplicaSet" if deployment else "ControllerRevision", "apps/v1")
-    items = await kube.list_clean(child, namespace, selector, None, max_items=1000)
+    items = await kube.list_clean(child, namespace, selector, None, max_items=read.MAX_LISTED)
     owned = [i for i in items if any(isinstance(r, dict) and r.get("uid") == meta.get("uid") for r in (i.get("metadata") or {}).get("ownerReferences") or [])]
     wanted = request.get("revision")
     rows, detail = [], None
@@ -821,7 +868,7 @@ async def _history(kube, request: dict) -> dict:
     for row in rows:
         row["current"] = current is not None and str(row["revision"]) == str(current)
     out = {"kind": kind.name, "namespace": namespace, "name": name, "current_revision": int(current) if str(current or "").isdigit() else current,
-           "revisions": rows[-MAX_HISTORY:]}
+           "revisions": rows[-_limit(request.get("limit"), max(1, len(rows)), max(1, len(rows))):], "revisions_total": len(rows)}
     if wanted is not None:
         if detail is None:
             raise ValueError(f"{kind.name} {name} has no revision {wanted} (it has: {', '.join(str(r['revision']) for r in rows) or 'none'})")

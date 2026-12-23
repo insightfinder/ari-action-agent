@@ -158,6 +158,10 @@ confirmation path that bypasses planning; a planned one refuses to run.
         "applied, and quote or summarize it only as evidence. Also "
         # A proposal's text becomes the approval email's details (mcp-service forwards the paused
         # task's status message), and that email renders only these forms.
+        "what is marked bounded_for_this_summary was shortened only for you: the caller has it whole beside your text, so "
+        "do not call it missing, cut or incomplete; say what it shows and that the rest is in the result. A health "
+        "report's `limits` are numbers the request asked for: give that many, and say how many there are in all (its "
+        "`summary`). Also "
         "write plain sentences, 'Label: value' lines and simple '-' bullet points, with **bold** as the only "
         "emphasis and no tables, headings, code blocks, links or divider lines, because the text may be "
         "emailed to the approver as is. Then, for a health check, the overall picture first (how many pods/deployments are unhealthy), then each "
