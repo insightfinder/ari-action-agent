@@ -9221,6 +9221,20 @@ they passed. The fixtures match deploy/k8s-agent-e2e again.
 - `tools/workdir.py` uses `common/sandbox_user.py` when the branch has it (II-25859; staging and test do, main does
   not yet). Drop the ImportError fallback once main has it.
 
+Added 2026-12-23, after the first live run on test (chart oncallari 0.3.27, images 2612230324-test):
+- The first `skip_pr` run (AI-WatchTower-Backend staging, tomcat-embed-core 11.0.27 to 11.0.29) completed in 11m17s
+  with the expected two-line pom.xml change. About ten of those minutes were opencode at full CPU doing nothing useful.
+- Cause: opencode 1.18.31 installs `@opencode-ai/plugin` into its config directory at every start (`config.ts`,
+  `npm.ts`), in process and with no switch. Our config directory is new for each request, and the sandboxed path
+  (II-25859) also gives each request a new HOME, so there is never an npm cache. Meanwhile the event loop is blocked:
+  a finished mvn stayed a zombie until the install ended. This affects every kind that runs opencode.
+- `common/opencode_runtime.skip_plugin_install` writes what opencode checks before it installs. Recheck
+  `Npm.install` when raising the opencode version: if the check changes, the stall returns silently.
+- Measured in the test worker pod with a stand-in model server, cpu per 5 s: without an npm cache 87-136% and still
+  going after 62 s; with one, about 30 s of it; with the install skipped, 2% from the tenth second on.
+- Ruled out before that: size of the models.dev catalog, file watcher, default plugins, fff search, snapshots.
+- Still to do: the reply of a `skip_pr` run does not say whether the build passed.
+
 Verified: new unit tests (tests/test_cve_*.py) on Python 3.12, on main's code and on staging's; every other test file
 gives the same result with and without the change on Windows. `triage` and the edit check were run read-only against
 the real InfrastructureCore, with test, staging and dev set back to the commits before their jackson fixes: 18797 and
