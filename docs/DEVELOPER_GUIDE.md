@@ -741,6 +741,9 @@ that cannot finish still opens it, marked as not verified.
 - `pull_request`: `{url, branch}`
 - `cve_report`: `{repo, branch, manifest, findings: [{package, cves, status, ...}]}` with
   `status` one of `to_fix`, `already_fixed`, `open_pr`, `no_fix_released`
+- `build`: `{status}`, one of `passed`, `failed`, `inconclusive`, `skipped`.
+  Absent when nothing was edited or the build step was cut off, so only
+  `passed` means the change builds. The reply says the same in words
 - `pending_action`, with `options.require_approval`: the task ends in
   `TASK_STATE_INPUT_REQUIRED` with the branch pushed, and is approved exactly
   like the on-call agent's; `approved_pull_request` follows.

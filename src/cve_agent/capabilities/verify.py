@@ -12,8 +12,10 @@ from ..conventions import BUILD_CHECKS
 
 async def run(ctx: StepContext) -> dict:
     check = BUILD_CHECKS.get(ctx.results["triage"]["kind"])
-    if ctx.results["generate_change"]["status"] != "changed" or not check:
+    if ctx.results["generate_change"]["status"] != "changed":
         return {"status": "skipped"}
+    if not check:
+        return {"status": "skipped", "build": {"status": "skipped"}}
     instruction = (
         f"A dependency version was changed in {ctx.results['triage']['manifest']}. Check that the project still "
         f"builds: {check}. Do not run the test suite and do not edit any file. If a dependency cannot be resolved "
@@ -21,4 +23,5 @@ async def run(ctx: StepContext) -> dict:
         "the local cache and try again. Run at most three build commands. End your response with a line reading exactly 'RESULT: PASS' if the build "
         "succeeded, or 'RESULT: FAIL' otherwise, followed by the failure output."
     )
-    return await shared_verify.run(replace(ctx, params={"instruction": instruction}))
+    result = await shared_verify.run(replace(ctx, params={"instruction": instruction}))
+    return {**result, "build": {"status": result["status"]}}

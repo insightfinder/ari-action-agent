@@ -7151,6 +7151,15 @@ Added 2026-12-23, after the first live run on test (chart oncallari 0.3.27, imag
 - Ruled out before that: size of the models.dev catalog, file watcher, default plugins, fff search, snapshots.
 - Still to do: the reply of a `skip_pr` run does not say whether the build passed.
 
+Added 2026-12-23, second live run and the build result (images 2612231157-test):
+- The same `skip_pr` request with the install skipped completed in 2m41s instead of 11m17s, with the same upgrade:
+  `generate_change` took 17s (279s before) and `verify` 138s (about 390s), two builds of about a minute each.
+- That reply did not say how the build went, which closes the "Still to do" above: the reply now states it whenever a
+  file was edited, and it no longer points at a pull request's CI when no pull request was opened.
+- New artifact `build` (`verify.build`). It is absent when Temporal cuts `verify` off, because the workflow then writes
+  the step's result itself; only `passed` may be read as "it builds".
+- Not verified live yet: the new reply and artifact, and a run that opens a pull request.
+
 Verified: new unit tests (tests/test_cve_*.py) on Python 3.12, on main's code and on staging's; every other test file
 gives the same result with and without the change on Windows. `triage` and the edit check were run read-only against
 the real InfrastructureCore, with test, staging and dev set back to the commits before their jackson fixes: 18797 and

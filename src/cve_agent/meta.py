@@ -42,6 +42,7 @@ META = AgentMeta(
         "pull_request": "publish_pr.pr",
         "approved_pull_request": "open_approved_pr.pr",
         "cve_report": "triage.report",
+        "build": "verify.build",
     },
     confirm_capability="open_approved_pr",
     fixed_plan=_fixed_plan,
