@@ -14,7 +14,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 
-from . import amounts, quantities, table
+from . import amounts, catalog, quantities, table
 
 _ORDER = (">", ">=", "<", "<=")
 _NULLS = frozenset({"null", "none", "unset", "not set", "nil", "<none>"})
@@ -36,13 +36,17 @@ def word_in(word, request: str) -> bool:
     return bool(text) and any(re.search(pattern, form) is not None for form in (said, plain_numbers(said)))
 
 
-_UNITS = ("two", "three", "four", "five", "six", "seven", "eight", "nine")
-_NUMBER_WORDS = {
-    **{word: n for n, word in enumerate(_UNITS, 2)}, "ten": 10, "eleven": 11, "twelve": 12, "dozen": 12, "fifteen": 15, "twenty": 20, "thirty": 30,
-    "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
-}
-_HUNDREDS = re.compile(rf"(?<![\w-])(?:(?:(?P<n>{'|'.join(_UNITS)})|an?|one)\s+)?(?P<unit>hundred|thousand)(?![\w-])")
-_NUMBER_WORD = re.compile(rf"(?<![\w-])(?:an?\s+(?=dozen))?({'|'.join(_NUMBER_WORDS)})(?![\w-])")
+_UNITS = {word: n for n, word in enumerate(("one", "two", "three", "four", "five", "six", "seven", "eight", "nine"), 1)}
+_TEENS = {word: n for n, word in enumerate(
+    ("ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"), 10)}
+_TENS = {word: n for n, word in zip(range(20, 100, 10), ("twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"))}
+_ANY_UNIT, _ANY_TEEN = "|".join(_UNITS), "|".join(_TEENS)
+_BELOW_100 = rf"(?:(?:{'|'.join(_TENS)})(?:[\s-](?:{_ANY_UNIT}))?|{_ANY_TEEN}|{_ANY_UNIT})"
+_HUNDREDS = rf"(?:(?:{_ANY_UNIT}|an?)\s+)?hundred(?:\s+(?:and\s+)?{_BELOW_100})?"
+_NUMBER_WORDS = re.compile(
+    rf"(?<![\w-])(?:(?:(?:{_BELOW_100}|an?)\s+)?thousand(?:\s+(?:and\s+)?(?:{_HUNDREDS}|{_BELOW_100}))?|{_HUNDREDS}"
+    rf"|(?:(?:{_ANY_UNIT}|an?)\s+)?dozen|{_BELOW_100})(?![\w-])"
+)
 # "the latest event", "just one pod": how a request says 1.
 _ONE = re.compile(
     r"\b(?:one|single|last|latest|newest|oldest|first|most\s+recent|biggest|largest|highest|busiest)\s+(?:[a-z-]+\s+){0,2}?"
@@ -50,28 +54,172 @@ _ONE = re.compile(
 )
 
 
+def _in_digits(words: str) -> str:
+    """"twenty-five" as "25", "two hundred and ten" as "210". A lone "one" stays: it is as often a pronoun as a count."""
+    if words == "one":
+        return words
+    total, part = 0, 0
+    for word in re.split(r"[\s-]+", words):
+        if word in ("hundred", "dozen"):
+            part = (part or 1) * (100 if word == "hundred" else 12)
+        elif word == "thousand":
+            total, part = (part or 1) * 1000, 0
+        else:  # "a", "an" and "and" add nothing
+            part += _UNITS.get(word) or _TEENS.get(word) or _TENS.get(word) or 0
+    return str(total + part)
+
+
 def numbers_in_digits(text: str) -> str:
     """`text` in lower case with its counts in plain digits: "1,000", "ten" and "a hundred" as "1000", "10" and "100"."""
-    out = plain_numbers((text or "").lower())
-    out = _HUNDREDS.sub(lambda m: str(_NUMBER_WORDS.get(m.group("n"), 1) * (100 if m.group("unit") == "hundred" else 1000)), out)
-    return _NUMBER_WORD.sub(lambda m: str(_NUMBER_WORDS[m.group(1)]), out)
+    return _NUMBER_WORDS.sub(lambda m: _in_digits(m.group(0)), plain_numbers((text or "").lower()))
+
+
+def _said(request: str) -> str:
+    return re.sub(r"\s+", " ", numbers_in_digits(request)).strip()
 
 
 # What stands before a count that says how much to return, not how many there are ("are 3 pods down?").
-_ASKS_FOR = r"\b(?:show|list|get|give|give\s+me|show\s+me|print|display|fetch|read|return|describe|only|just|at\s+most|up\s+to|last|latest|newest|recent|first|top|(?<!\d\s)of)\s+"
+ASKS_FOR = (
+    r"(?:\b(?:show|list|get|give|give\s+me|show\s+me|print|display|fetch|read|return|describe|only|just|at\s+most|up\s+to|last|latest|newest|recent|first|top"
+    r"|(?<!\d\s)(?<!\bout\s)of)\s+|\bthe\s+(?=\d+\s+(?:last|latest|newest|most\s+recent|youngest|oldest)\b))"
+)
+# Short names that are words of their own, or a unit of time ("the last 3 hr").
+_NOT_A_KIND_NAME = frozenset({"no", "so", "limits", "keda", "hr"})
+_UNIT_OF_TIME = r"(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?)"
 
 
-def stated_count(request: str, kind: str, lead: str = _ASKS_FOR) -> int | None:
+def kind_words(kind: str) -> str | None:
+    """A pattern of how people write a kind (or another counted word, "lines"), singular or plural: its name, plural and
+    short names, with or without a space ("config maps", "policies", "pvcs"). None for no name at all."""
+    word = (kind or "").strip().lower().split(".")[0]
+    names = {re.sub(r"[^a-z]", "", word)}
+    known = catalog.resolve(word)
+    if known in catalog.KINDS:
+        names |= {known.lower(), *catalog.get(known).aliases}
+    stems = set()
+    for name in names - _NOT_A_KIND_NAME:
+        if len(name) < 2:
+            continue
+        if re.search(r"(?:ies|[^aeiou]y)$", name):
+            name = re.sub(r"(?:ies|y)$", "", name)
+        elif len(name) > 3:
+            name = re.sub(r"(?<=[^s])s$", "", re.sub(r"(?<=ss)es$", "", name))
+        stems.add(r"\s?".join(name) if len(name) > 5 else name)
+    return rf"(?:{'|'.join(sorted(stems, key=lambda s: (-len(s), s)))})(?:s|es|y|ies)?\b" if stems else None
+
+
+# ---- a number that says how many there are, not how many to return
+
+_CLAUSE_END = re.compile(r"[.;:!?](?=\s|$)|,(?=\s)")
+_SHOW = r"(?:show|list|get|give|print|display|fetch|read|return|describe|include|send|see|want|need|check)"
+_ASKED_IN = re.compile(rf"(?:^|\b(?:please|and|then|also|now|just|only|you|to|me|kubectl)\s+){_SHOW}\b|\b(?:i|we)\s+(?:want|need)\b")
+_FEW = r"(?:only|just|exactly|about|around|over|at\s+(?:most|least)|up\s+to|(?:more|less|fewer)\s+than|the|first|last|latest|top)"
+# "show me only 3 ...": the verb asks for that many.
+_ASKED_FOR = re.compile(rf"(?:{_ASKED_IN.pattern})(?:\s+(?:me|us|{_FEW}))*\s+$")
+_ALL_OF = re.compile(r"\b(?:all|every|each|both)(?:\s+one)?(?:\s+of)?(?:\s+(?:the|these|those|my|our))?\s+$")
+# "the last 5 jobs", "the 5 newest pods": a selection, so a request for that many even where the sentence goes on about them.
+_SELECTED = re.compile(r"\b(?:first|last|latest|newest|recent|oldest|youngest|top|worst|biggest|largest|highest|busiest|heaviest)\s+(?:the\s+)?$")
+_SELECTED_AFTER = re.compile(r"\s+(?:last|latest|newest|(?:most\s+)?recent|oldest|youngest|worst|biggest|largest|highest|busiest|heaviest)\b")
+# "there are only 2 nodes ready", "we get 3 pods crashing", "you listed only 5 problems".
+_THERE_ARE = re.compile(
+    rf"(?:\bthere(?:\s+(?:is|are|was|were)|'s|'re)|\b(?:has|had|having|got|gets|gave|sees|saw|runs|listed|returned|showed|shows|printed|reports|reported|says|said)"
+    rf"|\b(?:we|i|they|it|that|logs?|dashboard)\s+(?:only\s+|just\s+)?(?:have|see|get|show|list|run|return|print|report))(?:\s+(?:me|us|{_FEW}))*\s+$"
+)
+# "we expect 2", "there should be 2 pods", "web is supposed to have 2 pods": how many there ought to be.
+_THERE_OUGHT = re.compile(
+    rf"(?:\bexpect(?:s|ed|ing)?(?:\s+(?:count|number|total))?(?:\s+(?:is|are|was|of|to\s+(?:be|have|see|find|get)))?|\bsupposed\s+to\s+(?:be|have|run|see|get)"
+    rf"|\b(?:should|must|ought\s+to|needs?\s+to|has\s+to|have\s+to|will|would|might|may)\s+(?:be|have|run)|\b(?:needs|requires?))(?:\s+{_FEW})*\s+$"
+)
+# "the list should have 5 pods": the answer ought to.
+_THE_ANSWER = re.compile(r"\b(?:table|list|report|output|answer|results?|reply|response|summary|overview)\s+(?:should|must|needs?|has|have|ought|is|will|would|may)\b[^.;!?]*$")
+# "can we see 5 pods", "make it show 5 pods", "a table that shows 5 pods": wanted, not there.
+_TO_BE = re.compile(
+    r"\b(?:(?:can|could|may|should|must|would|will|let|make|have|so)\s+(?:sure\s+)?(?:that\s+)?(?:we|i|it|they|that)|(?:a|an|one)\s+(?:[a-z]+\s+)?(?:table|list|report|output|summary|overview)\s+(?:that|which))"
+    r"\s+(?:only\s+|just\s+)?(?:have|has|see|get|shows?|lists?|returns?|prints?|reports?)\b[^.;!?]*$"
+)
+# "not only 5", "rather than 5 lines"; "why not list 5 pods" asks for them.
+_NOT_THAT = re.compile(
+    r"(?:(?<!\bwhy )\bnot|n't|\binstead\s+of|\brather\s+than)(?:\s+(?:show|list|give|return|print|limit|me|it|to|only|just|the|first|last|latest|top))*\s+$")
+_WHICH = re.compile(r"\b(?:which|what)\s+$")
+# The words of the thing counted, up to a verb about it; what starts another phrase ends them ("5 pods that are ...").
+_COUNTED_WORDS = (
+    r"(?:\s+(?!(?:that|which|who|whose|where|when|if|and|or|but|the|an?|this|it|its|they|you|we|i|in|on|of|for|from|with|by|at|since|as|to)\b)[a-z-]+)"
+)
+# Which ones are counted, between the counted thing and the verb: "2 pods [of web] are running", "2 [of the web pods] are up".
+_COUNTED_OF = (
+    r"(?:\s+(?:of|in|on|from|for|at|with|under|by)(?:\s+(?!(?:that|which|who|whose|where|when|if|and|or|but)\b)[\w./-]+){1,4}?)"
+)
+# "2 pods will do", "the last 20 lines are enough", "10 pods are all I need": that many are what is asked for.
+SUFFICES = (
+    r"(?:suffices?|(?:will|would|should|can|must)\s+(?:do|suffice)|(?:is|are|will\s+be|would\s+be|should\s+be|must\s+be)\s+(?:(?:more\s+than|quite|just|perfectly|totally|good)\s+)*"
+    r"(?:enough|sufficient|plenty|fine|ok|okay|good|perfect|needed|wanted|required|relevant|interesting|important|useful|of\s+interest|listed|shown|returned|displayed|printed|included|(?:what|all)\s+(?:that\s+)?(?:i|we)))\b"
+)
+_ENOUGH = re.compile(rf"^[^.;:!?,]*?\s{SUFFICES}")
+_IS_SO = re.compile(
+    rf"^{_COUNTED_WORDS}{{0,3}}?\s+(?:(?:is|are|was|were|has|have|had|do|does|did)(?:n't)?|can't|cannot|should|must|ought|expected|supposed|required|remain(?:s|ed)?|exist(?:s|ed)?"
+    r"|appear(?:s|ed)?|seem(?:s|ed)?|look(?:s|ed)?|came|went|disappeared|vanished)\b"
+)
+_OF_THEM_ARE = re.compile(rf"^{_COUNTED_WORDS}{{0,3}}?{_COUNTED_OF}{{1,2}}?\s+(?:is|are|was|were|has|have|had)(?:n't)?\b")
+_HAPPENED = re.compile(rf"^(?:{_COUNTED_WORDS}{{1,3}}?|{_COUNTED_WORDS}{{0,3}}?{_COUNTED_OF}{{1,2}}?)\s+(?:failed|crashed|died|broke|succeeded|stopped|restarted|ran|fail|crash|run|restart)\b")
+# In a clause with one of these, "list everything" is what the request does not want.
+_UNWANTED = re.compile(
+    r"\b(?:not|no|never|nobody|none|nothing|without|avoid|skip|unnecessary|needless|pointless|useless|cannot|dont|too)\b|n't\b|\b(?:instead\s+of|rather\s+than)\b")
+
+
+def _asks_for_all(text: str, noun: str | None) -> bool:
+    """Whether the request asks for all of `noun`: "list all pods", "show the whole log", "print everything". Not where it
+    says not to ("no need to list everything"), nor for all that is of some sort ("list all lines with an error")."""
+    every = rf"(?:all|every)\s+(?:(?:of\s+)?(?:the|my|our|them|these|those)\s+)?(?:[a-z-]+\s+){{0,2}}?{noun}|" if noun else ""
+    pattern = (
+        rf"\b{_SHOW}\b[^.;!?]{{0,40}}?(?<!\bof )(?<!\bin )(?<!\bfor )(?<!\bfrom )(?<!\bacross )\b(?:{every}everything\b"
+        r"|all\s+of\s+(?:them|it)\b|(?:whole|entire|full|complete)\s+(?:list|logs?|output|report|table|history|thing)\b)"
+        r"(?!\s+(?:about|else|that|which|who|whose|with|where|containing|matching|(?:is|are|was|would\s+be)(?:n't)?)\b)"
+    )
+    for m in re.finditer(pattern, text):
+        clause = max((c.end() for c in re.finditer(r"[.;:!?,](?=\s)|\bbut\b", text[: m.end()])), default=0)
+        if not _UNWANTED.search(text, min(clause, m.start()), m.end()):
+            return True
+    return False
+
+
+_AROUND = 400  # characters
+
+
+def describes(text: str, start: int, end: int, noun: str | None = None) -> bool:
+    """Whether the number at `text[start:end]` (`text` from `numbers_in_digits`, single spaces) says how many there are or how
+    long ago, not how many to return: "only 2 pods are running", "all 3 pods", "the last 10 minutes". `noun` is a pattern
+    of what it counts: "list all jobs" after "the last 2 jobs failed" asks for more than the 2. A number that could be
+    either is taken as how many to return."""
+    # What stands around the number is enough to tell: a long request would be read again for each of its numbers.
+    text, start, end = text[max(0, start - _AROUND) : end + _AROUND], min(start, _AROUND), min(start, _AROUND) + end - start
+    begins = max((m.end() for m in _CLAUSE_END.finditer(text, 0, start)), default=0)
+    ends = _CLAUSE_END.search(text, end)
+    before, after, rest = text[begins:start].lstrip(), text[end : ends.start() if ends else len(text)], text[end:]
+    if re.match(rf"\s*{_UNIT_OF_TIME}\b", after) or _NOT_THAT.search(before):
+        return True
+    selected = _SELECTED.search(before) is not None or _SELECTED_AFTER.match(after) is not None
+    if _ALL_OF.search(before) and not selected:
+        return True
+    if _ASKED_FOR.search(before) or _ENOUGH.search(after):
+        return False
+    asked = _ASKED_IN.search(before) is not None
+    told = (_THERE_ARE.search(before) is not None and not _TO_BE.search(before)) or ((_IS_SO.search(after) or _OF_THEM_ARE.search(after)) is not None and not _WHICH.search(before))
+    told = told or (_THERE_OUGHT.search(before) is not None and not _THE_ANSWER.search(before))
+    happened = not asked and _HAPPENED.search(after) is not None
+    if selected:
+        return (told or happened) and _asks_for_all(rest, noun)
+    return told or (happened and any(_ASKED_IN.search(clause.strip()) for clause in _CLAUSE_END.split(rest)[1:]))
+
+
+def stated_count(request: str, kind: str, lead: str = ASKS_FOR) -> int | None:
     """How many of `kind` ("configmaps", "Pod", "lines") the request asks for: "3 configmaps", "the last ten events".
     None when it states no such count, or two different ones."""
-    word = re.sub(r"[^a-z]", "", (kind or "").lower().split(".")[0])
-    if len(word) < 2:
+    noun = kind_words(kind)
+    if noun is None:
         return None
-    # The kind as people write it: "config maps", "policies" and "policy".
-    stem = re.sub(r"(?:ies|y)$", "", word) if re.search(r"(?:ies|[^aeiou]y)$", word) else re.sub(r"(?<=[^s])s$", "", re.sub(r"(?<=ss)es$", "", word))
-    spelled = r"\s?".join(stem)
-    found = re.findall(rf"{lead}(\d{{1,6}})\s+(?:(?!(?:seconds?|minutes?|hours?|days?|of|in|on|with)\b)[a-z-]+\s+){{0,2}}?{spelled}(?:s|es|y|ies)?\b", re.sub(r"\s+", " ", numbers_in_digits(request)))
-    counts = {int(n) for n in found} - {0}
+    said = _said(request)
+    found = re.finditer(rf"{lead}(\d{{1,6}})\s+(?:(?!(?:{_UNIT_OF_TIME}|of|in|on|with|for|from|by|the|a|each|every)\b)[a-z-]+\s+){{0,2}}?{noun}", said)
+    counts = {int(m.group(1)) for m in found if not describes(said, *m.span(1), noun)} - {0}
     return counts.pop() if len(counts) == 1 else None
 
 
@@ -79,9 +227,44 @@ def number_stated(number, request: str) -> bool:
     """Whether the request states this count, in digits or in words. A limit nobody asked for would cut an answer."""
     if isinstance(number, bool) or not isinstance(number, (int, float, str)):
         return False
-    said = re.sub(r"\s+", " ", numbers_in_digits(request))
-    wanted = str(int(number)) if isinstance(number, float) and number == int(number) else str(number).strip()
+    said = _said(request)
+    wanted = _count_text(number)
     return word_in(wanted, request) or word_in(wanted, said) or (wanted == "1" and _ONE.search(said) is not None)
+
+
+def _count_text(number) -> str:
+    return str(int(number)) if isinstance(number, float) and number == int(number) else str(number).strip()
+
+
+def limit_stated(number, request: str, kind: str = "") -> bool:
+    """Whether the request states this number as how many of `kind` to return: stated, and not only as how many there are
+    ("list all pods, there should be 3")."""
+    if not number_stated(number, request):
+        return False
+    said, noun = _said(request), kind_words(kind)
+    places = [m.span() for m in re.finditer(rf"(?<![\w.-]){re.escape(_count_text(number))}(?![\w-]|\.\d)", said)]
+    return not places or not all(describes(said, *place, noun) for place in places)
+
+
+_NEWEST = r"(?:last|latest|newest|(?:most\s+)?recent(?:ly\s+(?:created|added|started))?|youngest)"
+
+
+# What happens to an object after it was made: "the last 3 pods that restarted" are not the 3 newest pods.
+_LATER = r"(?:restart(?:ed)?|updated?|changed?|modified|modify|rolled|scaled|touched|edited)"
+
+
+def time_order(request: str, kind: str, count: int) -> str | None:
+    """"newest" or "oldest" when the `count` objects of `kind` the request asks for are the newest or the oldest ones ("the
+    last 3 jobs", "the 5 newest pods", "the latest deployment"); None when it says neither."""
+    noun = kind_words(kind)
+    if noun is None:
+        return None
+    said, number = _said(request), rf"{_count_text(count)}\s+"
+    for order, words in (("newest", _NEWEST), ("oldest", r"oldest")):
+        placed = rf"(?:{words}\s+{number}|{number}{words}\s+" + (rf"|{words}\s+(?!\d))" if _count_text(count) == "1" else ")")
+        if re.search(rf"\b{placed}(?:(?!(?:{_UNIT_OF_TIME}|of|in|on|with|{_LATER})\b)[a-z-]+\s+){{0,2}}?{noun}(?!\s+(?:(?:that|which|to|to\s+be|were|was|have|has|had|got|been)\s+)*{_LATER}\b)", said):
+            return order
+    return None
 
 
 def plain_numbers(text: str) -> str:

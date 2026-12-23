@@ -9337,3 +9337,72 @@ last 5 events, top 5, 3 ConfigMaps, 30 log lines, 2 revisions. Peak memory since
 
 Not verified: no run through ARI chat, none on a cluster without metrics-server (unit test only), the memory for several of the largest results at once was not measured in
 the container, and a large command output was tested only with fakes.
+
+## 2026-12-23 - Second full review of the k8s agent, and the fixes (II-25901)
+
+A review of the whole branch (code, tests, fixtures, docs), the fixes, then a review of the fixes and a second round. What a
+caller sees is in the history of docs/K8S_AGENT_INTERFACE.md (2026-12-23); this is what changed inside and why.
+
+Reading the request (the cause of most wrong proposals):
+
+- `tools/request_places.py` (new) is the one reader of the namespaces a request mentions. Each is attached to the object,
+  set aside (left alone, or where another thing is) or unclear. Before, a namespace said without the word was ignored and
+  the default one was changed. Unclear, or several attached: a change is refused. For a workload the model is asked, and
+  one unclear namespace is used when it reads the same one. It is long because it reads free text; extend it with a test on both
+  sides, and let new cases end up unclear rather than attached.
+- A stated kind that does not match, a workload in another namespace than the one named, and several containers with none
+  named are refusals now; they were proposals about something else.
+- Several changes in one request become one generic proposal. A typed action that cannot hold a stated field goes the
+  generic way instead of dropping it. Names a request excludes are never targets.
+- Direction words ("scale up ... by 2"), "newest/oldest N", and numbers that only describe the cluster are read in code
+  (`tools/amounts.py`, `tools/table_filters.py`).
+
+Writes and streams (`tools/client.py`, `write.py`, `operations.py`):
+
+- No redirect is followed. A pod or Service behind the API server's proxy could answer a proxied request with a redirect to
+  the API server, which was then sent with the agent's own credentials (reproduced on kind: a GET returned the
+  namespace's Secrets, a DELETE deleted a ConfigMap).
+- No write is sent twice; urllib3 re-sent one after a dropped connection. Reads of the API server are asked again.
+- exec, attach and port-forward run on our own websocket loop with one deadline and a byte limit. The client library read
+  the whole output first: `yes` ran for 50 s and took 3.1 GB, now it stops at the limit (0.1 s, 87 MB). An exec that ends
+  without an exit code is failed, or unknown when the connection was lost; it was reported as done.
+- An approval is refused when what the change replaces or names by position changed since the proposal.
+
+`common/` (every agent kind):
+
+- `redaction.py`: status words, code, test ids and object names are no longer masked; credentials after `Authorization: Basic`,
+  `Token` and others are. The first version of this fix showed credentials that were masked before; it was turned round, so that
+  only a closed set of clear cases stays readable.
+- A cancel that crosses the start of a confirmed run stops that run (the task was cancelled while the change went on). A
+  cancel of a run that has ended waits for its result, which was lost before.
+- A paused task leaves the API's memory after 10 minutes. Results of 1 MB and more are published one at a time.
+- `pyproject.toml`: a bare `pytest` collects `tests/` only.
+
+Tests changed openly, besides new ones: two sidecar tests now name the container, "restart checkout on staging" moved to the
+requests without a place, "web can't reach the api in namespace staging" expects shop/web, seven redaction samples that
+were readable are masked, and the test of a request whose answer is lost uses a proxied GET, since plain reads are asked again.
+
+Memory: the API holds a result several times while publishing it. A table of 20,000 rows brought it to about 450 MB, three at
+once to about 590 MB (on a laptop). test runs it with 512Mi; 1Gi is the safer value, to be set in the fluxcd repos.
+
+Verified: unit suite on Python 3.12, 6216 passed, 114 skipped. `tests/integration/fullstack`: 45 passed. `tests/integration/kind` on a
+local 3-node cluster: 66 passed. Both integration runs were before the last fix below, which only touches `table_filters.py`.
+
+Verified (live on test, images `2612230638-k8s-e2e`: `origin/test` plus this branch): `scripts/k8s_agent_live_test.py --allow-writes
+--allow-cluster-scope` with claude-haiku-5-5, all 240 scenarios, none skipped: 239 passed, 1 failed. The failure was a bug of the agent:
+"Only 2 pods of e2e-plain are running. List all pods ..." returned 2 pods, since "of e2e-plain" between the count and the verb hid that
+the number describes the cluster. Fixed in `table_filters.py` (`_OF_THEM_ARE`) with unit tests on both sides. With the fix deployed (images
+`2612231045-k8s-e2e`) 55 scenarios were run again (all that read health, tables, objects or counts, plus the agent card, one scale and
+`late_pvc_terminating`): 55 passed, the fixed one with 41 of 41 pods. The other 185 were not run again on the second image.
+
+An earlier, stopped run had one failure, `late_pvc_terminating` with an HTTP 500. The API had logged no such request, and the local
+`kubectl proxy` had logged a reset connection at that moment; it passed in the full run and in the last one.
+
+After that run: a redirect's `Location` is shown only when it is written as a URL, since a pod writes it, and Secret values are
+masked in their percent-encoded forms too (`client._shown_location`, `scrub_forms`). Unit tests only, not run live.
+
+Left on test: the fixtures in `ari-k8s-e2e`. The hand-set images were replaced by `2612231157-test` the same day, which does not have
+these fixes yet.
+
+Not verified: a websocket through an HTTP proxy, a cluster that speaks only the older websocket protocol (v4), and the API's memory in the
+container with several of the largest results at once.

@@ -297,23 +297,32 @@ entirely) is HTTP 404 `TASK_NOT_FOUND`.
 
 - **A second, unrelated message on the same paused `task_id`** (not a
   confirm — some other question or request) is accepted normally and
-  runs an ordinary new planning turn on that task. If that turn ends
-  without a new proposal, the task is in a terminal state and the
-  earlier proposal can no longer be confirmed; if it proposes again, the
-  task pauses with a new `pending_action`. The chat gateway tells the
+  runs an ordinary new planning turn on that task. It does not confirm
+  the pending proposal. If that turn ends without a new proposal, the
+  task is in a terminal state and the earlier proposal can no longer be
+  confirmed; if it proposes again, the task pauses with a new `pending_action`. The chat gateway tells the
   user so (`STALE_PROPOSAL_NOTE` in `src/chat_gateway/bridge.py`).
-- **Sending the same `confirm_pending_action` twice**, after the first
-  one already resolved the task to a terminal state, is refused at the
-  SDK level (a terminal-state task refuses a further `message/send` for
-  that `task_id`). Two confirms sent at once were tried live against the
-  k8s kind (`docs/MEMORY.md`, 2026-10-16): the change was written once
-  and the task ended `COMPLETED`. On-call's `publish_pr` looks up an
-  existing open pull request for the branch before creating one. Still,
-  send one confirm and wait for its result before considering a retry.
+- **Sending the same `confirm_pending_action` twice** runs the change
+  once. The confirmation is recorded on the task before the change
+  starts, and what the repeat gets depends on when it arrives:
+  - while the task still waits, or at the same moment as the first one
+    at the same API process: it is refused with "This confirmation was
+    refused and nothing was changed: this pending action has already
+    been confirmed once.", and the task is not failed;
+  - while the change is running: it starts nothing and is answered with
+    the task as it is;
+  - after the task ended: the A2A SDK refuses it (HTTP 400, "terminal
+    state").
+
+  Wait for the answer to the first confirmation instead of sending it
+  again. The rare case of a confirmation recorded but never started is
+  in [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md), section 11.
+  On-call's `publish_pr` also looks up an existing open pull request for
+  the branch before creating one.
 - **Whether a paused task survives an API restart depends on the
   deployment.** With `TASK_STORE_ROOT` unset the API keeps tasks in
   `InMemoryTaskStore`, and a restart loses the paused task: a confirm
-  afterwards is refused with HTTP 404 for the task. With
+  afterwards is HTTP 404 `TASK_NOT_FOUND`. With
   `TASK_STORE_ROOT` set (the Helm chart mounts a volume for it), tasks
   are also written to disk and survive a restart; they are pruned after
   `TASK_STORE_MAX_AGE_SECONDS` (default 7 days)

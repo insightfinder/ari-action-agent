@@ -346,7 +346,11 @@ prompt. See `docs/design.md` §7 for how that's implemented.
 `context_id` (and, to continue the same task rather than start a new one,
 the same `task_id`) — the task store gives you history within that task's
 lifetime. It survives a restart of the agent process only when
-`TASK_STORE_ROOT` is set.
+`TASK_STORE_ROOT` is set. The API keeps a paused task in memory for 10 minutes
+and then answers from the task store (without `TASK_STORE_ROOT`, the in-memory
+store still holds it). It publishes results of about 1 MB and more one at a
+time, so that several large ones do not take the memory of the process together;
+smaller ones wait for nothing.
 
 ## 6. Cancelling a task
 
@@ -355,8 +359,11 @@ POST /tasks/{id}:cancel
 ```
 
 Cancels the underlying Temporal workflow, also after a restart of the API,
-and marks the task `TASK_STATE_CANCELED`. If Temporal cannot be reached the
-call fails and the task is unchanged: cancel again.
+and marks the task `TASK_STATE_CANCELED`. A cancel that arrives while a
+confirmed run is being started waits for the start and then stops the run. If
+Temporal cannot be reached the call fails and the task is unchanged, its run
+still followed: cancel again. A cancel of a run that has already ended waits
+until its result is on the task, and is then refused as for any finished task.
 
 ## 7. Errors
 
@@ -544,6 +551,10 @@ and fixtures: `deploy/k8s-agent-e2e/`; live scenarios:
 `scripts/k8s_agent_live_test.py`; sample client:
 `docs/examples/k8s_sample_client.py`.
 
+Memory of the API process: results are whole, so a large one costs memory there.
+A table of 20,000 rows brought it to about 450 MB, three at once to about 600 MB
+(measured on a laptop, not in the container).
+
 ### Worker settings
 
 Environment variables of the k8s worker pod (the API process reads none of them; its settings are in section 11):
@@ -569,7 +580,11 @@ operator's side; the caller's side is in docs/K8S_AGENT_INTERFACE.md section 3.
 **Every control here is off until its setting is set**: a deployment that sets none of them
 authenticates with `x-api-key` and confirms with a bare
 `confirm_pending_action {id}`, exactly as §2 and §9/§10 describe. The
-Kubernetes agent's chart turns them on, because that agent changes a cluster.
+Kubernetes agent's chart leaves them off too. A deployment turns them on in its
+values: `ariK8sAgent.api.security` (`apiKeyIds`, `trustedProxyCidrs`,
+`lockout.maxFailures`, `auditLog`), `ariK8sAgent.writes`
+(`switchConfigMap.name`, or `enabled: false`) and
+`ariK8sAgent.agentApiKeysSecret.mountAsFile` for the key file.
 
 **The `k8s` kind is the exception: it has no unconfigured mode.** With `AGENT_KIND=k8s` the API
 does not start with the built-in development API key accepted, or with no API key at all. The
@@ -792,6 +807,30 @@ tears down what it started; `FULLSTACK_KEEP=1` keeps the stack for the next run,
 (for iterating on the tests only), and `FULLSTACK_DIR` (default
 `$TMPDIR/ari-fullstack`) holds the kubeconfig, the generated keys (0600) and
 each run's API logs and `tree-state.json` (which tree the run tested).
+
+### Kind integration tests
+
+`tests/integration/kind` runs the k8s worker's reads, proposals and applies
+against a real API server (66 tests, several minutes). Skipped unless
+`K8S_KIND_KUBECONFIG` names a kubeconfig made for them: every context in it must
+be named `kind-*` and its API server must be on a loopback address, anything
+else is refused before a request is sent. The default kubeconfig, `KUBECONFIG`
+and in-cluster credentials are never read.
+
+The cluster is one control plane and two workers, without metrics-server, whose
+nodes can pull `registry.k8s.io/pause:3.9`, `registry.k8s.io/pause:3.10` and
+`busybox:1.36`. It gets the Flux CustomResourceDefinitions only, no Flux
+controllers (without them the Flux tests are skipped):
+
+```bash
+export K8S_KIND_KUBECONFIG="${TMPDIR:-/tmp}/ari-kind.kubeconfig"
+printf '%s\n' 'kind: Cluster' 'apiVersion: kind.x-k8s.io/v1alpha4' \
+  'nodes: [{role: control-plane}, {role: worker}, {role: worker}]' |
+  kind create cluster --name ari --kubeconfig "$K8S_KIND_KUBECONFIG" --config -
+flux install --export | yq 'select(.kind == "CustomResourceDefinition")' |
+  kubectl --kubeconfig "$K8S_KIND_KUBECONFIG" --context kind-ari apply --server-side -f -
+python -m pytest -q tests/integration/kind -p no:cacheprovider
+```
 
 ## 12. The CVE agent (`cve` kind)
 

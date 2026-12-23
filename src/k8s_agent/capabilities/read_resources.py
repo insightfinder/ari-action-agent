@@ -22,7 +22,7 @@ bounded read like the others, which the model and the plan cannot turn into anyt
 The model only says which reads the request asks for. Each one goes through `kube_read`, that is through the
 client's sanitized verbs: a Secret's values are masked ("[MASKED len<16 hmac=...]"), credentials elsewhere
 are scrubbed, and logs and other free text are fenced as untrusted. Every answer is whole: a list ends early or a log is
-its last lines only when the request states a number, or past what the worker can hold (`kube_read.MAX_RESULT_CHARS`) or
+its first or last lines only when the request states how many to return (a number that says how many there are does not), or past what the worker can hold (`kube_read.MAX_RESULT_CHARS`) or
 one result can carry (`tools/carry.py`), and then the answer says so. Nothing here needs an approval because nothing here can change the cluster or run anything in it; exec, attach and proxy are not
 reads and are proposed through `propose_change`.
 """
@@ -38,7 +38,7 @@ from common.llm_json import extract
 from ..stepkit import finish, options, refusal, request_only, request_text, scrubbed_errors
 from ..tools import policy, table_filters
 from ..tools.client import clean_value, safe_error
-from .find_workload import _NOT_A_NAMESPACE, _stated_namespaces
+from ..tools.request_places import NOT_A_NAMESPACE, stated_namespaces
 from .query_resources import _ALL_NAMESPACES
 from ..tools.kube_read import MAX_RESULT_CHARS, fit, fit_together
 
@@ -82,20 +82,27 @@ async def _features(ctx: StepContext, request: dict, limit: int) -> dict:
     return fit(result, limit)
 
 
+# What stands before the count of a top request, besides "top": "the 3 nodes using the most memory", "which 5 pods use ...".
+_TOP_COUNT = rf"(?:{table_filters.ASKS_FOR}|\b(?:the|which|what)\s+|^)"
+
+
 def _top_read(prompt: str, default_ns: str | None) -> dict:
     """The `top` read a top request asks for, from its words: nodes or pods, the namespace it names, the sort, how many."""
     text = table_filters.numbers_in_digits(prompt)
-    nodes = bool(re.search(r"\btop\s+(?:\d+\s+)?nodes?\b|\bkubectl\s+top\s+nodes?\b", text))
-    stated = sorted(_stated_namespaces(prompt))
-    sort = "memory" if re.search(r"\b(?:memory|mem|ram)\b", text) else ("cpu" if re.search(r"\bcpu\b", text) else None)
+    nodes = policy.asks_top_nodes(prompt)
+    stated = sorted(stated_namespaces(prompt))
+    sort = "memory" if re.search(r"\b(?:memory|mem|ram)\b", text) else ("cpu" if re.search(r"\b(?:cpu|busiest|heaviest)\b", text) else None)
     read = {"verb": "top", "kind": "nodes" if nodes else "pods"}
     if not nodes:
         read["namespace"] = stated[0] if len(stated) == 1 else default_ns
         if re.search(r"\bcontainers?\b", text):
             read["containers"] = True
-    count = re.search(r"\btop\s+(\d{1,6})\b|(?<![\w.-])(?<!than )(?<!with )(?<!over )(\d{1,6})\s+(?:[a-z]+\s+){0,2}(?:pods?|nodes?|containers?)\b", text)
-    if count and int(count.group(1) or count.group(2)):
-        read["limit"] = int(count.group(1) or count.group(2))
+    top = re.search(r"\btop\s+(\d{1,6})\b(?!\s+(?:seconds?|minutes?|hours?|days?)\b)", text)
+    count = int(top.group(1)) if top else (
+        table_filters.stated_count(prompt, "nodes" if nodes else "pods", _TOP_COUNT) or (None if nodes else table_filters.stated_count(prompt, "containers", _TOP_COUNT))
+    )
+    if count:
+        read["limit"] = count
         sort = sort or "cpu"  # the first N of an unsorted list are not the top N
     if sort:
         read["sortBy"] = sort
@@ -107,6 +114,21 @@ _COUNTED = {
     "list": ("limit", None), "watch": ("maxEvents", "events"), "describe": ("maxEvents", "events"), "logs": ("tailLines", "lines"),
     "rollout-history": ("limit", "revisions"), "api-resources": ("limit", "kinds"),
 }
+
+
+def _counts(read: dict, field: str) -> str:
+    """What a number field of a read counts, as a request names it."""
+    if field in ("tailLines", "headLines") or _verb(read) == "raw":
+        return "lines"
+    counted = "events" if field == "maxEvents" else _COUNTED.get(_verb(read), (None, None))[1]
+    return counted or str(read.get("kind") or "")
+
+
+def _stated_only(read: dict, prompt: str) -> dict:
+    """The read without the numbers the request does not state as how many to return."""
+    if _verb(read) in _SELF_REVIEWS:
+        return read
+    return {k: v for k, v in read.items() if k not in _STATED or table_filters.limit_stated(v, prompt, _counts(read, k))}
 
 
 def _with_stated_count(read: dict, prompt: str) -> dict:
@@ -124,7 +146,7 @@ def _with_stated_count(read: dict, prompt: str) -> dict:
 
 _TOP_PLACE = re.compile(r"(?<![\w-])(?:in|within|from|of|for)\s+(?:the\s+)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?![\w-]|\.\w)")
 # What stands there without being a place: "in terms of memory", "of the cluster", "for each node".
-_NOT_A_PLACE = _NOT_A_NAMESPACE | frozenset(
+_NOT_A_PLACE = NOT_A_NAMESPACE | frozenset(
     "cluster namespace namespaces ns terms total order descending ascending use usage consumption cpu memory mem ram pod pods node nodes container "
     "containers workload workloads deployment statefulset daemonset now last past me us resource resources millicores cores mi gi mib gib".split()
 )
@@ -133,7 +155,7 @@ _NOT_A_PLACE = _NOT_A_NAMESPACE | frozenset(
 async def _top_place(ctx: StepContext, read: dict) -> list[str]:
     """Narrows a `top` read of pods to the namespace the request names without saying "namespace" ("top pods in shop"),
     once the cluster has one of that name; says what is not one instead of dropping it."""
-    if read["kind"] != "pods" or _stated_namespaces(ctx.prompt):
+    if read["kind"] != "pods" or stated_namespaces(ctx.prompt):
         return []
     if _ALL_NAMESPACES.search(ctx.prompt):
         read["namespace"] = None  # the caller's default does not narrow it
@@ -218,16 +240,15 @@ async def run(ctx: StepContext) -> dict:
         parsed = {}
     gaps: list[str] = []
     wanted = parsed.get("reads") if isinstance(parsed, dict) else None
-    wanted = [r for r in wanted if isinstance(r, dict)] if isinstance(wanted, list) else []
+    wanted = [_stated_only(r, ctx.prompt) for r in wanted if isinstance(r, dict)] if isinstance(wanted, list) else []
     if policy.asks_top(ctx.prompt) and not any(str(r.get("verb") or "").strip().lower() == "top" for r in wanted):
         # kubectl's top is the metrics read, whatever the model chose instead (a list of the pods, for one).
         wanted = [_top_read(ctx.prompt, default_ns)]
         gaps += await _top_place(ctx, wanted[0])
-    elif policy.asks_top(ctx.prompt) and len(wanted) == 1 and wanted[0].get("limit") is None:
-        # "top 5 pods": the number is in the request, whether or not the model passed it on.
+    elif policy.asks_top(ctx.prompt) and len(wanted) == 1:
+        # "top 5 pods by memory": the number and the order are in the request, whether or not the model passed them on.
         stated = _top_read(ctx.prompt, default_ns)
-        if stated.get("limit"):
-            wanted = [{**wanted[0], "limit": stated["limit"], "sortBy": wanted[0].get("sortBy") or stated["sortBy"]}]
+        wanted = [{**wanted[0], **{k: stated[k] for k in ("limit", "sortBy") if stated.get(k) and not wanted[0].get(k)}}]
     if len(wanted) == 1:
         wanted = [_with_stated_count(wanted[0], ctx.prompt)]
     if policy.asks_rollout_status(ctx.prompt) and not any(_is_rollout_status(r) for r in wanted):
@@ -255,7 +276,11 @@ async def run(ctx: StepContext) -> dict:
             # impersonation field under any spelling) instead of answering for the agent itself.
             request = {k: v for k, v in request.items() if isinstance(k, str) and v is not None}
         else:
-            request = {k: request[k] for k in _KEYS if request.get(k) is not None and (k not in _STATED or table_filters.number_stated(request[k], ctx.prompt))}
+            request = {k: request[k] for k in _KEYS if request.get(k) is not None}
+            if verb == "list":
+                # "the last 3 jobs" are the newest ones: the API lists objects by name.
+                order = table_filters.time_order(ctx.prompt, str(request.get("kind") or ""), request["limit"]) if request.get("limit") is not None else None
+                request = {**{k: v for k, v in request.items() if k != "sortBy"}, **({"sortBy": order} if order else {})}
             if not _SINCE_STATED.search(ctx.prompt):
                 request.pop("sinceSeconds", None)
         if str(request.get("verb") or "").strip().lower().replace("_", "-") in ("wait", "rollout-status"):

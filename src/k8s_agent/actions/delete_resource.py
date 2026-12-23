@@ -4,8 +4,10 @@ cluster-scoped, as `kubectl delete` does, with what each deletion takes with it 
 - Proposed only when the request itself asks for a delete (`accepts`) and states the kind and the objects (names,
   a label selector, or every object of the kind), each checked against the words of the clause that asks for the
   delete (another change in the same request does not lend it a name). A request that narrows which objects it means
-  in any other way ("all failed pods", "all except x", "older than a day") goes the generic way, which can write a
-  field selector or the names; it is never read as every object of the kind. Taking a part out of a named object ("remove
+  in any other way ("all failed pods", "all except x", "older than a day", a field selector) goes the generic way, which
+  can write a field selector or the names; it is never read as every object of the kind. An object the request says to
+  leave ("x but not y") is never deleted, whatever the model read. A namespace the request names is the one used, and a
+  request about every namespace goes the generic way: neither becomes the default namespace. Taking a part out of a named object ("remove
   container sidecar from deployment checkout") changes that object and is not a delete. The kind is resolved through
   API discovery, custom resources included.
 - A pod a Deployment, StatefulSet or DaemonSet owns goes to `delete_pod`, which verifies the replacement; any other
@@ -28,7 +30,7 @@ import time
 from ..stepkit import name_list
 from ..tools import governance, operations, policy
 from ..tools.typed_objects import ADMISSION_KINDS
-from .planned import Refuse, default_namespace, kind_words, stated, writes_kind
+from .planned import Refuse, default_namespace, every_namespace, kind_phrases, kind_words, left_out, request_namespace, said_namespaces, stated, writes_kind
 from .request_level import RequestAction, stated_number, strings
 
 # Not a removal of something inside an object (a label, an annotation, a taint, an env var, a finalizer, a key, a
@@ -41,7 +43,8 @@ _PART_OF_AN_OBJECT = (
     r"(?![^.\n]{0,60}\b(?:labels?|annotations?|taints?)\s+(?:from|off|on)\b)"
     # "remove container sidecar from deployment checkout": a part taken out of a named object, which is changed, not
     # deleted. "from namespace shop", "from the cluster" and "from node x" still say where the object to delete is.
-    r"(?![^.\n]{0,60}\bfrom\s+(?!(?:the\s+)?(?:namespace|ns|cluster|node)\b)(?:the\s+)?(?!the\b)[a-z][\w.-]*\s+(?!(?:namespace|ns|cluster)\b)[\w.-]+)"
+    # "Apart from that" and "aside from x" take nothing out.
+    r"(?![^.\n]{0,60}(?<!\bapart\s)(?<!\baside\s)\bfrom\s+(?!(?:the\s+)?(?:namespace|ns|cluster|node)\b)(?:the\s+)?(?!the\b)[a-z][\w.-]*\s+(?!(?:namespace|ns|cluster)\b)[\w.-]+)"
 )
 _DELETE_WORDS = (re.compile(rf"(?i)(?P<verb>\b(?:delete|remove|destroy|purge)\b{_PART_OF_AN_OBJECT}|删除|删掉)"),)
 _ALL_WORDS = re.compile(r"(?i)(--all\b|\ball\b|\bevery\b|所有|全部)")
@@ -71,6 +74,12 @@ _PLAIN = frozenset(
     "a an in inside within from on at namespace ns cluster whole entire this that there with which have having carrying has whose where are is "
     "label labels labelled labeled selector selectors matching match matches selected by objects object resources resource and".split()
 )
+# kubectl flags that do not choose among the objects. One with a value is here without it: a value the model read is taken
+# out of the request before, so one that is left was not read, and the flag then counts as a choice.
+_HARMLESS_FLAGS = re.compile(r"(?<!\S)(?:--(?:all|wait|now|force|timeout|ignore-not-found)(?:=\S*)?|--(?:namespace|selector|cascade|grace-period)=?|-[nl]=?)(?=\s|$)")
+_DRY_RUN = re.compile(r"(?i)(?<!\S)--dry-run(?!=(?:none|false)\b)")
+# "Every pod in the cluster": all namespaces, unless the request names one.
+_IN_THE_CLUSTER = re.compile(r"(?i)\b(?:in|on|of|from|across)\s+(?:the|this|our|my)\s+(?:\w+\s+)?cluster\b|集群")
 _PROPAGATION = {"foreground": "Foreground", "background": "Background", "orphan": "Orphan"}
 _SYSTEM_NAMESPACES = ("kube-system", "kube-public", "kube-node-lease", "default")
 _WORKLOAD_POD_OWNERS = ("ReplicaSet", "StatefulSet", "DaemonSet")
@@ -261,22 +270,31 @@ class DeleteResource(RequestAction):
         return prompt if _DELETES_WHAT_WAS_NAMED.search(clause) and not _OTHER_CHANGE.search(prompt) else clause
 
     @staticmethod
-    def _narrowed(prompt: str, clause: str, kind: str, p: dict) -> bool:
+    def _narrowed(prompt: str, clause: str, kind: str, p: dict, namespace: str | None) -> bool:
         """Whether the request chooses among the objects of the kind by anything but a label selector and a namespace: a
         word that leaves some out, or any word that such a request does not need."""
         if _NARROWS.search(prompt):
             return True
         rest = clause
-        for text in (p.get("propagation_quote"), p.get("grace_period_quote"), p.get("label_selector"), p.get("namespace"), p.get("apiVersion")):
+        for text in (p.get("propagation_quote"), p.get("grace_period_quote"), p.get("label_selector"), p.get("apiVersion")):
             if isinstance(text, str) and text.strip():
                 rest = rest.replace(text.strip(), " ")
-        rest = re.sub(r"--?[A-Za-z][\w-]*(?:=\S*)?|删除|删掉|所有|全部|命名空间|[的里下中]", " ", rest)
+        if namespace:
+            rest = re.sub(rf"(?<![\w-]){re.escape(namespace)}(?![\w-])", " ", rest)
+        rest = re.sub(r"删除|删掉|所有|全部|命名空间|[的里下中]", " ", _HARMLESS_FLAGS.sub(" ", rest))
         kinds = {k for word in (kind, *kind_words(kind)) for k in (word.lower(), operations.kind_name(word).lower())}
         words = [w.strip("'\"`()[]").lower() for w in re.split(r"[\s,.:;!?，。：；！？]+", rest)]
         words = [w for w in words if w and w not in _PLAIN]
         # What is left must write the kind and nothing else, as one word or several ("config maps").
         left = "".join(words).replace("-", "")
         return bool(left) and not any(re.fullmatch(rf"{re.escape(k)}(?:e?s)?|{re.escape(k[:-1])}ies", left) for k in kinds if k)
+
+    @staticmethod
+    async def _other_namespaces(ctx, namespace: str) -> set[str]:
+        try:
+            return set(await ctx.tool("namespace_names")() or []) - {namespace}
+        except Exception:  # noqa: BLE001 — without the list, the name is taken as the one of this namespace
+            return set()
 
     async def plan_request(self, ctx, target, params):
         p, prompt = params, ctx.prompt or ""
@@ -285,10 +303,40 @@ class DeleteResource(RequestAction):
         if not kind_word or not writes_kind(prompt, kind_word):
             raise Refuse("Which kind of object to delete is not stated in the request, so nothing was proposed. Name the kind and the objects, e.g. \"delete configmap app-config in namespace shop\".")
         names, selector = strings(p.get("names")), str(p.get("label_selector") or "").strip()
+        if _DRY_RUN.search(clause):
+            raise Refuse("The request asks for a dry run (--dry-run), which deletes nothing, so nothing was proposed. Every proposal is dry-run before it is shown; ask for the delete without the flag to have one.")
+        given = str(p.get("namespace") or "").strip()
+        kept, unclear = left_out(prompt, names, kind_word)
+        if kept and given:
+            # "Delete x in shop; x must stay in team-a": the one of another namespace is left alone.
+            kept, unclear = left_out(prompt, names, kind_word, elsewhere=await self._other_namespaces(ctx, given))
+        if kept:
+            # Named only to be left alone: the others are deleted, or all but these the generic way.
+            if p.get("all") is True or _ALL_WORDS.search(clause):
+                return {"result": None}
+            if unclear:
+                raise Refuse(f"The request names {', '.join(unclear)} to be deleted and also says to leave it alone, so nothing was proposed. "
+                             "Say which objects to delete, naming only those.")
+            names = [n for n in names if n not in kept]
+            if not names:
+                return {"result": None}
+        # The objects, or the kind where all of them are meant ("all configmaps from team-a").
+        said = await said_namespaces(ctx, given, names=names or kind_phrases(prompt, kind_word))
+        named = said.attached
+        if names and len(named) > 1:
+            return {"result": None}  # one delete here has one namespace
+        unsure = None
+        try:
+            namespace = await request_namespace(ctx, given, said=said)
+        except Refuse as refused:
+            if not said.unclear or named:
+                raise
+            # Only a namespaced kind has to have it: judged once the kind is known.
+            namespace, unsure = given or default_namespace(ctx), refused
         # "All ConfigMaps labelled app=x" is those of the selector.
         every = p.get("all") is True and bool(_ALL_WORDS.search(clause)) and not selector
         several = p.get("all") is True or selector or _ALL_WORDS.search(clause) or writes_kind(clause, kind_word, plural_only=True)
-        if not names and several and writes_kind(clause, kind_word) and self._narrowed(prompt, clause, kind_word, p):
+        if not names and several and writes_kind(clause, kind_word) and self._narrowed(prompt, clause, kind_word, p, namespace):
             return {"result": None}
         unstated = [n for n in names if not stated(prompt, n)] + ([selector] if selector and selector not in prompt else [])
         if unstated:
@@ -300,10 +348,6 @@ class DeleteResource(RequestAction):
                          "Ask for the delete on its own, naming the kind and the objects.")
         if sum(map(bool, (names, selector, every))) != 1:
             raise Refuse(f"Which {kind_word} objects to delete is not clear: name them, give a label selector, or ask for all of them. Nothing was proposed.")
-        namespace = str(p.get("namespace") or "").strip()
-        if namespace and not stated(prompt, namespace):
-            raise Refuse(f"Namespace {namespace} is not written in the request. Nothing was proposed.")
-        namespace = namespace or default_namespace(ctx)
         options = self._options(p, prompt)
 
         # An API version only as the request writes it: the model's guess could pick another group's kind of that name.
@@ -313,6 +357,10 @@ class DeleteResource(RequestAction):
         kind = found.get("kind") or {}
         if found.get("error") and not kind:
             raise Refuse(f"Nothing was proposed: {found['error']}.")
+        if kind.get("namespaced") and (every_namespace(prompt) or (not names and not named and not p.get("namespace") and _IN_THE_CLUSTER.search(clause))):
+            return {"result": None}
+        if unsure and kind.get("namespaced"):
+            raise unsure
         if "delete" not in kind.get("verbs", ["delete"]):
             raise Refuse(f"The API server does not serve delete for {kind['name']}. Nothing was proposed.")
         if found.get("error"):

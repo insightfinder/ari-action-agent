@@ -8,7 +8,7 @@ can run for half an hour, and the record that it was accepted must not depend on
 living that long.
 
 Never in an event: API keys, tokens, request bodies, prompts, header values. Caller-supplied
-strings (a token's `sub`, an approver, an id) are cut and stripped of control characters, so a
+strings (an id, a path) are cut and stripped of control characters, so a
 crafted value cannot forge a second log line.
 """
 

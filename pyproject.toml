@@ -15,7 +15,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "openai>=3.14",
     "anthropic>=1.6",
-    "a2a-sdk[fastapi]>=1.1",
+    "a2a-sdk[fastapi]>=1.4.1",
     "cryptography>=42",
     "opentelemetry-api>=1.37",
     "opentelemetry-sdk>=1.37",
@@ -55,6 +55,7 @@ mcp = [
 ]
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 markers = [
     "fullstack: local full-stack end-to-end test (kind, Temporal, the worker pod); runs only with FULLSTACK=1, see docs/DEVELOPER_GUIDE.md",
 ]

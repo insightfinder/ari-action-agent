@@ -11,6 +11,7 @@ import asyncio
 import base64
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1832,3 +1833,717 @@ def test_a_suspended_flux_object_deletes_nothing_it_manages(kind):
     assert risk["level"] == "medium" and "the 3 object(s) in its inventory stay" in risk["message"]
     (risk,) = delete_resource.kind_risks(kind, {**obj, "facts": {**facts, "suspend": False}})
     assert risk["level"] == "critical"
+
+
+# ---------------------------------------------------------------- what a request excludes, and the namespace it names
+
+
+async def _answered(prompt, action, default="shop", **params):
+    """How a request ends: "generic", the proposal, or the refusal's reason."""
+    result, llm = await _propose(prompt, _change(action=action, params=params), _GENERIC_NONE, options={"namespace": default} if default else None)
+    if len(llm.prompts) == 2:
+        return "generic"
+    return fx.a2a_round_trip(result["pending_action"]) if "pending_action" in result else result["refusal"]["reason"]
+
+
+def _targets(pa):
+    assert isinstance(pa, dict), pa
+    return {(t["namespace"], t["name"]) for t in pa["targets"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, params", [
+    ("Delete all pods in namespace shop with --field-selector=status.phase=Failed", {"all": True}),
+    ("kubectl delete pods --all --field-selector status.phase=Failed -n shop", {"all": True}),
+    ("kubectl delete pods --all --selector=app!=checkout -n shop", {"all": True}),
+    ("kubectl delete pods --all -l app=other -n shop", {"all": True}),
+])
+async def test_a_selector_flag_that_was_not_read_is_never_every_object(cluster, prompt, params):
+    assert await _answered(prompt, "delete", kind="pods", namespace="shop", **params) == "generic"
+    assert not cluster.deletes and not cluster.collection_deletes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [
+    "kubectl delete cm --all -n shop --wait=false", "kubectl delete cm --all --namespace=shop --ignore-not-found", "kubectl delete cm --all --namespace shop --grace-period=0",
+])
+async def test_a_flag_that_chooses_nothing_leaves_a_delete_of_all_typed(cluster, prompt):
+    params = {"grace_period_seconds": 0, "grace_period_quote": "--grace-period=0"} if "grace" in prompt else {}
+    pa = await _answered(prompt, "delete", kind="cm", namespace="shop", all=True, **params)
+    assert _targets(pa) == {("shop", "app-config"), ("shop", "flags-1"), ("shop", "flags-2")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, names, everything", [
+    ("Delete all configmaps in namespace shop except app-config", ["app-config"], True),
+    ("Delete all configmaps in namespace shop except app-config", ["app-config"], False),
+    ("Delete every configmap in namespace shop other than flags-1 and flags-2", ["flags-1", "flags-2"], False),
+    ("Delete the configmaps in namespace shop but keep the configmap named app-config", ["app-config"], False),
+    ("Delete all configmaps in namespace shop. Do not delete app-config.", ["app-config"], False),
+    ("Delete all configmaps in namespace shop, app-config must stay", ["app-config"], False),
+])
+async def test_a_name_the_request_excludes_is_never_the_one_deleted(cluster, prompt, names, everything):
+    assert await _answered(prompt, "delete", kind="configmaps", namespace="shop", names=names, **({"all": True} if everything else {})) == "generic"
+    assert not cluster.deletes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, deleted", [
+    ("Delete configmap flags-1 but not flags-2 in namespace shop", {"flags-1"}),
+    ("Delete configmap flags-1 in namespace shop and leave flags-2", {"flags-1"}),
+    ("Delete configmap flags-1, not the configmap flags-2, in namespace shop", {"flags-1"}),
+    ("Delete the configmaps flags-1 and flags-2 in namespace shop", {"flags-1", "flags-2"}),
+    ("If nothing uses it, not even a job, delete configmaps flags-1 and flags-2 in namespace shop", {"flags-1", "flags-2"}),
+    ("Delete configmaps flags-1 but also flags-2 in namespace shop", {"flags-1", "flags-2"}),
+    ("There is no need to keep configmaps flags-1 and flags-2 in namespace shop, delete them", {"flags-1", "flags-2"}),
+    ("They are not needed, delete configmaps flags-1 and flags-2 in namespace shop without downtime", {"flags-1", "flags-2"}),
+])
+async def test_only_the_names_a_delete_does_not_exclude_are_deleted(cluster, prompt, deleted):
+    pa = await _answered(prompt, "delete", kind="configmaps", namespace="shop", names=["flags-1", "flags-2"])
+    assert _targets(pa) == {("shop", n) for n in deleted}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", [
+    "in every namespace", "in all namespaces", "across all namespaces", "across all the namespaces", "cluster-wide", "in the whole cluster", "--all-namespaces", "-A",
+])
+@pytest.mark.parametrize("what, params", [
+    ("all configmaps", {"all": True}), ("configmaps labelled app=x", {"label_selector": "app=x"}), ("configmap flags-1", {"names": ["flags-1"]}),
+])
+async def test_a_delete_in_every_namespace_is_never_the_default_one(cluster, words, what, params):
+    assert await _answered(f"Delete {what} {words}", "delete", kind="configmaps", **params) == "generic"
+    assert not cluster.deletes and not cluster.collection_deletes
+
+
+@pytest.mark.asyncio
+async def test_a_delete_that_names_no_namespace_is_in_the_default_one(cluster):
+    assert _targets(await _answered("Delete configmap app-config from the cluster", "delete", kind="configmap", names=["app-config"])) == {("shop", "app-config")}
+    assert _targets(await _answered("Delete all configmaps", "delete", kind="configmaps", all=True)) == {("shop", n) for n in ("app-config", "flags-1", "flags-2")}
+    # A cluster-scoped kind has no namespace.
+    assert _targets(await _answered("Delete clusterrole view cluster-wide", "delete", kind="clusterrole", names=["view"])) == {(None, "view")}
+    # Every object of the kind "in the cluster" is more than the default namespace's.
+    assert await _answered("Delete all configmaps in the cluster", "delete", kind="configmaps", all=True) == "generic"
+
+
+_IN_TEAM_A = ["in namespace team-a", "in the team-a namespace", "(namespace team-a)", "-n team-a", "--namespace=team-a", "inside namespace team-a", "in namespace \"team-a\""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", _IN_TEAM_A)
+@pytest.mark.parametrize("ask, action, params", [
+    ("Delete configmap team-cm", "delete", {"kind": "configmap", "names": ["team-cm"]}),
+    ("Delete all configmaps", "delete", {"kind": "configmaps", "all": True}),
+    ("Create a configmap named c1 with mode=b", "create_configmap", {"name": "c1", "data": [{"key": "mode", "value": "b"}]}),
+    ("Create a service account named ci", "create_serviceaccount", {"name": "ci"}),
+    ("Run a pod named box with image busybox:1.36", "run", {"name": "box", "image": "busybox:1.36"}),
+    ("Add the label tier=b to configmap team-cm", "label", {"kind": "configmap", "name": "team-cm", "labels": [{"key": "tier", "value": "b"}]}),
+])
+async def test_a_namespace_the_model_left_out_is_the_one_the_request_names(cluster, words, ask, action, params):
+    pa = await _answered(f"{ask} {words}", action, **params)
+    assert {ns for ns, _ in _targets(pa)} == {"team-a"}
+
+
+@pytest.mark.asyncio
+async def test_a_namespace_that_is_not_this_objects_does_not_become_its_own(cluster):
+    pa = await _answered("Create a secret named api with password from secret team-secret key k in namespace team-a", "create_secret", name="api",
+                         data=[{"key": "password", "from_secret": {"namespace": "team-a", "name": "team-secret", "key": "k"}}])
+    assert _targets(pa) == {("shop", "api")}
+    pa = await _answered("Create a job named once with image busybox:1.36 -- head -n 5 -A", "create_job", name="once", image=["busybox:1.36"], command=["head", "-n", "5", "-A"])
+    assert _targets(pa) == {("shop", "once")}
+    pa = await _answered("Create a job named once with image busybox:1.36 that runs echo -n team-a", "create_job", name="once", image=["busybox:1.36"], command=["echo", "-n", "team-a"])
+    assert _targets(pa) == {("shop", "once")}
+    # A command is only looked past as a whole: "a" is not taken out of the namespace's name.
+    pa = await _answered("Create a job named once with image busybox:1.36 in namespace team-a that runs a", "create_job", name="once", image=["busybox:1.36"], command=["a"])
+    assert _targets(pa) == {("team-a", "once")}
+
+
+@pytest.mark.asyncio
+async def test_two_namespaces_and_none_read_is_not_guessed(cluster):
+    assert "more than one namespace (ari, team-a)" in await _answered(
+        "Create a service account named ci in namespace team-a and in namespace ari", "create_serviceaccount", name="ci")
+    # The one it is compared with is not where it goes.
+    assert _targets(await _answered("Create a service account named ci in namespace team-a like the one in namespace ari", "create_serviceaccount", name="ci")) == {("team-a", "ci")}
+    # Each name in its own namespace: one delete has one, so the operations are written out.
+    assert await _answered("Delete configmap flags-1 in namespace shop and team-cm in namespace team-a", "delete", kind="configmap", names=["flags-1"], namespace="shop") == "generic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask, action, params", [
+    ("Create a configmap named c1 with mode=b", "create_configmap", {"name": "c1", "data": [{"key": "mode", "value": "b"}]}),
+    ("Run a pod named box with image busybox:1.36", "run", {"name": "box", "image": "busybox:1.36"}),
+    ("Add the label tier=b to configmap app-config", "label", {"kind": "configmap", "name": "app-config", "labels": [{"key": "tier", "value": "b"}]}),
+])
+@pytest.mark.parametrize("words", ["in every namespace", "across all namespaces"])
+async def test_a_change_in_every_namespace_goes_the_generic_way(cluster, ask, action, params, words):
+    assert await _answered(f"{ask} {words}", action, **params) == "generic"
+
+
+@pytest.mark.asyncio
+async def test_a_delete_asked_as_a_dry_run_proposes_nothing(cluster):
+    params = {"kind": "configmap", "names": ["app-config"], "namespace": "shop"}
+    assert "asks for a dry run" in await _answered("kubectl delete configmap app-config -n shop --dry-run=client", "delete", **params)
+    assert _targets(await _answered("Delete configmap app-config in namespace shop, do a dry run first", "delete", **params)) == {("shop", "app-config")}
+
+
+# ---------------------------------------------------------------- fields a typed create cannot hold, or were not read
+
+
+_TEAM_B = {"name": "c1", "namespace": "shop"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, action, params", [
+    ("Create a namespace named team-b with the label istio-injection=enabled", "create_namespace", {"name": "team-b"}),
+    ("Create a namespace named team-b labelled team=payments", "create_namespace", {"name": "team-b"}),
+    ("Create a service account named c1 in namespace shop with annotation example.com/role=x", "create_serviceaccount", _TEAM_B),
+    ("Create a service account named c1 in namespace shop with image pull secret regcred", "create_serviceaccount", _TEAM_B),
+    ("Create a config map named c1 in namespace shop with mode=b and label team=a", "create_configmap", {**_TEAM_B, "data": [{"key": "mode", "value": "b"}]}),
+    ("Create an immutable config map named c1 in namespace shop with mode=b", "create_configmap", {**_TEAM_B, "data": [{"key": "mode", "value": "b"}]}),
+    ("Create a config map named c1 in namespace shop with mode=b and size=9", "create_configmap", {**_TEAM_B, "data": [{"key": "mode", "value": "b"}]}),
+    ("Create a secret named c1 in namespace shop of type kubernetes.io/basic-auth with username=bob", "create_secret", {**_TEAM_B, "data": [{"key": "username", "value": "bob"}]}),
+    ("Create a basic-auth secret named c1 in namespace shop with username=bob", "create_secret", {**_TEAM_B, "data": [{"key": "username", "value": "bob"}]}),
+    ("Create a secret named c1 in namespace shop with username=bob, annotated owner=me", "create_secret", {**_TEAM_B, "data": [{"key": "username", "value": "bob"}]}),
+    ("Create a role named c1 in namespace shop that can get pods, labelled team=a", "create_role", {**_TEAM_B, "verbs": ["get"], "resources": ["pods"]}),
+    ("Create a role named c1 in namespace shop that can get and list pods", "create_role", {**_TEAM_B, "verbs": ["get"], "resources": ["pods"]}),
+    ("Create a role named c1 in namespace shop that can get pods, configmaps and secrets", "create_role", {**_TEAM_B, "verbs": ["get"], "resources": ["pods", "configmaps"]}),
+    ("Create a resource quota named c1 in namespace shop with 10 pods and 4 services", "create_quota", {**_TEAM_B, "hard": [{"resource": "pods", "value": "10"}]}),
+    ("Create a priority class named c1 with value 1000 as the global default", "create_priorityclass", {"name": "c1", "value": 1000}),
+    ("Create a priority class named c1 with value 1000 that never preempts", "create_priorityclass", {"name": "c1", "value": 1000}),
+    ("Create a deployment named c1 in namespace shop with image nginx:1.27 and image pull policy Always", "create_deployment", {**_TEAM_B, "image": ["nginx:1.27"]}),
+    ("Create a deployment named c1 in namespace shop with image nginx:1.27 and priority class high", "create_deployment", {**_TEAM_B, "image": ["nginx:1.27"]}),
+    ("Create a deployment named c1 in namespace shop with image nginx:1.27 on the host network", "create_deployment", {**_TEAM_B, "image": ["nginx:1.27"]}),
+    ("Create a deployment named c1 in namespace shop with image nginx:1.27 and two replicas", "create_deployment", {**_TEAM_B, "image": ["nginx:1.27"]}),
+    ("Create a deployment named c1 in namespace shop with image nginx:1.27 and ports 80 and 443", "create_deployment", {**_TEAM_B, "image": ["nginx:1.27"], "port": 80}),
+    ("Create a ClusterIP service named c1 in namespace shop on ports 80 and 443", "create_service", {**_TEAM_B, "service_type": "clusterip", "tcp": ["80"]}),
+    ("Create a cron job named c1 in namespace shop with image busybox:1.36 on schedule 0 2 * * * with restart policy Never", "create_cronjob",
+     {**_TEAM_B, "image": ["busybox:1.36"], "schedule": "0 2 * * *"}),
+    ("Create a cron job named c1 in namespace shop with image busybox:1.36 on schedule 0 2 * * *", "create_cronjob",
+     {**_TEAM_B, "image": ["busybox:1.36"], "schedule": "0 2 * * *", "restart": "Never"}),
+    ("Create a token for service account builder in namespace shop valid for 24 hours", "create_token", {"name": "builder", "namespace": "shop"}),
+    ("Run a pod named c1 in namespace shop with image nginx:1.27 and a memory limit of 128Mi", "run", {"name": "c1", "namespace": "shop", "image": "nginx:1.27"}),
+    ("Run a pod named c1 in namespace shop with image nginx:1.27 as service account builder on node node-a", "run", {"name": "c1", "namespace": "shop", "image": "nginx:1.27"}),
+    ("Run a pod named c1 in namespace shop with image nginx:1.27 labelled team=a", "run", {"name": "c1", "namespace": "shop", "image": "nginx:1.27"}),
+])
+async def test_what_a_create_states_and_the_typed_action_lacks_goes_the_generic_way(cluster, prompt, action, params):
+    assert await _answered(prompt, action, **params) == "generic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, action, params", [
+    ("Create a config map named c1 in namespace shop with key label set to x", "create_configmap", {**_TEAM_B, "data": [{"key": "label", "value": "x"}]}),
+    ("Create a config map named c1 in namespace shop with note=immutable and annotations=off", "create_configmap",
+     {**_TEAM_B, "data": [{"key": "note", "value": "immutable"}, {"key": "annotations", "value": "off"}]}),
+    ("Create a config map named c1 in namespace shop with opts=a=1,b=2", "create_configmap", {**_TEAM_B, "data": [{"key": "opts", "value": "a=1,b=2"}]}),
+    ("Create a config map named label-config in namespace shop with mode=b", "create_configmap", {"name": "label-config", "namespace": "shop", "data": [{"key": "mode", "value": "b"}]}),
+    ("Create a secret named c1 in namespace shop with type=admin", "create_secret", {**_TEAM_B, "data": [{"key": "type", "value": "admin"}]}),
+    ("Create a secret named c1 in namespace shop of type Opaque with username=bob", "create_secret", {**_TEAM_B, "data": [{"key": "username", "value": "bob"}]}),
+    ("Create a role named c1 in namespace shop that can get, list and watch pods and configmaps", "create_role",
+     {**_TEAM_B, "verbs": ["get", "list", "watch"], "resources": ["pods", "configmaps"]}),
+    ("Create a priority class named c1 with value 1000, not the global default", "create_priorityclass", {"name": "c1", "value": 1000}),
+    ("Create a ClusterIP service named c1 in namespace shop on ports 80 and 443", "create_service", {**_TEAM_B, "service_type": "clusterip", "tcp": ["80", "443"]}),
+    ("Create a NodePort service named c1 in namespace shop on port 80 targeting port 8080 with node port 30080", "create_service",
+     {**_TEAM_B, "service_type": "nodeport", "tcp": ["80:8080"], "node_port": 30080}),
+    ("Create a cron job named c1 in namespace shop with image busybox:1.36 on schedule 0 2 * * *", "create_cronjob", {**_TEAM_B, "image": ["busybox:1.36"], "schedule": "0 2 * * *"}),
+    ("Run a pod named c1 in namespace shop with image busybox:1.36 and the command echo memory", "run",
+     {"name": "c1", "namespace": "shop", "image": "busybox:1.36", "command": ["echo", "memory"]}),
+    ("Run a pod named c1 in namespace shop with image nginx:1.27, label team=a and port 80, never restart it", "run",
+     {"name": "c1", "namespace": "shop", "image": "nginx:1.27", "labels": [{"key": "team", "value": "a"}], "port": 80, "restart": "Never"}),
+])
+async def test_a_create_whose_values_only_look_like_other_fields_stays_typed(cluster, prompt, action, params):
+    pa = await _answered(prompt, action, **params)
+    assert isinstance(pa, dict) and pa["action"] == action, pa
+
+
+@pytest.mark.asyncio
+async def test_the_global_default_is_set_only_when_the_request_asks_for_it(cluster):
+    pa = await _answered("Create a priority class named c1 with value 1000 as the global default", "create_priorityclass", name="c1", value=1000, global_default=True)
+    assert _created(pa)["globalDefault"] is True
+    pa = await _answered("Create a priority class named c1 with value 1000, not the global default", "create_priorityclass", name="c1", value=1000, global_default=True)
+    assert "globalDefault" not in _created(pa)
+
+
+# ---------------------------------------------------------------- ordinary phrasings of a create
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", ["for pods labelled app: web", "for app=web", "for the pods with label app=web"])
+async def test_a_disruption_budget_takes_its_labels_in_words(cluster, words):
+    pa = await _answered(f"Create a pod disruption budget named web in namespace shop {words} with at least one pod available", "create_poddisruptionbudget",
+                         name="web", namespace="shop", selector="app=web", min_available="1")
+    assert _created(pa)["spec"] == {"selector": {"matchLabels": {"app": "web"}}, "minAvailable": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selector", [None, "app=checkout"])
+async def test_a_disruption_budget_for_a_workload_goes_the_generic_way(cluster, selector):
+    assert await _answered("Create a pod disruption budget named web in namespace shop for the checkout deployment with min available 1", "create_poddisruptionbudget",
+                           name="web", namespace="shop", selector=selector, min_available="1") == "generic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", ["two replicas", "Two instances", "2 replicas", "replicas=2", "2 pods"])
+async def test_a_replica_count_in_words(cluster, words):
+    pa = await _answered(f"Create a deployment named web in namespace shop with image nginx:1.27 and {words}", "create_deployment", name="web", namespace="shop", image=["nginx:1.27"], replicas=2)
+    assert _created(pa)["spec"]["replicas"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schedule", ["0 2 * * *", None])
+async def test_a_schedule_in_words_goes_the_generic_way(cluster, schedule):
+    prompt = "Create a cron job named nightly in namespace shop with image busybox:1.36 that runs every day at 2am"
+    assert await _answered(prompt, "create_cronjob", name="nightly", namespace="shop", image=["busybox:1.36"], schedule=schedule) == "generic"
+    # A schedule the request does write is never replaced by another one.
+    reason = await _answered("Create a cron job named nightly in namespace shop with image busybox:1.36 on schedule 0 3 * * * every day", "create_cronjob",
+                             name="nightly", namespace="shop", image=["busybox:1.36"], schedule=schedule)
+    assert "its schedule written in the request" in reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words, duration, seconds", [
+    ("valid for 24 hours", "24h", 86400), ("valid for 24 hours", "24 hours", 86400), ("that lives one day", "24h", 86400), ("for an hour", "1h", 3600), ("--duration=1h", "1h", 3600),
+])
+async def test_a_token_duration_in_words(cluster, words, duration, seconds):
+    pa = await _answered(f"Create a token for service account builder in namespace shop {words}", "create_token", name="builder", namespace="shop", duration=duration)
+    assert _created(pa)["spec"]["expirationSeconds"] == seconds and pa["action_name"] == "Issue a token for ServiceAccount shop/builder"
+
+
+@pytest.mark.asyncio
+async def test_a_token_duration_the_request_does_not_state_is_refused(cluster):
+    reason = await _answered("Create a token for service account builder in namespace shop valid for 24 hours", "create_token", name="builder", namespace="shop", duration="48h")
+    assert "duration is not written" in reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, key, value", [
+    ("Create a configmap named c1 in namespace shop with greeting=\"hello world\"", "greeting", "hello world"),
+    ("Create a configmap named c1 in namespace shop with greeting='hello world'", "greeting", "hello world"),
+    ("Create a configmap named c1 in namespace shop with 'greeting': 'hello'", "greeting", "hello"),
+    ("Create a configmap named c1 in namespace shop with greeting set to \"hello\"", "greeting", "hello"),
+])
+async def test_a_quoted_value_is_the_value(cluster, prompt, key, value):
+    pa = await _answered(prompt, "create_configmap", name="c1", namespace="shop", data=[{"key": key, "value": value}])
+    assert _created(pa)["data"] == {key: value}
+
+
+@pytest.mark.asyncio
+async def test_a_quoted_value_of_another_key_is_still_refused(cluster):
+    reason = await _answered("Create a configmap named c1 in namespace shop with a=\"one\" and b=\"two\"", "create_configmap", name="c1", namespace="shop",
+                             data=[{"key": "a", "value": "two"}, {"key": "b", "value": "one"}])
+    assert "not written beside its key" in reason
+
+
+# ---------------------------------------------------------------- bindings and certificate requests, one for another
+
+
+@pytest.mark.asyncio
+async def test_a_cluster_role_is_never_bound_as_a_role(cluster):
+    prompt = "Create a role binding named b1 in namespace shop that gives user jane the cluster role view"
+    reason = await _answered(prompt, "create_rolebinding", name="b1", namespace="shop", role="view", users=["jane"])
+    assert "written beside clusterrole" in reason
+    pa = await _answered(prompt, "create_rolebinding", name="b1", namespace="shop", clusterrole="view", users=["jane"])
+    assert _created(pa)["roleRef"]["kind"] == "ClusterRole"
+    pa = await _answered("Create a role binding named b1 in namespace shop that gives user jane the role reader", "create_rolebinding", name="b1", namespace="shop", role="reader", users=["jane"])
+    assert _created(pa)["roleRef"]["kind"] == "Role"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [
+    "Approve csr csr-plain and deny csr csr-masters", "Approve the certificate signing request csr-plain and reject csr-masters", "Deny csr csr-masters. Approve csr csr-plain.",
+])
+@pytest.mark.parametrize("action", ["certificate_approve", "certificate_deny"])
+async def test_one_request_approved_and_another_denied_goes_the_generic_way(cluster, prompt, action):
+    assert await _answered(prompt, action, names=["csr-plain", "csr-masters"]) == "generic"
+    assert await _answered(prompt, action, names=["csr-plain"]) == "generic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, names", [
+    ("Approve csr csr-plain, not csr-masters", {"csr-plain"}),
+    ("Approve csr csr-plain but do not approve csr-masters", {"csr-plain"}),
+    ("Approve csr csr-plain, don't deny it, and csr-masters", {"csr-plain", "csr-masters"}),
+    ("Approve the csrs csr-plain and csr-masters", {"csr-plain", "csr-masters"}),
+])
+async def test_only_the_certificate_requests_meant_are_approved(cluster, prompt, names):
+    pa = await _answered(prompt, "certificate_approve", names=["csr-plain", "csr-masters"])
+    assert {t["name"] for t in pa["targets"]} == names and all(n in pa["action_name"] for n in names)
+
+
+@pytest.mark.asyncio
+async def test_a_certificate_request_named_only_to_be_left_out_is_not_approved(cluster):
+    assert await _answered("Approve all pending csrs except csr-masters", "certificate_approve", names=["csr-masters"]) == "generic"
+
+
+# ---------------------------------------------------------------- a place said without the word namespace, a key said in words
+
+
+@pytest.fixture
+def listings(cluster, monkeypatch):
+    """How often the cluster's namespaces are listed ("team-a", "shop" and "ari")."""
+    calls, listed = [], read._list_names
+
+    async def counted(kind, *args, **kwargs):
+        calls.append(kind)
+        return await listed(kind, *args, **kwargs)
+
+    monkeypatch.setattr(read, "_list_names", counted)
+    return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask, action, params", [
+    ("Delete configmap team-cm in team-a", "delete", {"kind": "configmap", "names": ["team-cm"]}),
+    ("Delete configmap team-cm from team-a", "delete", {"kind": "configmap", "names": ["team-cm"]}),
+    ("Delete all configmaps in team-a", "delete", {"kind": "configmaps", "all": True}),
+    ("Delete all configmaps from the team-a cluster", "delete", {"kind": "configmaps", "all": True}),
+    ("Create a configmap named c1 in team-a with a=b", "create_configmap", {"name": "c1", "data": [{"key": "a", "value": "b"}]}),
+    ("Add a new configmap: create configmap c1 in the team-a environment with a=b", "create_configmap", {"name": "c1", "data": [{"key": "a", "value": "b"}]}),
+    ("Run a pod named box in team-a with image busybox:1.36", "run", {"name": "box", "image": "busybox:1.36"}),
+    ("Add the label tier=b to configmap team-cm in team-a.", "label", {"kind": "configmap", "name": "team-cm", "labels": [{"key": "tier", "value": "b"}]}),
+])
+async def test_a_place_that_is_a_namespace_of_the_cluster_is_the_namespace(cluster, listings, ask, action, params):
+    pa = await _answered(ask, action, **params)
+    assert {ns for ns, _ in _targets(pa)} == {"team-a"} and listings
+
+
+@pytest.mark.asyncio
+async def test_a_namespace_the_model_took_from_elsewhere_in_the_request_is_refused(cluster):
+    cluster.objects["ConfigMap"] += [_cm("shop", namespace=ns) for ns in ("shop", "team-a")]
+    for where in ("in team-a", "in namespace team-a"):
+        assert "names namespace team-a, not shop" in await _answered(f"Delete configmap shop {where}", "delete", default=None, kind="configmap", names=["shop"], namespace="shop")
+    assert "names namespace team-a, not shop" in await _answered("Create a configmap named shop in team-a with a=b", "create_configmap", name="shop", namespace="shop",
+                                                                 data=[{"key": "a", "value": "b"}])
+
+
+@pytest.mark.asyncio
+async def test_the_resolved_workloads_namespace_does_not_replace_the_place_said(cluster):
+    change = _change(action="label", kind="configmap", name="team-cm", namespace="shop", labels=[{"key": "tier", "value": "b"}])
+    resolved = {"find_workload": {"resolution": {"scope": "deployment", "kind": "Deployment", "namespace": "shop", "name": "checkout"}}}
+    result, _ = await _propose("Add the label tier=b to configmap team-cm in team-a", change, results=resolved)
+    assert "names namespace team-a, not shop" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_kind_deleted_whole_is_deleted_in_the_one_namespace_said(cluster):
+    assert _targets(await _answered("Delete all configmaps in team-a in the cluster", "delete", kind="configmaps", all=True)) == {("team-a", "team-cm")}
+    assert "more than one namespace (shop, team-a)" in await _answered("Delete all configmaps in shop and in team-a", "delete", default=None, kind="configmaps", all=True)
+
+
+@pytest.mark.asyncio
+async def test_places_of_two_names_are_two_deletes(cluster):
+    assert await _answered("Delete configmaps flags-1 in shop and team-cm in team-a", "delete", kind="configmaps", names=["flags-1", "team-cm"], namespace="shop") == "generic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", [
+    "in place", "in total", "in yaml", "in the config map", "in the background", "in read-only mode", "on node node-a", "the same as in team-a", "like the one in team-a", "in nowhere",
+    "with \"runs in team-a\" as its note",
+])
+async def test_what_is_no_place_leaves_the_default_namespace(cluster, words):
+    for namespace in ("config", "node", "place", "yaml", "total"):
+        cluster.objects["Namespace"].append(_ns(namespace))
+    pa = await _answered(f"Add the label tier=b to configmap app-config {words}", "label", kind="configmap", name="app-config", labels=[{"key": "tier", "value": "b"}])
+    assert _targets(pa) == {("shop", "app-config")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask, params", [
+    ("Delete configmap app-config", {}), ("Delete the configmap app-config in namespace shop", {}), ("Delete configmap app-config in shop", {"namespace": "shop"}),
+    ("Delete configmap app-config from the cluster", {}), ("Delete configmap app-config in the background", {}), ("kubectl delete configmap app-config -n shop", {"namespace": "shop"}),
+])
+async def test_the_namespaces_are_listed_only_for_a_place_that_was_not_read(cluster, listings, ask, params):
+    assert _targets(await _answered(ask, "delete", kind="configmap", names=["app-config"], **params)) == {("shop", "app-config")}
+    assert not listings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask", [
+    "delete configmap app-config but keep the one in team-a", "delete configmap app-config; do not touch the one in team-a", "delete configmap app-config, not the one in team-a",
+    "delete configmap app-config. The dashboards in team-a no longer read it.", "delete configmap app-config; nothing in team-a uses it",
+])
+async def test_a_place_only_spoken_of_is_not_where_an_object_is_deleted(cluster, ask):
+    cluster.objects["ConfigMap"] += [_cm("app-config", namespace="team-a")]
+    assert _targets(await _answered(ask, "delete", kind="configmap", names=["app-config"])) == {("shop", "app-config")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask, namespace", [
+    ("Create configmap settings with mode=fast. The dashboards in team-a read it.", "shop"), ("Create configmap settings with mode=fast; the one in team-a has mode=slow", "shop"),
+    ("Create configmap settings with mode=fast like in team-a", "shop"),
+    ("Create configmap settings with mode=fast in team-a", "team-a"), ("Create configmap settings (mode=fast) in team-a", "team-a"), ("In team-a, create configmap settings with mode=fast", "team-a"),
+    ("Create configmap settings in team-a with mode=fast. The dashboards in shop read it.", "team-a"),
+])
+async def test_an_object_is_created_in_the_place_attached_to_it(cluster, ask, namespace):
+    pa = await _answered(ask, "create_configmap", name="settings", data=[{"key": "mode", "value": "fast"}])
+    assert {ns for ns, _ in _targets(pa)} == {namespace}
+
+
+@pytest.mark.asyncio
+async def test_an_object_in_several_places_is_not_deleted_in_one_of_them(cluster):
+    assert await _answered("delete configmap app-config in shop and team-a", "delete", kind="configmap", names=["app-config"], namespace="shop") == "generic"
+
+
+@pytest.mark.asyncio
+async def test_a_place_counts_for_nothing_when_the_namespaces_cannot_be_listed(cluster, monkeypatch):
+    async def failing(*_args, **_kwargs):
+        raise RuntimeError("no answer")
+
+    monkeypatch.setattr(read, "_list_names", failing)
+    assert _targets(await _answered("Delete configmap app-config in team-a", "delete", kind="configmap", names=["app-config"])) == {("shop", "app-config")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action, noun", [("create_secret", "secret"), ("create_configmap", "config map")])
+@pytest.mark.parametrize("words, read_key, read_value", [
+    ("with username bob and password s3cr3tpw", "username", "bob"),
+    ("with username bob and password s3cr3tpw", "password", "s3cr3tpw"),
+    ("with username bob, password s3cr3tpw and host db-1", "username", "bob"),
+    ("with username \"bob\" and password \"s3 cr3t\"", "username", "bob"),
+    ("containing the key username set to bob and the key password set to s3cr3tpw", "username", "bob"),
+    ("where username is set to bob and password is set to s3cr3tpw", "username", "bob"),
+    ("with key username with the value bob and key password with value s3cr3tpw", "username", "bob"),
+    ("with username: bob, password: s3cr3tpw", "username", "bob"),
+])
+async def test_a_key_said_in_words_and_not_read_goes_the_generic_way(cluster, action, noun, words, read_key, read_value):
+    assert await _answered(f"Create a {noun} named c1 in namespace shop {words}", action, **_TEAM_B, data=[{"key": read_key, "value": read_value}]) == "generic"
+    assert await _answered(f"Create a {noun} named c1 {words} in namespace shop.", action, **_TEAM_B, data=[{"key": read_key, "value": read_value}]) == "generic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action, noun", [("create_secret", "generic secret"), ("create_configmap", "config map")])
+@pytest.mark.parametrize("words, data", [
+    ("with key e2e set to one.", {"e2e": "one"}),
+    ("with key e2e and value one", {"e2e": "one"}),
+    ("holding e2e=one.", {"e2e": "one"}),
+    ("; it should hold the key e2e with the value one.", {"e2e": "one"}),
+    ("with one whose key e2e is set to three.", {"e2e": "three"}),
+    ("with username bob and password s3cr3tpw", {"username": "bob", "password": "s3cr3tpw"}),
+    ("with username bob, password s3cr3tpw and host db-1", {"username": "bob", "password": "s3cr3tpw", "host": "db-1"}),
+    ("with username bob and check it", {"username": "bob"}),
+    ("with username bob and restart deployment checkout", {"username": "bob"}),
+    ("with greeting=\"hello, name is bob and mode set to x\"", {"greeting": "hello, name is bob and mode set to x"}),
+    ("with key token set to SECRET-e2e-3f6a9d2c7b18.", {"token": "SECRET-e2e-3f6a9d2c7b18"}),  # gitleaks:allow
+])
+async def test_the_keys_that_were_all_read_stay_typed(cluster, action, noun, words, data):
+    pa = await _answered(f"Create a {noun} named c1 in namespace shop {words}", action, **_TEAM_B, data=[{"key": k, "value": v} for k, v in data.items()])
+    assert isinstance(pa, dict) and pa["action"] == action, pa
+
+
+def test_a_long_run_of_spaces_between_a_key_and_its_value_is_read_quickly():
+    from k8s_agent.actions.generators import _unread_pair
+
+    started = time.monotonic()
+    assert _unread_pair("create secret c1 with key a" + " " * 50000 + "b", {"a": "b"}) is None
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("name, data", [
+    ("cm_create", {"e2e": "one"}), ("cm_replace", {"e2e": "three"}), ("para_cm_create", {"e2e": "one"}), ("para_cm_create_2", {"e2e": "one"}),
+    ("secret_create", {"token": None}), ("secret_rotate", {"token": None}),
+])
+def test_the_live_prompts_state_no_other_key(name, data):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import k8s_agent_live_test as live
+
+    from k8s_agent.actions.generators import _unread_key, _unread_pair
+
+    entry = live.PARAPHRASES.get(name) or live.PROMPTS[name][1]
+    values = {k: v or {"secret_create": live.SECRET_CREATED, "secret_rotate": live.SECRET_ROTATED}[name] for k, v in data.items()}
+    assert _unread_key(entry, values) is None and _unread_pair(entry, values) is None
+
+
+# ---------------------------------------------------------------- what a request only speaks of changes nothing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask, names", [
+    ("delete configmaps flags-1 and flags-2 in shop; the cleanup job did not delete flags-2", ["flags-1", "flags-2"]),
+    ("delete configmaps flags-1 and flags-2 in shop. The nightly job keeps flags-2 around for no reason.", ["flags-1", "flags-2"]),
+    ("delete configmaps flags-1 and flags-2 in shop; the nightly cleanup never removed flags-1", ["flags-1", "flags-2"]),
+    ("The cleanup removed everything except configmap flags-1 in shop; delete it", ["flags-1"]),
+    ("We deleted all configmaps but flags-1 in shop. Delete configmap flags-1 now", ["flags-1"]),
+    ("Every pod is fine but configmap flags-1 in shop is stale; delete it", ["flags-1"]),
+    ("The app was fine but configmap flags-1 in shop is stale; delete it", ["flags-1"]),
+    ("I don't want to keep the configmap flags-1 in shop; delete it", ["flags-1"]),
+    ("There is no need to keep configmap flags-1 in shop, delete it", ["flags-1"]),
+    ("delete configmaps flags-1 and flags-2 in shop; nobody should keep flags-1 around", ["flags-1", "flags-2"]),
+    ("delete configmaps flags-1 and flags-2 in shop; no team must keep flags-1", ["flags-1", "flags-2"]),
+    ("delete configmaps flags-1 and flags-2 in shop; the team no longer keeps flags-1", ["flags-1", "flags-2"]),
+    ("delete configmaps flags-1 and flags-2 in shop; we do not need to keep flags-1", ["flags-1", "flags-2"]),
+    ("delete configmaps flags-1 and flags-2 in shop; we no longer want to keep flags-1", ["flags-1", "flags-2"]),
+    ("delete configmaps flags-1 and flags-2 in shop; there is no reason flags-1 should stay", ["flags-1", "flags-2"]),
+    ("delete configmaps flags-1 and flags-2 in shop; I don't think flags-1 must stay", ["flags-1", "flags-2"]),
+    ("Why keep configmap flags-1 in shop? Please delete it.", ["flags-1"]),
+    ("helm uninstall does not delete configmap flags-1 in shop; delete it for me", ["flags-1"]),
+    ("The migration ended, leaving configmap flags-1 orphaned in shop: delete it", ["flags-1"]),
+    ("cleanup job keeps skipping configmap flags-1 in shop, so delete it", ["flags-1"]),
+    ("Delete nothing but configmap flags-1 in shop", ["flags-1"]),
+    ("Delete configmap flags-1 in shop, other than that nothing should change", ["flags-1"]),
+    ("The cleanup job deletes old ones but otherwise keeps flags-1; delete configmap flags-1 in shop", ["flags-1"]),
+    ("Delete configmap flags-1 in shop. Do not touch any object other than flags-1.", ["flags-1"]),
+    ("Delete configmap flags-1 in shop. Besides flags-1 nothing should change.", ["flags-1"]),
+    ("Delete configmap flags-1 in shop; flags-1 should not be there", ["flags-1"]),
+    ("Delete configmap flags-1 in shop, it was already deleted in team-a", ["flags-1"]),
+    ("Delete configmap flags-1 in shop; flags-1 must stay in team-a", ["flags-1"]),
+])
+async def test_a_report_or_a_double_negative_leaves_no_name_out(cluster, ask, names):
+    assert _targets(await _answered(ask, "delete", kind="configmap", names=names, namespace="shop")) == {("shop", n) for n in names}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leaving", [
+    "but keep flags-2", "but not flags-2", ", not flags-2", "; do not delete flags-2", ". Please don't touch flags-2", ", leave flags-2 alone", "; flags-2 must stay", ". I want to keep flags-2",
+    ", keeping flags-2", "without touching flags-2", "; flags-2 should not be deleted", "except flags-2", ". You must not remove the configmap flags-2",
+    ", other than that keep flags-2", ", apart from that keep flags-2", ", aside from that keep flags-2", ". Aside from this leave flags-2 alone", "; besides that do not delete flags-2", ", otherwise keep flags-2",
+    ", beyond that please keep flags-2", ", except for that keep flags-2",
+    ". Nobody uses flags-1 but keep flags-2", ". There is no rush and please keep flags-2", ". We should keep flags-2", ". Nobody minds, flags-2 must stay",
+    ", and never flags-2", "; do not under any circumstances delete flags-2", ". I'd rather keep flags-2",
+])
+async def test_an_instruction_to_leave_a_name_is_followed(cluster, leaving):
+    asked = f"Delete configmap flags-1 in shop{leaving if leaving[0] in ';,.' else ' ' + leaving}"
+    assert _targets(await _answered(asked, "delete", kind="configmap", names=["flags-1", "flags-2"], namespace="shop")) == {("shop", "flags-1")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask", [
+    "Delete configmaps flags-1 and flags-2 in shop but keep flags-2", "Delete configmaps flags-1 and flags-2 in shop. Do not delete flags-2.",
+])
+async def test_a_name_asked_for_and_excluded_is_refused(cluster, ask):
+    reason = await _answered(ask, "delete", kind="configmap", names=["flags-1", "flags-2"], namespace="shop")
+    assert "names flags-2 to be deleted and also says to leave it alone" in reason
+
+
+def test_reading_what_is_left_out_takes_no_longer_with_a_long_request():
+    from k8s_agent.actions import planned
+
+    for seed in ("not ", "keep the ", "do not delete ", "except a ", " ", "and "):
+        started = time.monotonic()
+        planned.left_out(seed * (40000 // len(seed)) + "checkout", ["checkout", "a"], "ConfigMap")
+        planned.asked_text(seed * (40000 // len(seed)))
+        assert time.monotonic() - started < 2, seed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", [
+    "to check the memory usage of the node", "so I can test the service account permissions", "to reach the checkout service on port 8080", "(no labels needed)",
+    "because the old one had a memory limit of 1Gi", ". The last one was on node node-a", ". It should not restart checkout",
+])
+async def test_a_field_a_pod_request_only_speaks_of_stays_typed(cluster, words):
+    pa = await _answered(f"Run a pod tmp in shop with image busybox:1.36 {words}", "run", name="tmp", image="busybox:1.36", namespace="shop")
+    assert isinstance(pa, dict) and pa["action"] == "run", pa
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", [
+    "with a memory limit of 128Mi", "with memory 128Mi", "and 128Mi of memory", "using service account builder", "with service account builder to test its permissions", "on node node-a",
+    "that mounts pvc data", "with privileged access", "with the label team=a", "listening on port 8080", "and never restart it", "to check DNS, with a cpu limit of 100m",
+    "to check DNS with a cpu limit of 100m", "with host network",
+])
+async def test_a_field_a_pod_request_states_and_no_one_read_goes_the_generic_way(cluster, words):
+    assert await _answered(f"Run a pod tmp in shop with image busybox:1.36 {words}", "run", name="tmp", image="busybox:1.36", namespace="shop") == "generic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask, action, params", [
+    ("Create a configmap c1 in shop with mode=fast (no labels needed)", "create_configmap", {"name": "c1", "data": [{"key": "mode", "value": "fast"}]}),
+    ("Create a configmap c1 in shop for the metadata labels tool with mode=fast", "create_configmap", {"name": "c1", "data": [{"key": "mode", "value": "fast"}]}),
+    ("Create a configmap c1 with two entries, mode=fast and size=9, in shop", "create_configmap", {"name": "c1", "data": [{"key": "mode", "value": "fast"}, {"key": "size", "value": "9"}]}),
+    ("Create a configmap c1 in shop with mode=fast because checkout is set to read it", "create_configmap", {"name": "c1", "data": [{"key": "mode", "value": "fast"}]}),
+    ("Create a ResourceQuota team in shop limiting it to 10 pods; the team has 3 services there", "create_quota", {"name": "team", "hard": [{"resource": "pods", "value": "10"}]}),
+    ("Create quota team in shop with 1 load balancer services.loadbalancers=1", "create_quota", {"name": "team", "hard": [{"resource": "services.loadbalancers", "value": "1"}]}),
+    ("Create a token for service account builder in shop; the old one expired 2 days ago", "create_token", {"name": "builder"}),
+    ("Create a token for service account builder in shop, the job needs it every 5 minutes", "create_token", {"name": "builder"}),
+    ('Create a cronjob restart-check in shop with image busybox:1.36, schedule "0 2 * * *"', "create_cronjob", {"name": "restart-check", "image": ["busybox:1.36"], "schedule": "0 2 * * *"}),
+    ('Create a cronjob nightly in shop with image busybox:1.36, schedule "0 2 * * *". It should not restart checkout.', "create_cronjob", {"name": "nightly", "image": ["busybox:1.36"], "schedule": "0 2 * * *"}),
+    ("Create a role reader in shop that can get and list pods, so the team can watch and debug", "create_role", {"name": "reader", "verbs": ["get", "list"], "resources": ["pods"]}),
+    ("Create a deployment web2 in shop with image nginx:1.27. We had 3 pods crashing in the old one.", "create_deployment", {"name": "web2", "image": ["nginx:1.27"]}),
+    ("Create priorityclass urgent with value 1000 that can preempt lower priority pods", "create_priorityclass", {"name": "urgent", "value": 1000}),
+])
+async def test_what_a_create_only_speaks_of_stays_typed(cluster, ask, action, params):
+    pa = await _answered(ask, action, namespace="shop", **params)
+    assert isinstance(pa, dict) and pa["action"] == action, pa
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask, action, params", [
+    ("Create a ResourceQuota team in shop with 10 pods and 3 services", "create_quota", {"name": "team", "hard": [{"resource": "pods", "value": "10"}]}),
+    ("Create a token for service account builder in shop that expires in 2 days", "create_token", {"name": "builder"}),
+    ("Create a 1 hour token for service account builder in shop", "create_token", {"name": "builder"}),
+    ('Create a cronjob nightly in shop with image busybox:1.36, schedule "0 2 * * *", and never restart it', "create_cronjob", {"name": "nightly", "image": ["busybox:1.36"], "schedule": "0 2 * * *"}),
+    ('Create a cronjob nightly in shop with image busybox:1.36, schedule "0 2 * * *", restart policy Never', "create_cronjob", {"name": "nightly", "image": ["busybox:1.36"], "schedule": "0 2 * * *"}),
+    ("Create a role reader in shop that can get, list and watch pods", "create_role", {"name": "reader", "verbs": ["get", "list"], "resources": ["pods"]}),
+    ("Create priorityclass urgent with value 1000 that never preempts other pods", "create_priorityclass", {"name": "urgent", "value": 1000}),
+])
+async def test_what_a_create_states_and_no_one_read_goes_the_generic_way(cluster, ask, action, params):
+    assert await _answered(ask, action, namespace="shop", **params) == "generic"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words, decided", [("or deny it if it is invalid", True), ("and deny csr-ops", False)])
+async def test_approving_one_request_with_a_condition_is_not_two_decisions(cluster, words, decided):
+    pa = await _answered(f"Approve csr csr-plain, {words}", "certificate_approve", names=["csr-plain"])
+    assert (isinstance(pa, dict) and pa["action"] == "certificate_approve") if decided else pa == "generic"
+
+
+@pytest.mark.parametrize("prompt, meant", [
+    ("set the memory limit to 3Gi on checkout; do not change the init container", False),
+    ("set the memory limit to 3Gi on checkout, leave the migrate init container alone", False),
+    ("set the memory limit to 3Gi on checkout, wait for the init container to finish", False),
+    ("set the memory limit to 3Gi on checkout. OOM kills started after the migrate init container ran.", False),
+    ("the init container of checkout is fine; set its memory limit to 3Gi", False),
+    ("set the memory limit of the init container of checkout to 3Gi", True),
+    ("give the migrate init container of checkout 3Gi", True),
+    ("don't restart anything; raise the memory limit of the migrate container of checkout to 3Gi", True),
+])
+def test_an_init_container_only_spoken_of_is_not_the_one_to_change(prompt, meant):
+    from k8s_agent.actions.set_resources import init_container_meant
+
+    assert init_container_meant(prompt, {"container": None}, {"init_container_names": ["migrate"], "containers": [{"name": "app"}]}) is meant
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask, namespace", [
+    ("delete configmap app-config but keep the one in namespace team-a", "shop"), ("delete configmap app-config, not the one in the team-a namespace", "shop"),
+    ("delete configmap app-config; the team-a one stays", "shop"), ("delete configmap app-config. Nothing in namespace team-a uses it.", "shop"),
+    ("delete configmap app-config (in team-a)", "team-a"), ("delete configmap app-config. It is in team-a.", "team-a"), ("delete app-config, a configmap in team-a", "team-a"),
+    ("delete configmap app-config in namespace team-a but not in namespace shop", "team-a"),
+])
+async def test_an_object_is_deleted_where_the_request_says(cluster, ask, namespace):
+    cluster.objects["ConfigMap"] += [_cm("app-config", namespace="team-a")]
+    assert _targets(await _answered(ask, "delete", kind="configmap", names=["app-config"])) == {(namespace, "app-config")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask, namespace", [
+    ("Create configmap settings with mode=fast, not in namespace team-a", "shop"), ("Create configmap settings with mode=fast. Do not create it in namespace team-a.", "shop"),
+    ("Create configmap settings with mode=fast. Put it in team-a.", "team-a"), ("Create configmap settings with mode=fast (in team-a)", "team-a"),
+    ("Create configmap settings with mode=fast. It belongs in namespace team-a.", "team-a"),
+])
+async def test_an_object_is_created_where_the_request_says(cluster, ask, namespace):
+    assert _targets(await _answered(ask, "create_configmap", name="settings", data=[{"key": "mode", "value": "fast"}])) == {(namespace, "settings")}
+
+
+@pytest.mark.asyncio
+async def test_an_objects_namespace_is_never_guessed(cluster):
+    cluster.objects["ConfigMap"] += [_cm("app-config", namespace="team-a"), _cm("app-config", namespace="ari")]
+    # Two places asked for: one delete has one.
+    assert await _answered("delete configmap app-config in team-a, then in ari", "delete", kind="configmap", names=["app-config"]) == "generic"
+    ask, params = "delete configmap app-config for the job in team-a", {"kind": "configmap", "names": ["app-config"]}
+    for given in ({}, {"namespace": "team-a"}):
+        assert "speaks of team-a" in await _answered(ask, "delete", **params, **given)
+    # The caller's own namespace and the model's reading say the same.
+    assert _targets(await _answered(ask, "delete", default="team-a", **params, namespace="team-a")) == {("team-a", "app-config")}
+    assert _targets(await _answered(ask, "delete", default="team-a", **params)) == {("team-a", "app-config")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask, namespace", [
+    ("team-a: delete configmap app-config", "team-a"), ("删除 team-a 的 configmap app-config", "team-a"), ("在 team-a 环境删除 configmap app-config", "team-a"),
+    ("删除 configmap app-config，不要动 team-a 的", "shop"), ("删除 configmap app-config，team-a 环境报警了", None),
+])
+async def test_an_objects_place_that_heads_the_request_or_stands_in_chinese_text(cluster, ask, namespace):
+    cluster.objects["ConfigMap"] += [_cm("app-config", namespace="team-a")]
+    answer = await _answered(ask, "delete", kind="configmap", names=["app-config"])
+    if namespace:
+        assert _targets(answer) == {(namespace, "app-config")}
+    else:
+        assert "speaks of team-a" in answer

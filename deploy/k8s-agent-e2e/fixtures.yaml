@@ -264,8 +264,8 @@ spec:
             requests: {cpu: 10m, memory: 16Mi}
             limits: {cpu: 200m, memory: 32Mi}
 ---
-# Holds ~100Mi of memory: a memory decrease below 1.2 x its usage is refused,
-# one above it is proposed as a high risk (never applied by the live test).
+# Holds ~100Mi of memory: a memory decrease below 1.2 x its usage is proposed as a critical
+# risk, one above it as a high risk (neither is applied by the live test).
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: e2e-memuse, namespace: ari-k8s-e2e}
@@ -614,6 +614,8 @@ spec:
             limits: {cpu: 50m, memory: 32Mi}
 ---
 # An HTTP server answering e2e-http-ok on port 8080, with a Service: proxy, portforward and read_describe use it.
+# /cgi-bin/moved answers a redirect that, followed from the API server's proxy path, is the namespace's list of Secrets:
+# proxy_redirect checks that the agent reports it and does not follow it.
 apiVersion: v1
 kind: Pod
 metadata: {name: e2e-http, namespace: ari-k8s-e2e, labels: {app: e2e-http}}
@@ -622,7 +624,15 @@ spec:
   containers:
     - name: http
       image: busybox:1.36
-      command: ["sh", "-c", "mkdir -p /tmp/www && echo e2e-http-ok > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"]
+      command:
+        - sh
+        - -c
+        - |
+          mkdir -p /tmp/www/cgi-bin
+          echo e2e-http-ok > /tmp/www/index.html
+          printf '#!/bin/sh\nprintf "Status: 302 Found\\r\\nLocation: ../../../../secrets\\r\\n\\r\\n"\n' > /tmp/www/cgi-bin/moved
+          chmod +x /tmp/www/cgi-bin/moved
+          exec httpd -f -p 8080 -h /tmp/www
       ports: [{containerPort: 8080, name: http}]
       readinessProbe: {tcpSocket: {port: 8080}, periodSeconds: 5}
       resources:

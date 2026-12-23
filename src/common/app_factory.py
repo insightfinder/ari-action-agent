@@ -20,11 +20,17 @@ from common.a2a_server.audit import AuditLog
 from common.a2a_server.auth import ApiKeyCallContextBuilder, ApiKeyMiddleware, Authenticator
 from common.a2a_server.switch import WritesSwitch
 from common.a2a_server.executor import AriAgentExecutor, ConfigRequiredContextBuilder
+from common.a2a_server.publishing import Publishing
 from common.a2a_server.reconciler import reconcile_unfinished_tasks
 from common.a2a_server.request_handler import AriRequestHandler
 from common.a2a_server.task_store import build_task_store
 from common.orchestration.temporal_client import data_converter_from_settings
 from common.settings import get_settings
+
+
+# How long the SDK keeps a task that waits for a person in memory, its artifacts included. After that a confirmation is
+# answered from the task store.
+_PAUSED_TASK_IN_MEMORY_SECONDS = 600
 
 
 def create_app() -> FastAPI:
@@ -62,13 +68,15 @@ def create_app() -> FastAPI:
     authenticator = Authenticator(settings, audit)
     writes = WritesSwitch(settings.agent_writes_enabled, settings.agent_writes_switch_file)
 
+    publishing = Publishing()
     request_handler = AriRequestHandler(
-        agent_executor=AriAgentExecutor(writes=writes, audit=audit, task_store=task_store),
+        agent_executor=AriAgentExecutor(writes=writes, audit=audit, task_store=task_store, publishing=publishing),
         task_store=task_store,
         agent_card=agent_card,
         push_config_store=push_config_store,
         push_sender=push_sender,
         request_context_builder=ConfigRequiredContextBuilder(),
+        interrupted_task_timeout=_PAUSED_TASK_IN_MEMORY_SECONDS,
     )
 
     context_builder = ApiKeyCallContextBuilder(authenticator)
@@ -80,7 +88,7 @@ def create_app() -> FastAPI:
         # the Temporal client is first built.
         data_converter_from_settings(settings)
         tracing.init_tracing(settings.agent_name, settings.trace_server_url, settings.environment)
-        reconcile = asyncio.create_task(reconcile_unfinished_tasks(task_store))
+        reconcile = asyncio.create_task(reconcile_unfinished_tasks(task_store, publishing))
         try:
             yield
         finally:

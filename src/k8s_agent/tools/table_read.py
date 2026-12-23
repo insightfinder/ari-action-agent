@@ -13,7 +13,7 @@ import re
 
 from . import discovery, table
 from .client import PodText, api_status, get_client, safe_error
-from .read import MAX_LISTED, KindNotServed, ReadForbidden, _retry
+from .read import MAX_LISTED, KindNotServed, ReadForbidden, _retry, relisted
 
 
 _KIND_NAME = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,62}")
@@ -77,7 +77,7 @@ async def list_table(plural: str, api_version: str, namespace: str | None = None
     kube = get_client()
     kind = await discovery.resolve(kube, plural, api_version)
     try:
-        listed = await _retry(lambda: kube.list_table(kind, namespace if kind.namespaced else None, label_selector, max_items=MAX_LISTED))
+        listed = await _retry(lambda: relisted(lambda: kube.list_table(kind, namespace if kind.namespaced else None, label_selector, max_items=MAX_LISTED)))
     except Exception as exc:  # noqa: BLE001
         status = api_status(exc)
         if status == 403:

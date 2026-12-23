@@ -31,7 +31,7 @@ from k8s_agent.capabilities import (  # noqa: E402
     find_workload,
     propose_change,
 )
-from k8s_agent.tools import carry, read, rollout, views, write  # noqa: E402
+from k8s_agent.tools import carry, health_rules, read, rollout, views, write  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 
 def _cluster(**overrides):
@@ -429,6 +429,20 @@ async def test_a_health_report_larger_than_one_result_says_what_it_leaves_out(cl
     ("the last 3 pods of checkout crashed after 100 lines", {}),
     ("check the top 5 nodes", {}),
     ("top 0 problems in shop", {}),
+    ("is shop healthy now? we had just 2 failures yesterday", {}),
+    ("check shop, not only 5 problems", {}),
+    ("The last 5 events were odd, check shop", {}),
+    ("Yesterday you listed only 5 problems; this time list everything in shop", {}),
+    ("check shop and show the last twenty-five events", {"events": 25}),
+    ("check shop, show only the last 2 events for each pod", {"events": 2}),
+    ("check shop, the last 5 events are enough", {"events": 5}),
+    ("check shop, we expect only 2 failures", {}),
+    # Everything is what the request does not want.
+    ("top 3 issues, no need to list everything", {"findings": 3}),
+    ("check shop, the last 20 log lines, no need for the full log", {"log_lines": 20}),
+    ("check shop, only the last 20 log lines are needed", {"log_lines": 20}),
+    ("check shop, 3 of the worst problems will do. Show 3 of the worst problems", {"findings": 3}),
+    ("check shop and show the last 5 warning and error events", {"events": 5}),
 ])
 def test_a_health_request_states_how_many_it_wants(request_, limits):
     assert check_health.stated_limits(request_) == limits
@@ -758,7 +772,7 @@ async def test_the_memory_a_node_can_give_leaves_room_for_a_sidecar(cluster):
     ]
     cluster.objects["Deployment"][0] = fx.deployment("checkout", labels=fx.HELM_LABELS, containers=containers)
     llm = ScriptedLLM(_change(action="set_resources", container="app", resources={"limits": {"memory": {"value": "64Gi", "quote": "memory limit to 64Gi"}}}))
-    result = await propose_change.run(_ctx("propose_change", "set the memory limit to 64Gi on checkout", results=_resolved("checkout"), llm=llm))
+    result = await propose_change.run(_ctx("propose_change", "set the memory limit to 64Gi on container app of checkout", results=_resolved("checkout"), llm=llm))
     pa = result["pending_action"]
     # (30Gi - 2Gi DaemonSet) * 0.8 - 4Gi proxy request, floored to Mi
     expected = (int(28 * 2**30 * 0.8) - 4 * 2**30) // 2**20
@@ -775,7 +789,7 @@ async def test_no_room_left_beside_the_other_containers_is_a_critical_risk_not_a
     ]
     cluster.objects["Deployment"][0] = fx.deployment("checkout", labels=fx.HELM_LABELS, containers=containers)
     llm = ScriptedLLM(_change(action="set_resources", container="app", resources={"limits": {"memory": {"value": "2Gi", "quote": "memory limit to 2Gi"}}}))
-    result = await propose_change.run(_ctx("propose_change", "set the memory limit to 2Gi on checkout", results=_resolved("checkout"), llm=llm))
+    result = await propose_change.run(_ctx("propose_change", "set the memory limit to 2Gi on container app of checkout", results=_resolved("checkout"), llm=llm))
     pa = result["pending_action"]
     assert pa["resources"] == {"limits": {"memory": "2Gi"}} and pa["clamped"] == [] and pa["risk_tier"] == "critical"
     assert any(r["level"] == "critical" and "limits.memory 2Gi is more than the largest eligible node" in r["message"] for r in pa["risks"])
@@ -1217,6 +1231,13 @@ def test_plan_policy_leaves_a_listing_with_query_resources(prompt):
     assert [s.capability for s in k8s_meta._keep_plans_safe(plan, {}, prompt)] == ["query_resources"]
 
 
+@pytest.mark.parametrize("prompt", ["show the top 2 pods by restarts", "top 5 pods by age in namespace shop"])
+@pytest.mark.parametrize("planned", ["query_resources", "read_resources"])
+def test_plan_policy_ranks_by_another_column_with_query_resources(prompt, planned):
+    plan = Plan(steps=[Step(capability=planned, params={"namespace": "shop"})])
+    assert [(s.capability, s.params) for s in k8s_meta._keep_plans_safe(plan, {}, prompt)] == [("query_resources", {"namespace": "shop"})]
+
+
 @pytest.mark.parametrize("prompt", ["explain the field spec.replicas of a Deployment", "kubectl explain pod.spec.containers",
                                     "Explain the fields of a HelmRelease", "what is the schema of HelmRelease"])
 def test_plan_policy_reads_a_schema_question_with_read_resources(prompt):
@@ -1274,6 +1295,38 @@ async def test_a_health_check_of_an_unmatched_name_checks_nothing_instead_of_the
     assert report["scope"]["type"] == "unresolved" and report["findings"] == []
     assert report["scope"]["candidates"] == ["shop/checkout", "shop/checkout-gateway"]
     assert "Nothing was checked" in report["gaps"][0]
+    # Every field a report has, with nothing in it that reads as a healthy count.
+    checked = await check_health.run(_ctx("check_health", "check checkout", results=_resolved("checkout")))
+    assert set(report) == set(checked["report"]) and set(report["summary"]) == set(checked["report"]["summary"])
+    assert set(report["summary"].values()) == {None} and report["limits"] == report["container_resources"] == {}
+    assert report["pods"] == report["warning_events"] == report["settled_events"] == [] and report["pods_omitted"] == report["findings_omitted"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_health_check_in_the_wrong_namespace_says_where_the_workload_is(cluster):
+    prompt = "check the health of deployment checkout in namespace staging"
+    found = await find_workload.run(_ctx("find_workload", prompt))
+    report = (await check_health.run(_ctx("check_health", prompt, results={"find_workload": found})))["report"]
+    assert report["scope"]["type"] == "unresolved" and report["scope"]["candidates"] == ["shop/checkout"]
+    assert "Nothing was checked" in report["gaps"][0] and "Deployment checkout is in namespace shop" in report["gaps"][0]
+
+
+@pytest.mark.asyncio
+async def test_a_nodes_health_leaves_out_the_events_of_a_namesake_pod(cluster):
+    cluster.objects["Node"] = [fx.node("node-z")]
+    cluster.objects["Pod"] = [fx.pod("web-0", ns, app="web", node=node, owner_kind="StatefulSet") for ns, node in (("a", "node-z"), ("b", "node-y"))]
+    cluster.objects["Event"] = [fx.event("Unhealthy", "web-0", "Readiness probe failed", namespace=ns) for ns in ("a", "b")]
+    resolved = {"find_workload": {"resolution": {"scope": "node", "namespace": None, "name": "node-z", "kind": "Node"}}}
+    report = (await check_health.run(_ctx("check_health", "is node node-z healthy", results=resolved)))["report"]
+    assert [e["object"] for e in report["warning_events"] + report["settled_events"]] == ["Pod/a/web-0"]
+
+
+@pytest.mark.parametrize("phase, reasons", [("Succeeded", []), ("Running", ["FrequentRestarts (Error)"])])
+def test_a_pod_that_finished_its_work_has_no_restart_finding(phase, reasons):
+    state = {"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": fx.iso(9), "finishedAt": fx.iso(8)}}
+    last = {"terminated": {"exitCode": 1, "reason": "Error", "startedAt": fx.iso(20), "finishedAt": fx.iso(19)}}
+    raw = fx.pod("job-abc", phase=phase, owner_kind="Job", containers=[{"name": "app", "ready": False, "restartCount": 4, "state": state, "lastState": last}])
+    assert [f["reason"] for f in health_rules.pod_findings(views.pod_view(raw), [])] == reasons
 
 
 @pytest.mark.asyncio

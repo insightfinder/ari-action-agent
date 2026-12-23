@@ -8,10 +8,12 @@ rolled by its own controller (a StatefulSet one at a time, a DaemonSet node by n
 that costs), verified by its controller's counts and the values on its new pods (`rollout.wait_workload_rollout`)."""
 
 import math
+import re
 
 from ..stepkit import refusal
 from ..tools import amounts, capacity, governance, ownership, policy, quantities
 from .base import DeploymentAction, Operation, with_uid
+from .planned import stated
 from .rollout_restart import not_ready_pods, rollout_blocked, rollout_effects, which_pods
 
 _FIELDS = (("requests", "cpu"), ("requests", "memory"), ("limits", "cpu"), ("limits", "memory"))
@@ -206,15 +208,109 @@ def changed_resource_paths(prefix: list[str], container: str, approved: dict | N
     ]
 
 
-def pick_container(change: dict, names) -> tuple[str | None, dict | None]:
-    """The container the request is about: the one it names, or the only one."""
+def pick_container(prompt: str, change: dict, names, default: str | None = None) -> tuple[str | None, dict | None]:
+    """The container the request is about: the only one, or the one `meant_container` reads."""
     names = sorted(names)
     name = change.get("container")
-    if not name and len(names) == 1:
-        name = names[0]
-    if name not in names:
-        return None, refusal("Which container to change is not clear; name one of: " + ", ".join(names), containers=names)
-    return name, None
+    if len(names) == 1 and name in (None, "", names[0]):
+        return names[0], None
+    meant = meant_container(prompt, name, names, default)
+    if meant:
+        return meant, None
+    return None, refusal("Which container to change is not clear; name one of: " + ", ".join(names), containers=names)
+
+
+_CONTAINER = r"(?:(?:init[\s-]?)?containers?|sidecars?)"
+_LEFT_ALONE_BEFORE = re.compile(
+    r"(?i)(?<![\w-])(?:(?<!why )not|don['’]?t|never|without|except(?:ing)?|exclud(?:e|ing)|leav(?:e|ing)|keep(?:ing)?|skip(?:ping)?|spar(?:e|ing)|ignor(?:e|ing)|instead\s+of|"
+    r"rather\s+than|other\s+than|apart\s+from|besides|hands\s+off|unlike)"
+    rf"(?:\s+(?:on|in|to|for|of|the|its|any|that|those|both|touch\w*|chang\w*|modify\w*|rais\w*|set(?:ting)?|{_CONTAINER}|%s|and|or))*\s+[\"'`]?$"
+)
+_LEFT_ALONE_AFTER = re.compile(
+    rf"(?i)[\"'`]?(?:\s+{_CONTAINER})?\s+(?:stays?|remains?|(?:should|must|can|may|has\s+to)\s+(?:stay|remain|be\s+(?:left|kept))|(?:should|must|shall)(?:\s+not|n['’]t)\s+(?:be\s+)?(?:chang|touch|modif)\w*)(?![\w-])"
+)
+_FINE_AFTER = re.compile(
+    rf"(?i)[\"'`]?(?:\s+{_CONTAINER})?\s+(?:is|looks|seems|already\s+has|has)\s+(?:already\s+)?(?:fine|ok|okay|healthy|good|enough|unaffected|not\s+affected)(?![\w-])"
+)
+
+
+def spoken_beside(prompt: str, names) -> tuple[set[str], set[str]]:
+    """The containers the request names only to leave them alone ("not on the proxy container"), and those it says are fine
+    ("the proxy is healthy"): neither is the one to change."""
+    text, names = prompt or "", list(names)
+    before = re.compile(_LEFT_ALONE_BEFORE.pattern % ("|".join(map(re.escape, names)) or "(?!)"))
+    out, fine = set(), set()
+    for name in names:
+        said = set()
+        for m in re.finditer(rf"(?i)(?<![\w./-]){re.escape(name)}(?![\w-]|[:/]\w|\.\w)", text):
+            clause = re.split(r"[.;:,!?](?=\s)|\n", text[max(0, m.start() - 200) : m.start()])[-1]
+            alone = before.search(clause) or _LEFT_ALONE_AFTER.match(text, m.end())
+            said.add("out" if alone else "fine" if _FINE_AFTER.match(text, m.end()) else "meant")
+        if said and "meant" not in said:
+            (out if said == {"out"} else fine).add(name)
+    return out, fine
+
+
+def meant_container(prompt: str, chosen: str | None, names, default: str | None) -> str | None:
+    """Of several containers, the one the request is about: the model's choice where the request writes that name, the one it
+    calls the main container (`main_container`), or the only one it does not leave alone. None when that is not clear."""
+    out, fine = spoken_beside(prompt, names)
+    if chosen in names and stated(prompt, chosen) and chosen not in out | fine:
+        return chosen
+    main = main_container(prompt, None if chosen in out | fine else chosen, names, default)
+    if main and main not in out:
+        return main
+    left = [n for n in names if n not in out]
+    return left[0] if out and len(left) == 1 and left[0] not in fine and (not chosen or chosen in names) else None
+
+
+_MAIN_CONTAINER = re.compile(r"(?i)(?<![\w-])(main|primary|app(?:lication)?)[\s-]container(?![\w-])")
+
+
+def main_container(prompt: str, chosen: str | None, names, default: str | None) -> str | None:
+    """The container a request calls the main, primary or app container, not by its name: the one with that word as its
+    name, else the `default` of the pod's default-container annotation, else the only one named main, primary or app. None
+    when that is not clear, when the request only says to leave it alone, or when the model chose another one."""
+    said = [m.group(1).lower() for m in _MAIN_CONTAINER.finditer(_NOT_ASKED.sub(" ", prompt or ""))]
+    if not said:
+        return None
+    called = [n for n in names if n in ("main", "primary", "app")]
+    if said[0] in names:
+        container = said[0]
+    elif default in names:
+        container = default
+    else:
+        container = called[0] if len(called) == 1 else None
+    # The model may repeat the request's word where it was asked for a name.
+    word = re.sub(r"(?i)[\s-]container$", "", chosen or "").lower()
+    return container if chosen == container or word in ("", *said) else None
+
+
+_CONTAINER_WORD = r"(?:init(?:[\s-]?containers?)?|sidecars?|containers?)"
+# What is not asked of the init container: "do not change the init container", "wait for it to finish", "after it ran".
+_NOT_ASKED = re.compile(r"(?i)(?<![\w-])(?:not|\w+n['’]t|never|leave|leaving|keep|keeping|without|except|wait|waiting|after|before|once|until|because|since|while|when|as)(?![\w-])[^.;,\n]*")
+_INIT_CONTAINER = re.compile(r"(?i)(?<![\w-])init[\s-]?containers?(?![\w-])")
+_CHANGES = re.compile(r"(?i)(?<![\w-])(?:give|update|change|set|raise|increase|lower|reduce|bump|double|halve|cap|limit|use|needs?|to\s+\d\S*)(?![\w-])")
+
+
+def _called_container(prompt: str, name: str) -> bool:
+    n, quoted = re.escape(name), "[`'\"]?"
+    return re.search(rf"(?i)(?<![\w-])(?:{_CONTAINER_WORD}\s+(?:called\s+|named\s+)?{quoted}{n}(?![\w-])|{n}{quoted}\s+{_CONTAINER_WORD}(?![\w-]))", prompt) is not None
+
+
+def init_container_meant(prompt: str, change: dict, template: dict | None) -> bool:
+    """Whether the request is about an init container or a native sidecar of the template, which the actions that change
+    one container do not reach: the model named one, or a part of the request that asks for a change calls one a container
+    and the request none of the others. An init container it only speaks of, or says to leave alone, is not meant."""
+    init = (template or {}).get("init_container_names") or []
+    if not init:
+        return False
+    if change.get("container") in init:
+        return True
+    if any(_called_container(prompt, c["name"]) for c in template.get("containers") or []):
+        return False
+    parts = [p for p in re.split(r"[.;,!?](?=\s|$)|\n", _NOT_ASKED.sub(" ", prompt or "")) if _CHANGES.search(p)]
+    return any(_called_container(p, name) for p in parts for name in init) or any(_INIT_CONTAINER.search(p) for p in parts)
 
 
 # The words that name each field in a quote, for `policy.quote_binds`.
@@ -417,13 +513,13 @@ def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None, not_rea
     if blocked:
         return None, refusal(blocked)
     containers = {c["name"]: c for c in dep["template"]["containers"]}
-    name, refused = pick_container(change, containers)
+    name, refused = pick_container(ctx.prompt, change, containers, dep["template"].get("default_container"))
     if refused:
         return None, refused
-    stated, refused = requested_values(ctx, change, containers[name]["resources"])
+    asked_for, refused = requested_values(ctx, change, containers[name]["resources"])
     if refused:
         return None, refused
-    requested = {field: asked.units for field, asked in stated.items()}
+    requested = {field: asked.units for field, asked in asked_for.items()}
 
     wanted: dict = {}
     for (_side, resource), amount in requested.items():
@@ -468,7 +564,7 @@ def _plan_resources(ctx, dep, change, nodes, pods, headroom, usage=None, not_rea
     patch_resources: dict = {}
     for (side, resource), amount in applied.items():
         patch_resources.setdefault(side, {})[resource] = quantities.format_units(resource, amount)
-    requested_fmt, notes = stated_values(stated)
+    requested_fmt, notes = stated_values(asked_for)
     applied_fmt = {f"{s}.{r}": quantities.format_units(r, a) for (s, r), a in applied.items()}
     before = {f"{s}.{r}": current.get(s, {}).get(r) for (s, r) in applied}
     if all(before.get(k) and quantities.to_units(k.split(".")[1], before[k]) == applied[tuple(k.split("."))] for k in before):

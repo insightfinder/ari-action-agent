@@ -27,15 +27,21 @@ _LOGS_CHARS = 4_000_000
 
 
 _REPLICATED = ("Deployment", "StatefulSet", "DaemonSet")
+# What a report's `summary` counts.
+_COUNTS = ("deployments", "deployments_degraded", "workloads", "workloads_degraded", "pods", "pods_unhealthy", "findings", "warning_events", "settled_events")
 
 # How a request says how many it wants: "top 5 problems", "show me only 10 pods", "the 3 most severe issues", "the last 50
-# lines of the logs". A number that describes the cluster ("only 2 pods are running", "the logs show 5 errors") is no limit.
+# lines of the logs". A number that describes the cluster ("only 2 pods are running", "the logs show 5 errors") is no limit
+# (`table_filters.describes`).
 _ASKS = (
     r"(?:^|[.,;:!?]\s*|\b(?:please|and|then|you|to|just|only)\s+)(?:show|list|return|give|include|limit)\b"
     r"(?:\s+(?:me|us|it|them|this|only|just|to|at|most|up|no|more|than|the|first|last|top|worst|latest|newest|recent|results?|report))*\s+"
 )
-_WORDS = r"\s+(?:[a-z-]+\s+){0,3}?"
-_NOT_DESCRIBED = r"(?!\s+(?:is|are|was|were|has|have|had|remain|remains)\b)"
+# The words between a number and what it counts: "top 3 of the worst problems"; "the last 2 events for each pod" counts
+# events, not pods.
+_WORDS = r"(?:\s+of(?=\s+(?:the|these|those|all|our|my)\b)(?:\s+(?:the|these|those|all|our|my))+)?\s+(?:(?!(?:of|in|on|with|for|from|by|the|a|each|every)\b)[a-z-]+\s+){0,3}?"
+# "the last 5 events were odd" tells about them; "the last 5 events are enough" asks for them.
+_NOT_DESCRIBED = rf"(?!\s+(?!{table_filters.SUFFICES})(?:is|are|was|were|has|have|had|remains?)\b)"
 _FINDINGS = r"(?:findings?|problems?|issues?|failures?|errors?)\b(?!\s+(?:events?|logs?|lines?|pods?)\b)"
 _PODS = r"pods?\b(?!\s+(?:findings?|problems?|issues?|failures?|errors?|events?|logs?)\b)"
 _EVENTS = r"events?\b"
@@ -55,6 +61,7 @@ _LIMITS = {
     ),
 }
 _LIMITS = {name: tuple(re.compile(p) for p in patterns) for name, patterns in _LIMITS.items()}
+_NOUNS = {"findings": _FINDINGS, "pods": _PODS, "events": _EVENTS, "log_lines": r"lines?\b"}
 
 
 def stated_limits(request: str | None) -> dict:
@@ -63,7 +70,7 @@ def stated_limits(request: str | None) -> dict:
     text = re.sub(r"\s+", " ", table_filters.numbers_in_digits(request or "")).strip()
     out = {}
     for name, patterns in _LIMITS.items():
-        found = next((m for p in patterns if (m := p.search(text))), None)
+        found = next((m for p in patterns for m in p.finditer(text) if not table_filters.describes(text, *m.span(1), _NOUNS[name])), None)
         if found and 0 < int(found.group(1)) <= 1_000_000:
             out[name] = int(found.group(1))
     return out
@@ -379,16 +386,26 @@ async def run(ctx: StepContext) -> dict:
     if found is not None and not found.get("resolution"):
         # A name that matches nothing (or several things) is not widened to the whole namespace: the
         # report would look like an answer about a workload it never looked at.
-        candidates = found.get("candidates") or []
+        not_there = found.get("not_there") or {}  # it is in another namespace than the one the request names
+        candidates = found.get("candidates") or [f"{w['namespace']}/{w['name']}" for w in not_there.get("workloads") or []]
         return finish(
             {
                 "report": {
                     "scope": {"type": "unresolved", "namespace": None, "deployment": None, "candidates": candidates},
                     "as_of": datetime.now(timezone.utc).isoformat(),
+                    # Null, not 0: nothing was counted, and "0 unhealthy pods" would read as healthy.
+                    "summary": dict.fromkeys(_COUNTS),
+                    "limits": {},
                     "findings": [],
+                    "findings_omitted": 0,
+                    "pods": [],
+                    "pods_omitted": 0,
+                    "warning_events": [],
+                    "settled_events": [],
+                    "container_resources": {},
                     "gaps": [
-                        "Nothing was checked: the request did not match exactly one Deployment, namespace or the "
-                        "whole cluster"
+                        "Nothing was checked: "
+                        + (not_there.get("reason") or "the request did not match exactly one Deployment, namespace or the whole cluster").rstrip(".")
                         + (f"; candidates: {', '.join(candidates)}." if candidates else ".")
                         + " Name the Deployment (or the namespace) as it appears in the cluster."
                     ],
@@ -460,11 +477,13 @@ async def run(ctx: StepContext) -> dict:
     if getattr(events, "incomplete", False):
         gaps.append("more Warning events than one listing reads: the newest ones may be missing here")
     if scope in ("deployment", "workload", "node"):
-        own_pods = {p.get("name") for p in pods}
+        own_pods: dict = {}  # by namespace: two namespaces can each have a pod "db-0"
+        for p in pods:
+            own_pods.setdefault(p.get("namespace"), set()).add(p.get("name"))
         events = [
             e
             for e in events
-            if _belongs_to((e.get("involved") or {}).get("name"), target["name"], own_pods)
+            if _belongs_to((e.get("involved") or {}).get("name"), target["name"], own_pods.get((e.get("involved") or {}).get("namespace"), frozenset()))
             or (target.get("kind") == "CronJob" and governance.is_cronjob_job((e.get("involved") or {}).get("name"), target["name"]))
         ]
     if not events:

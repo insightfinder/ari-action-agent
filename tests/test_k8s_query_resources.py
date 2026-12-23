@@ -244,6 +244,34 @@ async def test_a_limit_the_model_left_out_is_taken_from_the_request(shop):
     assert limited["returned"] == limited["query"]["limit"] == 2 and whole["query"]["limit"] is None and whole["returned"] == whole["matched"] > 2
 
 
+async def test_a_number_that_describes_the_cluster_does_not_cut_the_table(shop):
+    for asked in ({}, {"limit": 2}):
+        t = (await _run("Only 2 pods are running in shop. List all pods in shop.", {"kind": "Pod", "namespace": "shop", **asked}))["table"]
+        assert t["query"]["limit"] is None and t["returned"] == t["matched"] == 6 and t["truncated"] is False
+    assert any("limit 2" in i for i in t["ignored"])
+
+
+@pytest.mark.parametrize("limit", [{"limit": 2}, {}])
+async def test_the_last_objects_of_a_kind_are_the_newest(shop, limit):
+    """The API lists by name, here oldest first."""
+    shop.objects["Job"] = [{"metadata": {"name": f"backup-{i}", "namespace": "shop", "creationTimestamp": fx.iso(1000 - 100 * i)}, "spec": {}, "status": {}} for i in range(6)]
+    shop.objects["HorizontalPodAutoscaler"] = [fx.hpa(f"hpa-{i}", "web") for i in range(4)]
+    for i, hpa in enumerate(shop.objects["HorizontalPodAutoscaler"]):
+        hpa["metadata"]["creationTimestamp"] = fx.iso(1000 - 100 * i)
+
+    async def names(prompt, kind):
+        result = await _run(prompt, {"kind": kind, "namespace": "shop", **limit})
+        return [r["name"] for r in _rows(result)], result["table"]
+
+    newest, t = await names("show the last 2 jobs in shop", "Job")
+    assert newest == ["backup-5", "backup-4"] and t["query"]["sort"] == [{"column": "created_at", "desc": True}]
+    assert (await names("show the 2 oldest jobs in shop", "Job"))[0] == ["backup-0", "backup-1"]
+    assert (await names("show 2 jobs in shop", "Job"))[0] == ["backup-0", "backup-1"]
+    # An HPA's table has no time column to sort by.
+    newest, t = await names("the latest 2 hpas in shop", "HorizontalPodAutoscaler")
+    assert newest == ["hpa-3", "hpa-2"] and any("newest first" in n for n in t["notes"])
+
+
 async def test_events_are_listed_newest_first(shop):
     shop.objects["Event"] = [fx.event("BackOff", f"p{i}", f"m{i}", minutes_ago=m) for i, m in enumerate((30, 5, 50, 1))]
     whole = (await _run("list all events", {"kind": "Event"}))["table"]
@@ -473,6 +501,24 @@ async def test_a_pod_shows_its_total_usage_and_its_fullest_container(shop):
         containers = [c for c in _rows(await _run("containers in shop", {"kind": "Container", "namespace": "shop"})) if c["pod"] == name]
         for share in _SHARES:
             assert row[share] == max((c[share] for c in containers if c[share] is not None), default=None)
+
+
+async def test_a_native_sidecars_usage_counts_and_an_init_containers_does_not(shop):
+    raw = fx.pod("mesh")
+    raw["spec"]["containers"][0]["resources"] = {"limits": {"memory": "1Gi"}}
+    raw["spec"]["initContainers"] = [
+        {"name": "migrate", "resources": {"limits": {"memory": "10Mi"}}},
+        {"name": "proxy", "restartPolicy": "Always", "resources": {"limits": {"memory": "100Mi"}}},
+    ]
+    raw["status"]["initContainerStatuses"] = [_container("migrate", terminated={"exitCode": 0}), {**_container("proxy", ready=True, **RUNNING), "restartCount": 2}]
+    shop.objects["Pod"] = [raw]
+    used = {"app": ("10m", "100Mi"), "proxy": ("500m", "98Mi"), "migrate": ("1m", "9Mi")}
+    shop.objects["PodMetrics"] = [{"metadata": {"name": "mesh", "namespace": "shop"}, "containers": [{"name": n, "usage": {"cpu": c, "memory": m}} for n, (c, m) in used.items()]}]
+    [pod] = _rows(await _run("list pods in shop", {"kind": "Pod", "namespace": "shop"}))
+    assert (pod["cpu_usage"], pod["memory_usage"], pod["memory_usage_pct_of_limit"]) == ("510m", "198Mi", 98.0)
+    containers = {c["container"]: c for c in _rows(await _run("containers in shop", {"kind": "Container", "namespace": "shop"}))}
+    assert set(containers) == {"app", "proxy"}
+    assert (containers["proxy"]["memory_limit"], containers["proxy"]["restarts"], containers["proxy"]["ready"]) == ("100Mi", 2, True)
 
 
 async def test_a_finished_pod_keeps_its_row_without_usage(shop):

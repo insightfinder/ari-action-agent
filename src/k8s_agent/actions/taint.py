@@ -16,7 +16,7 @@ import re
 from ..stepkit import name_list
 from ..tools import governance, operations, policy
 from . import planned
-from .planned import PlannedAction, Refuse, meta, stated, stated_word
+from .planned import PlannedAction, Refuse, meta, stated
 
 EFFECTS = ("NoSchedule", "PreferNoSchedule", "NoExecute")
 _REMOVE_WORD = r"(?:\b(?:remove|delete|drop|untaint|clear|take\s+off|lift)\b|删除|去掉|移除|去除)"
@@ -72,6 +72,11 @@ def eviction_delay(pod: dict, taints: list[dict]) -> int | None:
     return min(seconds) if seconds else None
 
 
+def _effect_written(prompt: str, effect: str) -> bool:
+    """Whether the request writes the effect, also as kubectl removes a taint ("dedicated=gpu:NoSchedule-")."""
+    return re.search(rf"(?i)(?<![\w-]){effect}(?:-(?![\w-])|(?![\w-]))", prompt or "") is not None
+
+
 def _removal_asked(prompt: str, key: str) -> bool:
     """Whether a removal word comes right before the key in one clause ("remove taint dedicated"), with no other
     verb or conjunction between them."""
@@ -121,11 +126,12 @@ class Taint(PlannedAction):
                 raise Refuse(f"{key!r} is not a valid taint key.")
             if effect is not None and effect not in EFFECTS:
                 raise Refuse(f"{effect!r} is not a taint effect (one of {', '.join(EFFECTS)}).")
-            if effect is not None and not stated_word(prompt, effect):
+            if effect is not None and not _effect_written(prompt, effect):
                 raise Refuse(f"The request does not state the effect {effect} as written.")
             if item.get("remove"):
-                written = f"{key}:{effect}-" if effect else f"{key}-"
-                if not (stated(prompt, written) or stated(prompt, f"{key}-") or _removal_asked(prompt, key)):
+                # "key-", "key:Effect-" and "key=value:Effect-", as kubectl taint takes them.
+                written = effect and re.search(rf"(?i)(?<![\w./-]){re.escape(key)}(?:=[^\s:]*)?:{effect}-(?![\w-])", prompt or "")
+                if not (written or stated(prompt, f"{key}-") or _removal_asked(prompt, key)):
                     raise Refuse(f"The request does not ask for the taint {key} to be removed as written ('{key}-', or remove {key}).")
                 gone = [t for t in wanted if t.get("key") == key and (effect is None or t.get("effect") == effect)]
                 if gone:
@@ -158,7 +164,7 @@ class Taint(PlannedAction):
             added.append(taint)
             done.append(_label(taint))
         # An effect the request writes and no change carries: a removal would take off more than asked, an addition less.
-        left_out = [e for e in EFFECTS if stated_word(prompt, e) and e not in {item.get("effect") for item in asked}]
+        left_out = [e for e in EFFECTS if _effect_written(prompt, e) and e not in {item.get("effect") for item in asked}]
         if left_out:
             raise Refuse(f"The request writes the effect {', '.join(left_out)}, which none of the taint changes read from it has. State each taint as key=value:effect (key:effect- to remove it).")
         if wanted == current:

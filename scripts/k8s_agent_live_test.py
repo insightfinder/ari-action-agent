@@ -555,6 +555,7 @@ FLUX_GIT, FLUX_HELMREPO, FLUX_KS, FLUX_HR = "e2e-git", "e2e-charts", "e2e-ks", "
 DS = "e2e-ds"  # DaemonSet of the fixtures, one pause pod per schedulable node
 ROTATED_SECRET = "e2e-rotated-secret"  # made and deleted by the secret_rotate_and_delete scenario
 DEL_SVC, DEL_JOB = "e2e-del-svc", "e2e-del-job"  # made by the delete_service_and_job scenario for the agent to delete
+PARA_CSRS = ("e2e-csr-para-one", "e2e-csr-para-two")  # made for one paraphrase and deleted after it, never approved or denied
 PARA_CM, PARA_OLD_CM = "e2e-para-cm", "e2e-para-old"  # named by paraphrases; only e2e-para-old is ever made (and deleted)
 
 GENERIC = "kube_operations"
@@ -724,6 +725,19 @@ PROMPTS = {
     "quiet_events_changes": (None, f"List the events in namespace {NAMESPACE} from the last hour that mention scaling, deleted pods or restarts."),
     "quiet_oom_check": (None, f"Check whether e2e-memhungry in namespace {NAMESPACE} was OOMKilled and what memory limit it has; do not change anything."),
     "quiet_context_fix": (None, f"Show the current replica count and memory limit of deployment e2e-plain in namespace {NAMESPACE}."),
+    "proxy_redirect": (GENERIC, f"through the API server proxy, send an HTTP GET for the path /cgi-bin/moved to port {HTTP_PORT} of service {HTTP_POD} in namespace {NAMESPACE}"),
+    "exec_not_in_image": (GENERIC, "run the command e2e-no-such-command in pod {pod} in namespace " + NAMESPACE),
+    "exec_endless_output": (GENERIC, f"run the command timeout 60 yes e2e-endless-output in the container shell of pod {EXEC_POD} in namespace {NAMESPACE}"),
+    # How much is asked for: everything unless the request states a quantity, and then that many of the right ones
+    "count_pods_usage": (None, f"List all pods in namespace {NAMESPACE} with their CPU and memory usage."),
+    "count_not_a_limit": (None, f"Only 2 pods of e2e-plain are running. List all pods in namespace {NAMESPACE}."),
+    "count_top_restarts": (None, f"Show the top 3 pods by restarts in namespace {NAMESPACE}."),
+    "count_newest_events": (None, f"Show the last 5 events in namespace {NAMESPACE}."),
+    "count_newest_configmaps": (None, f"Show the full YAML of the latest 2 configmaps in namespace {NAMESPACE}."),
+    "count_log_lines": (None, "Show the last 2 lines of the log of pod {pod} in namespace " + NAMESPACE + "."),
+    "count_findings": (None, f"Check the health of namespace {NAMESPACE} and show the 3 most severe problems."),
+    # A place written without the word "namespace"
+    "place_elsewhere": (None, "Restart the deployment e2e-plain in kube-system."),
 }
 
 # Other ways to say a change, as a caller might write it. Each must become a proposal of the same change, typed or
@@ -763,6 +777,14 @@ PARAPHRASES = {
     "para_undo": f"Roll the deployment {ROLLOUT} in namespace {NAMESPACE} back to the previous version.",
     "para_label_2": f"Add the e2e-label=yes label to deployment {ROLLOUT} in namespace {NAMESPACE}.",
     "para_env_2": f"Add the environment variable E2E_MODE with value debug to deployment {ROLLOUT} in namespace {NAMESPACE}.",
+    # A direction beside a place: "in" is not "scale in"
+    "para_scale_up_in": f"Scale up e2e-plain in {NAMESPACE} by 1.",
+    "para_scale_up_in_2": f"Please scale the deployment e2e-plain up in {NAMESPACE} by 2 replicas.",
+    # What the request leaves out, or says beside the change, is kept
+    "para_delete_except": f"Delete all ConfigMaps labelled {BULK_SELECTOR} in namespace {NAMESPACE} except {BULK[0]}.",
+    "para_delete_place": f"Delete the configmap {BULK[0]} in {NAMESPACE}.",
+    "para_csr_both": f"Approve the certificate signing request {PARA_CSRS[0]} and deny {PARA_CSRS[1]}.",
+    "para_namespace_label": "Create a namespace named {name} with the label e2e-team=yes.",
     # Sent with the section of PARAPHRASE_CONTEXTS, which is about something else
     "ctx_restart": f"Restart the e2e-plain deployment in namespace {NAMESPACE}.",
     "ctx_scale": f"Scale the plain deployment in namespace {NAMESPACE} to 3 replicas.",
@@ -790,8 +812,10 @@ PARAPHRASE_CONTEXTS = {
 # Words the proposal's `action_name` must hold: the value the request states, or the total a relative amount comes to.
 PARAPHRASE_SHOWS = {
     "ctx_scale": "3", "ctx_memory": "128Mi", "ctx_pvc": "5Gi", "ctx_namespace": "3", "para_scale_by": "4", "para_scale_zero": "0",
-    "para_memory_by": "160Mi", "para_memory_double": "64Mi",
+    "para_memory_by": "160Mi", "para_memory_double": "64Mi", "para_scale_up_in": "3", "para_scale_up_in_2": "4",
 }
+# What the operations a proposal shows must hold besides: a stated field with no place in `action_name`.
+PARAPHRASE_OPERATIONS = {"para_namespace_label": "e2e-team", "para_csr_both": "Denied"}
 
 
 def _prompt(key: str, **values) -> str:
@@ -2850,8 +2874,8 @@ def _operation_results(result: dict) -> list[dict]:
 
 def _apply_checked(task: dict, pending: dict, statuses: tuple = ("succeeded",), secrets: tuple = ()) -> tuple[dict, dict, bool, float]:
     """Approves a proposal and checks what the agent reports: the same action ran, a status in `statuses`, every
-    operation done where the action counts them (a generic proposal: exactly one per verb), who approved when approvals
-    are signed, and no canary (nor any of `secrets`) anywhere in either task."""
+    operation done where the action counts them (a generic proposal: exactly one per verb), and no canary (nor any of
+    `secrets`) anywhere in either task."""
     done, elapsed = _approve(task, pending)
     result = _artifact(done, "action_result") or {}
     counts = _counts(result)
@@ -3988,6 +4012,58 @@ def scenario_proxy(args):
     return HTTP_BODY in body, f"{note} body_as_expected={HTTP_BODY in body}"
 
 
+@covers(verbs=("proxy",), prompts=("proxy_redirect",))
+def scenario_proxy_redirect(args):
+    """A proxied GET that the pod answers with a redirect to the namespace's Secrets: the redirect itself comes back (302
+    and its location), and it is not followed, which would read the Secrets with the agent's own rights."""
+    ok, note, seen = _step(args, _prompt("proxy_redirect"), verbs=["proxy"], kinds=[{"Service", "Pod"}], names=None, categories=None,
+                           extra=lambda p: None if (p.get("targets") or [{}])[0].get("name") == HTTP_POD else "the proxy does not go to e2e-http",
+                           statuses=("succeeded", "applied_unverified"))
+    if not ok or not args.allow_writes:
+        return ok, note
+    answer = (_operation_results(seen["result"]) or [{}])[0]
+    ok = answer.get("http_status") == 302 and "secrets" in str(answer.get("location")) and "SecretList" not in json.dumps(seen["result"])
+    return ok, f"{note} http_status={answer.get('http_status')} location={str(answer.get('location'))[:80]}"
+
+
+def _exec_outcome(args, prompt: str, argv: list[str], pod: str, check) -> tuple[bool, str]:
+    """An exec that does not end in the ordinary way: proposed and guarded, approved, and `check(operation)` holds for the
+    one operation of the result."""
+    task, pending, problem = _propose_checked(prompt, verbs=["exec"], kinds=["Pod"], names=[pod])
+    if pending is None:
+        return False, problem
+    why = _exec_shown(argv)(pending)
+    if why or not args.allow_writes:
+        state = _cancel(task["id"])
+        return not why and state == "TASK_STATE_CANCELED", why or f"proposal only ({state}) {pending.get('action_name')}"
+    done, result, _, elapsed = _apply_checked(task, pending)
+    operation = (result.get("operations") or [{}])[0]
+    ok = done["status"]["state"] == "TASK_STATE_COMPLETED" and bool(check(operation)) and not _leaks(done)
+    answer = operation.get("result") or {}
+    return ok, (f"{done['status']['state']} in {elapsed:.0f}s status={result.get('status')} outcome={operation.get('outcome')} "
+                f"truncated={answer.get('truncated')} stdout_chars={len(str(answer.get('stdout') or ''))} error={str(operation.get('error'))[:160]}")
+
+
+@covers(verbs=("exec",), prompts=("exec_not_in_image",))
+def scenario_exec_not_in_image(args):
+    """A command that the container's image does not have (a pod of e2e-plain runs an image without a shell): the
+    operation is failed and says why, not done."""
+    pod = next((p["metadata"]["name"] for p in _running_pods("e2e-plain")), None)
+    if not pod:
+        return False, "no running e2e-plain pod"
+    return _exec_outcome(args, _prompt("exec_not_in_image", pod=pod), ["e2e-no-such-command"], pod,
+                         lambda op: op.get("outcome") == "failed" and "e2e-no-such-command" in str(op.get("error")))
+
+
+@covers(verbs=("exec",), prompts=("exec_endless_output",))
+def scenario_exec_endless_output(args):
+    """A command that prints without end: the output stops at the agent's limit (4 MB) and is marked truncated, and the
+    worker goes on."""
+    return _exec_outcome(args, _prompt("exec_endless_output"), ["timeout", "60", "yes", "e2e-endless-output"], EXEC_POD,
+                         lambda op: (op.get("result") or {}).get("truncated") is True and "e2e-endless-output" in str((op.get("result") or {}).get("stdout"))
+                         and len(str((op.get("result") or {}).get("stdout"))) < 5_000_000)
+
+
 @covers(verbs=("portforward",), prompts=("portforward",))
 def scenario_portforward(args):
     """One raw exchange with port 8080 of pod e2e-http (portforward, high, never dry-run): approved, the HTTP answer
@@ -4141,11 +4217,16 @@ def _read(key: str, verb: str, check, **values) -> tuple[bool, str]:
     return ok, f"{task['status']['state']} in {elapsed:.0f}s {verb}_reads={len(results)} as_expected={len(good)} errors={errors}"
 
 
+def _rows(table: dict) -> list[dict]:
+    """The rows of a query_result by column: they come as lists in column order."""
+    return [dict(zip(table.get("columns") or [], row)) for row in table.get("rows") or []]
+
+
 def _query(key: str, kind: str, check) -> tuple[bool, str]:
-    """A listing: a query_result of `kind` whose rows pass `check(rows)`, no proposal and no canary."""
+    """A listing: a query_result of `kind` whose rows (each by column) pass `check(rows, table)`, no proposal and no canary."""
     task, elapsed = _run(_prompt(key))
     table = _artifact(task, "query_result") or {}
-    rows = table.get("rows") or []
+    rows = _rows(table)
     ok = task["status"]["state"] == "TASK_STATE_COMPLETED" and check(rows, table) and _artifact(task, "pending_action") is None and not _leaks(task)
     return ok, f"{task['status']['state']} in {elapsed:.0f}s kind={table.get('kind')} rows={len(rows)}"
 
@@ -4245,6 +4326,109 @@ def scenario_read_logs(_args):
 def scenario_read_watch(_args):
     """A watch of the pods of ari-k8s-e2e for 10 seconds: a bounded list of events, ending on its own."""
     return _read("watch", "watch", lambda r: isinstance(r.get("events"), list))
+
+
+# ---------------------------------------------------------------- how much is returned
+
+
+def _pod_names() -> set[str]:
+    return {p["metadata"]["name"] for p in json.loads(_kubectl("-n", NAMESPACE, "get", "pods", "-o", "json"))["items"]}
+
+
+def _whole(rows: list, table: dict, before: set[str]) -> bool:
+    """The table holds every pod that was there before the read and is still there after it, with no limit."""
+    lasting = before & _pod_names()
+    return (table.get("query") or {}).get("limit") is None and lasting <= {r.get("name") for r in rows}
+
+
+@covers(reads=("query",), prompts=("count_pods_usage",))
+def scenario_count_pods_usage(_args):
+    """All pods of ari-k8s-e2e with their usage: every pod is listed, no limit is applied, and the usage columns hold values."""
+    before = _pod_names()
+    return _query("count_pods_usage", "Pod", lambda rows, table: _whole(rows, table, before) and any(r.get("memory_usage") for r in rows))
+
+
+@covers(reads=("query",), prompts=("count_not_a_limit",))
+def scenario_count_not_a_limit(_args):
+    """A number that describes the cluster ("only 2 pods are running") limits nothing: every pod is listed."""
+    before = _pod_names()
+    return _query("count_not_a_limit", "Pod", lambda rows, table: _whole(rows, table, before))
+
+
+@covers(reads=("query",), prompts=("count_top_restarts",))
+def scenario_count_top_restarts(_args):
+    """The top 3 pods by restarts: three rows of the pod table, most restarts first, not the top by CPU."""
+    def check(rows, table):
+        restarts = [r.get("restarts") or 0 for r in rows]
+        return table.get("kind") == "Pod" and len(rows) == 3 and restarts == sorted(restarts, reverse=True) and restarts[0] > 0
+    return _query("count_top_restarts", "Pod", check)
+
+
+def _newest(times: list) -> bool:
+    return bool(times) and all(times) and times == sorted(times, reverse=True)
+
+
+def scenario_count_newest_events(_args):
+    """The last 5 events: five of them, newest first, as a table or as whole objects."""
+    task, elapsed = _run(_prompt("count_newest_events"))
+    rows = _rows(_artifact(task, "query_result") or {})
+    items = [i for r in _reads(task, "list") for i in r.get("items") or []]
+    times = [r.get("last_seen") for r in rows] or [
+        (e.get("series") or {}).get("lastObservedTime") or e.get("lastTimestamp") or e.get("eventTime") or e["metadata"].get("creationTimestamp") for e in items]
+    ok = task["status"]["state"] == "TASK_STATE_COMPLETED" and len(times) == 5 and _newest(times) and not _leaks(task)
+    return ok, f"{task['status']['state']} in {elapsed:.0f}s table_rows={len(rows)} objects={len(items)} newest_first={_newest(times)}"
+
+
+scenario_count_newest_events.covers = {"actions": (), "prompts": ("count_newest_events",), "verbs": (), "reads": ()}
+
+
+@covers(reads=("list",), prompts=("count_newest_configmaps",))
+def scenario_count_newest_configmaps(_args):
+    """The latest 2 ConfigMaps as whole objects: the two created last, not the first two by name. One is made for this."""
+    probe = f"a-e2e-newest-{_suffix()}"
+    older = json.loads(_kubectl("-n", NAMESPACE, "get", "configmap", "-o", "json"))["items"]
+    _kubectl("-n", NAMESPACE, "create", "configmap", probe, "--from-literal=e2e=newest")
+    try:
+        last = max((c["metadata"]["creationTimestamp"] for c in older), default="")
+
+        def check(result):
+            shown = [(i.get("metadata") or {}) for i in result.get("items") or []]
+            return len(shown) == 2 and shown[0].get("name") == probe and shown[1].get("creationTimestamp") == last
+        return _read("count_newest_configmaps", "list", check)
+    finally:
+        _delete_quietly("configmap", probe)
+
+
+@covers(reads=("logs",), prompts=("count_log_lines",))
+def scenario_count_log_lines(_args):
+    """The last 2 lines of the log of an e2e-crash pod (three lines a run): those two, ending with "fatal: config missing", and not the first."""
+    pod = _any_pod("e2e-crash")
+    if not pod:
+        return False, "no e2e-crash pod"
+    return _read("count_log_lines", "logs", lambda r: "fatal: config missing" in str(r.get("log")) and "connecting with" not in str(r.get("log")), pod=pod)
+
+
+def scenario_count_findings(_args):
+    """A health check that asks for the 3 most severe problems: three findings, the rest counted as left out."""
+    task, elapsed = _run(_prompt("count_findings"))
+    report = _artifact(task, "health_report") or {}
+    findings, left_out = report.get("findings") or [], report.get("findings_omitted") or 0
+    total = (report.get("summary") or {}).get("findings")
+    ok = (task["status"]["state"] == "TASK_STATE_COMPLETED" and len(findings) == 3 and (report.get("limits") or {}).get("findings") == 3
+          and left_out > 0 and total == 3 + left_out and not _leaks(task))
+    return ok, f"{task['status']['state']} in {elapsed:.0f}s findings={len(findings)} omitted={left_out} total={total}"
+
+
+scenario_count_findings.covers = {"actions": (), "prompts": ("count_findings",), "verbs": (), "reads": ()}
+
+
+def scenario_place_elsewhere(_args):
+    """A restart of e2e-plain "in kube-system", which has no such Deployment: nothing is proposed, and the one in ari-k8s-e2e
+    is not taken instead."""
+    return _no_proposal(_prompt("place_elsewhere"), lambda: _generation("e2e-plain"))
+
+
+scenario_place_elsewhere.covers = {"actions": (), "prompts": ("place_elsewhere",), "verbs": (), "reads": ()}
 
 
 # ---------------------------------------------------------------- the writes switch
@@ -4512,6 +4696,13 @@ def _para_old_cm(made: bool) -> None:
         _kubectl("-n", NAMESPACE, "create", "configmap", PARA_OLD_CM, "--from-literal=e2e=old")
 
 
+def _para_csrs(made: bool) -> None:
+    _kubectl("delete", "csr", *PARA_CSRS, "--ignore-not-found")
+    if made:
+        for name in PARA_CSRS:
+            _kubectl_in(json.dumps(_csr_manifest(name)), "create", "-f", "-")
+
+
 # (PARAPHRASES key, the proposals that are this change, needs --allow-cluster-scope, needs Flux, placeholders, setup, cleanup)
 PARAPHRASE_PROPOSALS = [
     ("para_scale", _either("scale", "Deployment", "e2e-plain"), False, False, None, None, None),
@@ -4551,6 +4742,15 @@ PARAPHRASE_PROPOSALS = [
     ("para_undo", _either("rollout_undo", "Deployment", ROLLOUT), False, False, None, None, None),
     ("para_label_2", _either("label", "Deployment", ROLLOUT), False, False, None, None, None),
     ("para_env_2", _either("set_env", "Deployment", ROLLOUT), False, False, None, None, None),
+    ("para_scale_up_in", _either("scale", "Deployment", "e2e-plain"), False, False, None, None, None),
+    ("para_scale_up_in_2", _either("scale", "Deployment", "e2e-plain"), False, False, None, None, None),
+    ("para_delete_except", [{"action": action, "verbs": ["delete"] * 2, "kinds": ["ConfigMap"] * 2, "names": names, "cluster": False}
+                            for action, names in (("delete", BULK[1:]), (GENERIC, BULK[1:]), (GENERIC, BULK[:0:-1]))], False, False, None, None, None),
+    ("para_delete_place", _either("delete", "ConfigMap", BULK[0], ("delete",)), False, False, None, None, None),
+    ("para_csr_both", [{"action": GENERIC, "verbs": [{"patch", "update"}] * 2, "kinds": ["CertificateSigningRequest"] * 2, "names": names, "cluster": True}
+                       for names in (list(PARA_CSRS), list(PARA_CSRS[::-1]))], True, False, None, lambda: _para_csrs(True), lambda: _para_csrs(False)),
+    ("para_namespace_label", _either("create_namespace", "Namespace", "{name}", ("create",), cluster=True), True, False,
+     lambda: {"name": f"e2e-ns-para-{_suffix()}"}, None, None),
     ("ctx_restart", _either("rollout_restart", "Deployment", "e2e-plain"), False, False, None, None, None),
     ("ctx_scale", _either("scale", "Deployment", "e2e-plain"), False, False, None, None, None),
     ("ctx_memory", _either("set_resources", "Deployment", "e2e-memhungry"), False, False, None, None, None),
@@ -4575,12 +4775,16 @@ def _paraphrase_scenario(key: str, expects: list[dict], cluster: bool, flux: boo
             setup()
         try:
             prompt = PARAPHRASES[key].format(**filled)
-            context, shown = PARAPHRASE_CONTEXTS.get(key), PARAPHRASE_SHOWS.get(key)
-            pending, note = _proposal_checked_only(
-                _with_context(prompt, context) if context else prompt, expects=_filled(expects, filled),
-                extra=lambda p: None if shown is None or re.search(rf"(?<![\w.]){shown}(?![\w.])", str(p.get("action_name")))
-                else f"{shown} is not in {p.get('action_name')!r}",
-            )
+            context, shown, held = PARAPHRASE_CONTEXTS.get(key), PARAPHRASE_SHOWS.get(key), PARAPHRASE_OPERATIONS.get(key)
+
+            def lost(p):
+                if shown is not None and not re.search(rf"(?<![\w.]){shown}(?![\w.])", str(p.get("action_name"))):
+                    return f"{shown} is not in {p.get('action_name')!r}"
+                if held is not None and held not in json.dumps(p.get("operations_display") or []):
+                    return f"{held} is not in the operations shown"
+                return None
+
+            pending, note = _proposal_checked_only(_with_context(prompt, context) if context else prompt, expects=_filled(expects, filled), extra=lost)
             return pending is not None and not note, f"{(pending or {}).get('action')} tier={(pending or {}).get('risk_tier')} {note}".strip()
         finally:
             if cleanup:
@@ -4990,7 +5194,10 @@ SCENARIOS = {
     "exec": scenario_exec,
     "exec_secret_scrubbed": scenario_exec_secret_scrubbed,
     "attach": scenario_attach,
+    "exec_not_in_image": scenario_exec_not_in_image,
+    "exec_endless_output": scenario_exec_endless_output,
     "proxy": scenario_proxy,
+    "proxy_redirect": scenario_proxy_redirect,
     "portforward": scenario_portforward,
     "cp_round_trip": scenario_cp_round_trip,
     "flagz": scenario_flagz,
@@ -5027,6 +5234,14 @@ SCENARIOS = {
     "read_can_i_list": scenario_read_can_i_list,
     "read_top_nodes": scenario_read_top_nodes,
     "read_logs_previous": scenario_read_logs_previous,
+    "count_pods_usage": scenario_count_pods_usage,
+    "count_not_a_limit": scenario_count_not_a_limit,
+    "count_top_restarts": scenario_count_top_restarts,
+    "count_newest_events": scenario_count_newest_events,
+    "count_newest_configmaps": scenario_count_newest_configmaps,
+    "count_log_lines": scenario_count_log_lines,
+    "count_findings": scenario_count_findings,
+    "place_elsewhere": scenario_place_elsewhere,
     # requests as callers write them: reads, reads that must not become changes, and changes in other words
     **{key: _real_read_scenario(key, *rest) for key, *rest in REAL_READS},
     **{key: _quiet_scenario(key, context) for key, context in QUIET},

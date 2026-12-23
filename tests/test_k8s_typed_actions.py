@@ -931,6 +931,34 @@ async def test_a_pod_a_budget_holds_back_ends_the_drain_incomplete(cluster, monk
     assert node.EVICTION_SECONDS == 300
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held_rounds, budget_seconds", [(2, 300), (99, 0)])
+async def test_the_agents_own_pod_is_evicted_once_every_other_one_is_done_or_given_up_on(cluster, monkeypatch, held_rounds, budget_seconds):
+    from k8s_agent.actions import node
+
+    monkeypatch.setenv("HOSTNAME", "checkout-1")
+    pa = await _approved(cluster, "drain node node-a", _change(action="drain"), _NODE)
+    pa["eviction_seconds"] = budget_seconds
+    create, sent = cluster.create, []
+
+    async def held_back(kind, namespace, body, dry_run, subresource=None, name=None, *args, **kwargs):
+        if subresource == "eviction" and not dry_run:
+            sent.append(name)
+            if name == "db-0" and sent.count("db-0") <= held_rounds:
+                raise fx.api_error(429, "Cannot evict pod as it would violate the pod's disruption budget.", "TooManyRequests")
+        return await create(kind, namespace, body, dry_run, subresource, name, *args, **kwargs)
+
+    async def no_wait(_seconds):
+        return None
+
+    cluster.create = held_back
+    monkeypatch.setattr(node.asyncio, "sleep", no_wait)
+    done = await _applied(pa)
+    # Its own eviction ends this process: nothing it still has to do may come after it.
+    assert sent[-1] == "checkout-1" and sent.count("checkout-1") == 1 and set(sent) == {"checkout-1", "db-0", "worker-1"}
+    assert done["applied"]["blocked"] == ([] if held_rounds == 2 else ["shop/db-0"]) and "shop/checkout-1" in done["applied"]["evicted"]
+
+
 def test_a_budget_covers_the_pods_its_whole_selector_selects():
     from k8s_agent.actions.node import covers as _covers
     from k8s_agent.tools import views
@@ -1269,3 +1297,22 @@ async def test_without_the_fingerprint_key_no_rollback_is_proposed(cluster, monk
     result = await _propose("roll back checkout", _change(action="rollout_undo"))
     assert "TEMPORAL_PAYLOAD_ENCRYPTION_KEY" in result["refusal"]["reason"] and not cluster.patches
 
+
+@pytest.mark.parametrize("field,value", [("maxReplicas", 9), ("uid", "uid-other"), (None, None)])
+@pytest.mark.asyncio
+async def test_a_statefulset_scale_is_not_applied_after_its_autoscaler_changed(cluster, field, value):
+    hpa = {
+        "metadata": {"name": "db-hpa", "namespace": "shop", "uid": "uid-hpa"},
+        "spec": {"scaleTargetRef": {"kind": "StatefulSet", "name": "db"}, "minReplicas": 2, "maxReplicas": 5}, "status": {},
+    }
+    cluster.objects["HorizontalPodAutoscaler"].append(hpa)
+    sts = _obj(cluster, "StatefulSet", "db")
+    sts["spec"]["replicas"] = 0
+    pa = await _approved(cluster, "scale statefulset db to 3 replicas", _change(action="scale", replicas=3, replicas_quote="to 3 replicas"), _STS)
+    if field is None:
+        cluster.auto_rollout = True
+        assert (await _applied(pa))["status"] == "succeeded" and sts["spec"]["replicas"] == 3
+        return
+    hpa["metadata" if field == "uid" else "spec"][field] = value
+    await _refused_at_apply(pa, "db-hpa|autoscaler")
+    assert sts["spec"]["replicas"] == 0

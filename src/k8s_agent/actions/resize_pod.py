@@ -53,7 +53,8 @@ _RESIZE_CONDITIONS = ("PodResizePending", "PodResizeInProgress")
 
 
 def qos_class(resources: dict) -> str:
-    """Kubernetes' QoS class from per-container `{requests, limits}` (a request defaults to its limit)."""
+    """Kubernetes' QoS class from the `{requests, limits}` of every container, init containers included (a request
+    defaults to its limit)."""
     any_set = False
     guaranteed = True
     for res in resources.values():
@@ -202,7 +203,7 @@ class ResizePod(ActionSpec):
                 + "); ask again once it has finished."
             )
 
-        name, refused = pick_container(change, (pod.get("resources") or {}).keys())
+        name, refused = pick_container(ctx.prompt, change, (pod.get("resources") or {}).keys(), pod.get("default_container"))
         if refused:
             return None, refused
         resize_policy = (pod.get("resize_policy") or {}).get(name) or {"cpu": "NotRequired", "memory": "NotRequired"}
@@ -230,7 +231,8 @@ class ResizePod(ActionSpec):
 
         after_all = {c: dict(r) for c, r in (pod.get("resources") or {}).items()}
         after_all[name] = {side: {**(current.get(side) or {}), **(patch_resources.get(side) or {})} for side in ("requests", "limits")}
-        qos_now, qos_after = qos_class(pod.get("resources") or {}), qos_class(after_all)
+        init = pod.get("init_resources") or {}
+        qos_now, qos_after = qos_class({**(pod.get("resources") or {}), **init}), qos_class({**after_all, **init})
         if qos_now != qos_after:
             return None, refusal(
                 f"That would change the pod's QoS class from {qos_now} to {qos_after}, which an in-place resize cannot "

@@ -278,6 +278,25 @@ class ActionSpec:
         raise NotImplementedError
 
 
+def autoscaler_drift(proposed: dict | None, autoscaler: dict | None, workload_kind: str) -> list[str]:
+    """What changed about the autoscaler governing a workload since the proposal's fingerprint of it."""
+    current = governance.autoscaler_fingerprint(autoscaler)
+    if (current is None) != (proposed is None):
+        return [f"an autoscaler now governs this {workload_kind}" if current else "the autoscaler governing it is gone"]
+    if not current or not proposed:
+        return []
+    changes = [
+        f"autoscaler {key} changed from {artifact_int(proposed.get(key))} to {current.get(key)}"
+        for key in ("kind", "name", "min", "max", "generation")
+        if artifact_int(current.get(key)) != artifact_int(proposed.get(key))
+    ]
+    # An HPA has no generation, so only the uid tells one made again under the same name. A proposal that recorded
+    # none is not compared.
+    if not changes and proposed.get("uid") and current.get("uid") != proposed["uid"]:
+        changes.append(f"{current.get('kind')} {current.get('name')} was deleted and created again (new uid)")
+    return changes
+
+
 class DeploymentAction(ActionSpec):
     """A change to a Deployment or its autoscaler. The state is the Deployment's view and its autoscaler."""
 
@@ -312,17 +331,7 @@ class DeploymentAction(ActionSpec):
         uid = (state.get("deployment") or {}).get("uid")
         if snapshot.get("deployment_uid") and uid != snapshot["deployment_uid"]:
             changes.append("the Deployment was deleted and created again (new uid)")
-        current_fp = governance.autoscaler_fingerprint(state.get("autoscaler"))
-        proposed_fp = snapshot.get("autoscaler")
-        if (current_fp is None) != (proposed_fp is None):
-            changes.append(
-                "an autoscaler now governs this Deployment" if current_fp else "the autoscaler governing it is gone"
-            )
-        elif current_fp and proposed_fp:
-            for key in ("kind", "name", "min", "max", "generation"):
-                if artifact_int(current_fp.get(key)) != artifact_int(proposed_fp.get(key)):
-                    changes.append(f"autoscaler {key} changed from {artifact_int(proposed_fp.get(key))} to {current_fp.get(key)}")
-        return changes
+        return changes + autoscaler_drift(snapshot.get("autoscaler"), state.get("autoscaler"), "Deployment")
 
 
 def template_literals(pod_spec: dict | None) -> list[str]:

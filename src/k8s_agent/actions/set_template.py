@@ -18,10 +18,11 @@ not roll out the change (a paused Deployment, an `OnDelete` update strategy), as
 
 import re
 
-from ..tools import policy
+from ..tools import policy, views
 from . import planned
 from .planned import PlannedAction, Refuse, nested, pod_spec_path, stated, wrap
 from .rollout_restart import rollout_blocked
+from .set_resources import main_container, spoken_beside
 
 KINDS = ("Deployment", "StatefulSet", "DaemonSet", "CronJob")
 _ENV_NAME = re.compile(r"[-._a-zA-Z][-._a-zA-Z0-9]*")
@@ -196,14 +197,25 @@ class SetEnv(_TemplateAction):
         path = pod_spec_path(where["kind"])
         containers = _containers(nested(obj, path))
         container = params.get("container")
-        if container:
+        names = [c.get("name") for group, c in containers if group == "containers"]
+        annotations = nested(obj, (*path[:-1], "metadata")).get("annotations") or {}
+        left_alone, _ = spoken_beside(prompt, [c.get("name") for _, c in containers])
+        if container in left_alone:
+            container = None
+        named = container in [c.get("name") for _, c in containers] and stated(prompt, container)
+        main = None if named else main_container(prompt, container, names, annotations.get(views.DEFAULT_CONTAINER))
+        if main and main not in left_alone:
+            chosen = [(group, c) for group, c in containers if c.get("name") == main]
+        elif container:
             if not stated(prompt, container):
                 raise Refuse(f"The request does not name the container {container!r} as written.")
             if container not in [c.get("name") for _, c in containers]:
                 raise Refuse(f"{planned.ref(where['kind'], where['namespace'], where['name'])} has no container {container} (it has: {', '.join(c.get('name') for _, c in containers)}).")
             chosen = [(group, c) for group, c in containers if c.get("name") == container]
         else:
-            chosen = containers
+            chosen = [(group, c) for group, c in containers if c.get("name") not in left_alone]
+            if not chosen:
+                raise Refuse("The request leaves every container of the workload as it is, so there is nothing to change.")
         asked = params.get("env")
         if not isinstance(asked, list) or not asked:
             raise Refuse("The request does not say which environment variable to set or remove.")

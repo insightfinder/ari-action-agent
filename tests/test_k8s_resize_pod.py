@@ -333,6 +333,27 @@ async def test_a_cpu_resize_without_restart_has_no_startup_estimate(cluster):
     assert pa["estimated_seconds_per_pod_to_ready"] is None
 
 
+async def test_the_qos_class_counts_the_init_containers(cluster):
+    """With an init container that states nothing the pod is Burstable whatever the resized container has."""
+    _set_policy(cluster)
+    _pod(cluster)["spec"]["initContainers"] = [{"name": "migrate", "image": "m:1", "resources": {}}]
+    change = _change(
+        action="resize_pod", pod="checkout-1", container="app",
+        resources={"limits": {"cpu": {"value": "500m", "quote": "cpu limit 500m"}, "memory": {"value": "1Gi", "quote": "memory limit 1Gi"}}},
+    )
+    result = await _propose(cluster, "resize pod checkout-1 in place: cpu limit 500m, memory limit 1Gi", change)
+    assert "QoS class" not in (result.get("refusal") or {}).get("reason", ""), result
+
+
+async def test_a_resize_in_place_when_the_window_ends_is_succeeded_with_a_note(cluster, monkeypatch):
+    from k8s_agent.tools import rollout
+
+    monkeypatch.setattr(rollout, "STABILITY_SECONDS", 45)
+    limits = _pod(cluster)["status"]["containerStatuses"][0]["resources"]["limits"]
+    done = await rollout.wait_resize("shop", "checkout-1", "app", {"limits": dict(limits)}, "uid-checkout-1", 0)
+    assert done["status"] == "succeeded" and "the wait window ended" in done["note"], done
+
+
 async def test_wait_resize_waits_for_the_expected_restart(cluster):
     """Under RestartContainer, values in status with the OLD container still ready are not the result."""
     from k8s_agent.tools import rollout
@@ -358,6 +379,31 @@ async def test_wait_resize_waits_for_the_expected_restart(cluster):
         ("resize the checkout-1 pod: cpu limit 2", True),
         ("checkout-1 was OOMKilled; set the memory limit of deployment checkout to 3Gi", False),
         ("set the cpu limit of checkout to 2", False),
+        # Ruled out, or not about a resize at all.
+        ("don't resize checkout-1 in place, set the memory limit of checkout to 3Gi", False),
+        ("set the memory limit of checkout to 3Gi, not in place", False),
+        ("set the memory limit of checkout to 3Gi rather than in place", False),
+        ("set the memory limit of checkout to 3Gi in place of 2Gi", False),
+        ("don't roll the pods, resize checkout-1 in place", True),
+        ("do not restart checkout-1 but resize it in place", True),
+        ("change checkout-1 in place; do not restart it", True),
+        # A negation of something else, or a request put as a question.
+        ("Don't restart the pod - resize checkout-1 in place, memory limit to 3Gi", True),
+        ("Don't restart the pod — resize checkout-1 in place, memory limit to 3Gi", True),
+        ("Avoid a restart by resizing pod checkout-1 in place: memory limit to 3Gi", True),
+        ("Can't you set checkout-1's memory limit to 3Gi in place?", True),
+        ("why don't you resize checkout-1 in place", True),
+        ("do not change checkout-1 in place - set the memory limit of checkout to 3Gi", False),
+        ("avoid resizing checkout-1 in place, set the memory limit of checkout to 3Gi", False),
+        ("never resize checkout-1 in place", False),
+        ("Why not resize checkout-1 in place? memory limit to 3Gi", True),
+        ("why don't we resize checkout-1 in place", True),
+        ("I don't want a rollout, just an in-place resize of checkout-1", True),
+        ("Avoid a rollout with an in-place resize of checkout-1", True),
+        ("Avoid an in-place resize; set checkout's memory limit to 3Gi", False),
+        ("Rather than an in-place resize, set checkout's memory limit to 3Gi", False),
+        ("set checkout's memory limit to 3Gi with a rollout, not with an in-place resize", False),
+        ("In-place resize is not supported here, so set checkout's memory limit to 3Gi", False),
     ],
 )
 async def test_asks_in_place(prompt, expected):

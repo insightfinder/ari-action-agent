@@ -160,6 +160,13 @@ def _usage_text(resource: str, units: int | None) -> str | None:
     return quantities.format_units("cpu", units)
 
 
+def _running(pod: dict) -> dict:
+    """`{container: its requests and limits}` of what runs as long as the pod does: its containers and its native sidecars. An
+    ordinary init container has ended by then."""
+    init = pod.get("init_resources") or {}
+    return {**(pod.get("resources") or {}), **{name: init.get(name) or {} for name in pod.get("sidecars") or []}}
+
+
 def _container_usage(pod: dict, usage: dict | None) -> dict[str, dict]:
     """`{container: {"cpu" | "memory": {"used", "pct_of_request", "pct_of_limit"}}}` of an active pod's containers
     (none for a Succeeded or Failed pod); `used` in base units, each value None when unknown."""
@@ -167,7 +174,7 @@ def _container_usage(pod: dict, usage: dict | None) -> dict[str, dict]:
         return {}
     pod_usage = (usage or {}).get(f"{pod.get('namespace')}/{pod.get('name')}") or {}
     out = {}
-    for name, res in (pod.get("resources") or {}).items():
+    for name, res in _running(pod).items():
         requests, limits = res.get("requests") or {}, res.get("limits") or {}
         measured = pod_usage.get(name) or {}
         out[name] = {}
@@ -197,16 +204,16 @@ def pod_rows(pods: list[dict], usage: dict | None) -> list[dict]:
 
 
 def container_rows(pods: list[dict], usage: dict | None) -> list[dict]:
-    """One row per container of each active pod (`pods` are pod views); `usage` is
+    """One row per container of each active pod, native sidecars included (`pods` are pod views); `usage` is
     `read.get_pod_metrics()["usage"]` (None when metrics are unavailable)."""
     rows = []
     for pod in pods:
         if pod.get("phase") in ("Succeeded", "Failed"):
             continue
-        statuses = {c.get("name"): c for c in pod.get("containers") or []}
+        statuses = {c.get("name"): c for c in [*(pod.get("init_containers") or []), *(pod.get("containers") or [])]}
         measured = _container_usage(pod, usage)
         owner = governance.deployment_of(pod)
-        for name, res in (pod.get("resources") or {}).items():
+        for name, res in _running(pod).items():
             requests, limits = res.get("requests") or {}, res.get("limits") or {}
             status = statuses.get(name) or {}
             row = {

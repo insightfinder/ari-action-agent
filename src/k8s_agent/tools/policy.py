@@ -8,7 +8,7 @@ integer comparison.
 
 import re
 
-from . import amounts, quantities
+from . import amounts, quantities, table_filters
 
 # A target replica count above this is a critical risk, unless options.high_replica_threshold sets another.
 DEFAULT_HIGH_REPLICA_THRESHOLD = 30
@@ -134,16 +134,17 @@ def labelled(prompt: str | None, labels, value, number_first: bool = False) -> b
     flags, key=value pairs), `label: value`, `label value`, `label is/to value`; with `number_first` also `value
     label` ("3 replicas"). A value written only beside another field does not count, so values a model swapped
     between fields are refused. Labels match without case and may follow "--" ("--replicas"), not another word
-    ("db-password" is not "password"); the value must be written as it is."""
+    ("db-password" is not "password"); the value must be written as it is, the label and the value each as they are or
+    in one pair of quotes (`greeting="hello world"`, `'mode': 'fast'`)."""
     text, v = prompt or "", re.escape(str(value).strip()) if value is not None else ""
     if value is not None and not v:
-        # An empty value is written as "key=" (kubectl label tier=, set env FOO=).
-        return any(re.search(rf"(?<![\w.])(?<!\w-)(?i:{re.escape(str(label).strip())})=(?=\s|$|[,;])", text) for label in labels)
+        # An empty value is written as "key=" or "key=''" (kubectl label tier=, set env FOO=).
+        return any(re.search(rf"(?<![\w.])(?<!\w-)(?i:{re.escape(str(label).strip())})=(?:\"\"|'')?(?=\s|$|[,;])", text) for label in labels)
     if not v:
         return False
     for label in labels:
         lab = re.escape(str(label).strip())
-        if re.search(rf"(?<![\w.])(?<!\w-)(?i:{lab}){_LABEL_SEP}{v}(?![\w/@%-]|\.\w)", text):
+        if re.search(rf"(?<![\w.])(?<!\w-)(?i:{lab})[\"'`]?{_LABEL_SEP}(?:{v}(?![\w/@%-]|\.\w)|(?P<quote>[\"'`]){v}(?P=quote))", text):
             return True
         if number_first and re.search(rf"(?<![\w.@-]){v}\s+(?i:{lab})(?![\w-])", text):
             return True
@@ -184,9 +185,33 @@ def mentions_autoscaler(prompt: str, own_names: list[str] | None = None) -> bool
     return bool(_AUTOSCALER_WORDS.search(text))
 
 
+# Before "in-place": "no in-place resize", "not with an in-place resize"; and what says after it that it is not to be had.
+_NO_SUCH_RESIZE = re.compile(r"(?i)\b(?:no|(?<!why )not|never|without|avoid|skip|rather\s+than|instead\s+of)\s+(?:(?:an?|the|any|do|doing|with|by|via|using|for)\s+){0,3}$")
+_NOT_TO_BE_HAD = re.compile(
+    r"(?i)(?:\s+(?:pod\s+)?(?:resiz\w+|chang\w+|updat\w+))?\s+(?:(?:is|are|does|do|will|can)\s+not|cannot|(?:is|are|does|do|wo|ca)n['’]t)\s+(?:be\s+)?"
+    r"(?:supported|possible|available|allowed|enabled|wanted|needed|used|work|an\s+option)\b"
+)
+# Right before "in place": the request rules out the resize ("don't resize it in place") or the words themselves ("not
+# in place", "rather than in place"). Ruling out something else does not count ("avoid a restart by resizing in place").
+_NOT_IN_PLACE = re.compile(
+    r"(?i)(?:\b(?:(?<!why )not|never|avoid|instead\s+of|rather\s+than|cannot|dont|\w*n['’]t(?!\s+(?:you|we)\b))\s+(?:(?:please|ever|to|be|try|want|do|doing|have|you|it)\s+){0,4}"
+    r"(?:(?:resiz|chang|set|rais|updat|patch|modify|modifi|adjust|edit|increas|lower|reduc|decreas|appl)\w*\b(?:(?!\b(?:and|but|so|then|just|by|while|when)\b|\s-\s)[^.\n,;:—–]){0,60}"
+    r"|(?:it\s+|this\s+|that\s+)?)|\b(?:no|without\s+an?|not\s+an)\s+|(?:不要|不用|别|不能|不)\s*)$"
+)
+
+
 def asks_in_place(prompt: str) -> bool:
-    """Does the request itself ask for an in-place pod resize (not just name a pod)?"""
-    return bool(_IN_PLACE_WORDS.search(prompt or ""))
+    """Does the request itself ask for an in-place pod resize (not just name a pod, nor rule it out)?"""
+    text = prompt or ""
+    for m in _IN_PLACE_WORDS.finditer(text):
+        if re.match(r"(?i)in\s+place$", m.group(0)) and re.match(r"(?i)\s+of\b", text[m.end() :]):
+            continue  # "1Gi in place of 512Mi"
+        before, named = text[: m.start()], re.match(r"(?i)in[\s-]?place", m.group(0))
+        if named and (_NO_SUCH_RESIZE.search(before) or _NOT_TO_BE_HAD.match(text, m.end())):
+            continue
+        if not _NOT_IN_PLACE.search(before):
+            return True
+    return False
 
 
 # Requests for a change that takes no value (restart, delete). The model picks the action; these decide
@@ -251,11 +276,27 @@ _DELETE_POD_WORDS = (
     re.compile(rf"(?i)pod[^。\n]{{0,30}}{_POD_VERB_ZH}"),
 )
 _DELETE_IT = (re.compile(r"(?i)(?P<verb>\b(?:delete|kill|remove|terminate|restart|bounce|recycle|recreate|get\s+rid\s+of))\s+(?:it|them|that\s+one)\b"),)
-# Also what reports an attempt rather than asks for one: "we tried to upgrade it", "it failed to restart".
+# Where the negation is of a state it is not of the verb after it: "checkout is not ready restart it" asks; "we are not ready
+# to restart it" and "do not live restart it" do not. "Do not forget to restart it" asks too.
+_NOT_SO = re.compile(
+    r"(?i)\b(?:do\s+not|don['’]?t|never)\s+(?:forget|hesitate)\s+to\b|(?:\b(?:is|are|was|were|if)\s+not|\b(?:is|are|was|were)n['’]?t|['’](?:s|re)\s+not|\bno\s+longer)\s+(?:(?:yet|even|really|fully)\s+)?"
+    r"(?:ready|healthy|up|running|working|responding|responsive|available|reachable|serving|live|alive|stable|ok|okay|fine|well|good|started)\b(?!\s+(?:to|for|with|about)\b)"
+)
+# A negation right before the verb, or an attempt reported: "we tried to upgrade it", "it failed to restart".
 _NEGATION = re.compile(
     r"(?i)(\b(no|not|without|never|don'?t|do\s+not|avoid|didn'?t|did\s+not|can'?t|cannot|couldn'?t|won'?t|wasn'?t|doesn'?t|shouldn'?t|mustn'?t"
-    r"|(?:tried|failed|attempted|unable|trying|had)\s+to)\b[^.\n,;:]{0,12}|(不要|不用|不必|无需|不需要|[不无没别勿])\s*)$"
+    r"|(?:tried|failed|attempted|unable|trying|had)\s+to)\b(?:(?!\b(?:so|hence|therefore)\b)[^.\n,;:]){0,12}|(不要|不用|不必|无需|不需要|[不无没别勿])\s*)$"
 )
+# "We are not yet ready to restart it", "it isn't ready for a restart", "it would be unsafe to": the negation is of what
+# leads to the verb, so words may stand between, but no other subject or wish ("not healthy, I want to restart it").
+_NO = r"(?:\b(?:no|not|never|nobody|no\s+one|cannot)|\b\w+n['’]t)"
+_NOT_TO = re.compile(
+    rf"(?i)(?:(?:{_NO}|\b(?:unsafe|unwise|risky|dangerous|premature|reluctant|hesitant|too\s+(?:early|soon|late|risky|dangerous)|bad\s+idea))"
+    r"(?:\s+(?!(?:i|we|you|he|she|they|it|please|needs?|wants?|have|has|must|should|like|try|time|forget|hesitate|wait|afraid|only|just|if|because|to)\b)[\w-]+){0,5}?"
+    rf"|{_NO}\s+(?:(?:longer|really|yet|actually|currently)\s+)*(?:need|want|have|like))\s+(?:to|for)\s+(?:(?:an?|the|any|another|do|go|be|just|simply)\s+){{0,3}}$"
+)
+_NEW_CLAUSE = re.compile(r"[.?!。？！\n,;:—–]|\b(?:so|hence|therefore|and|but|then)\b", re.IGNORECASE)
+_NEAR, _FAR = 24, 120
 # Right before the verb: it describes what happens or asks about it ("keeps", "does it", "一直在", "为什么").
 # A question word counts only when no "and", "then" or comma stands between it and the verb: "check why it
 # fails and restart checkout" still asks for a restart.
@@ -294,6 +335,12 @@ _POLITE = re.compile(
 )
 
 
+def _negated(before: str) -> bool:
+    """Whether the words right before a verb say not to do it."""
+    near, clause = _SENTENCE_END.split(before[-_NEAR:])[-1], _NEW_CLAUSE.split(before[-_FAR:])[-1]
+    return _NEGATION.search(_NOT_SO.sub(".", near)) is not None or _NOT_TO.search(_NOT_SO.sub(".", clause)) is not None
+
+
 def _tells(prompt: str, at: int) -> bool:
     """Whether the verb at prompt[at:] stands in a question about the change, or as a noun about one that happened."""
     first = max(0, at - 400)
@@ -308,7 +355,7 @@ def _tells(prompt: str, at: int) -> bool:
     if noun:
         lead = before[: noun.start()]
         asked = _ASKS_FOR_NOUN.search(lead)
-        return asked is None or bool(_NEGATION.search(lead[: asked.start()][-24:]))
+        return asked is None or _negated(lead[: asked.start()])
     noun = _INDEFINITE.search(before)
     return bool(noun and _TELLS_OF_NOUN.search(before[: noun.start()]))
 
@@ -323,9 +370,8 @@ def _asks(patterns, prompt: str, reported: bool = False) -> bool:
             at, end = m.span("verb") if "verb" in pattern.groupindex else m.span()
             if reported and _within_name(text, at, end):
                 continue
-            before = text[max(0, at - 24) : at]
-            before = _SENTENCE_END.split(before)[-1]
-            if _NEGATION.search(before) or (reported and (_REPORTED.search(before) or _tells(text, at))):
+            before = _SENTENCE_END.split(text[max(0, at - _NEAR) : at])[-1]
+            if _negated(text[max(0, at - _FAR) : at]) or (reported and (_REPORTED.search(before) or _tells(text, at))):
                 continue
             return True
     return False
@@ -342,8 +388,9 @@ def _within_name(text: str, at: int, end: int) -> bool:
     return text[at : at + 1].isascii() and bool(_NAME_BEFORE.search(text[max(0, at - 64) : at]) or _NAME_AFTER.match(text, end))
 
 
+_KUBECTL_TOP = re.compile(r"(?i)\bkubectl\s+top\b")
 _TOP_WORDS = (
-    re.compile(r"(?i)(?P<verb>\bkubectl\s+top\b|\btop\s+(?:(?:\d[\d,]*|a\s+(?:dozen|hundred)|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty|thirty|fifty)\s+)?(?:pods?|nodes?|containers?)\b)"),
+    re.compile(r"(?i)(?P<verb>\bkubectl\s+top\b|\btop\s+(?:\d+\s+)?(?:pods?|nodes?|containers?)\b)"),
     # "which nodes are using the most memory": a node's usage is the node's own figure, not a sum of a capped
     # container table.
     re.compile(
@@ -382,10 +429,43 @@ def asks_rollout_status(prompt: str) -> bool:
     return _asks(_ROLLOUT_STATUS_WORDS, prompt)
 
 
+# What a ranking is by: "by restarts", "in terms of memory", "with the most restarts", "that restarted the most".
+_RANKED_BY = re.compile(
+    r"\b(?:by|in\s+terms\s+of|according\s+to|(?<!at\s)most(?!\s+of\b)|highest|heaviest|largest|biggest|least|lowest|fewest|longest)\s+(?:the\s+)?(?:most\s+|highest\s+)?"
+    r"(?P<by>[a-z](?:(?!\b(?:and|or|in|with|on|for|from|per|then|that|which|not|vs|versus|against|compared|rather|instead)\b)[\w%\s-])*)"
+    r"|\b(?P<did>(?:restart|crash|fail)\w*)\s+(?:the\s+)?most\b"
+)
+# "by container", "by namespace": how usage is split up, not what it is ranked by.
+_SPLIT_BY = re.compile(r"(?:containers?|namespaces?|nodes?|pods?|workloads?|deployments?|default)\b")
+_USAGE = re.compile(r"\b(?:cpu|cores?|mem|memory|ram|rss|working\s+set|usage|use|used|utili[sz]ation|consumption|load|resources?|millicores)\b")
+_NOT_TOPS_USAGE = re.compile(r"\b(?:limits?|requests?|requested|allocatable|capacity|disk|storage|network)\b")
+
+
+def _ranked_by_usage(prompt: str) -> bool:
+    """Whether the request ranks by CPU or memory use, the only figures a `top` read has. True when it names nothing to rank
+    by."""
+    named = [by for m in _RANKED_BY.finditer(prompt) if not _SPLIT_BY.match(by := m.group("by") or m.group("did"))]
+    return not named or any(_USAGE.search(by) and not _NOT_TOPS_USAGE.search(by) for by in named)
+
+
 def asks_top(prompt: str) -> bool:
     """Does the request ask for kubectl's top (the pods or nodes that use the most CPU or memory, from metrics)?"""
+    text = table_filters.numbers_in_digits(prompt)
     # Not `reported`: "show the top pods" is a request, though "the" stands before "top".
-    return _asks(_TOP_WORDS, prompt)
+    return _asks(_TOP_WORDS, text) and (_KUBECTL_TOP.search(text) is not None or _ranked_by_usage(text))
+
+
+def asks_top_nodes(prompt: str) -> bool:
+    """Is what a top request ranks the nodes?"""
+    text = table_filters.numbers_in_digits(prompt)
+    return re.search(r"\btop\s+(?:\d+\s+)?no(?:des?)?\b", text) is not None or (_asks(_TOP_WORDS[1:], text) and not re.search(r"\b(?:pods?|containers?)\b", text))
+
+
+def asks_ranked_table(prompt: str) -> bool:
+    """Does the request rank pods, nodes or containers by something a `top` read does not have ("the top 5 pods by
+    restarts")? A table has those columns."""
+    text = table_filters.numbers_in_digits(prompt)
+    return _asks(_TOP_WORDS, text) and not _KUBECTL_TOP.search(text) and not _ranked_by_usage(text)
 
 
 def asks_restart(prompt: str) -> bool:

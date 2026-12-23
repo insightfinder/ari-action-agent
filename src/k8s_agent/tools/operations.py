@@ -589,6 +589,8 @@ async def normalize(kube, raw, index: int, earlier: list[dict]) -> dict:
         namespace = None
     name = raw.get("name") or (body_meta.get("name") if not subresource else None)
     if verb == "deletecollection":
+        if name not in (None, "*"):
+            no(f"deletecollection deletes every {kind.name} its selectors match and takes no name ({name!r} given): one object is deleted with the delete verb")
         name = None
     elif verb == "create" and not subresource:
         # A kind served for create only (a TokenReview, a SubjectAccessReview) is answered, not stored: it has no name,
@@ -1333,6 +1335,64 @@ def rbac_write_risks(op: dict, current: dict | None) -> list[dict] | None:
 _DROP_FINALIZERS = "$deleteFromPrimitiveList/finalizers"
 
 
+# Of an object's metadata, what a write can replace without the uid or the generation showing that it changed meanwhile.
+_WRITABLE_META = ("labels", "annotations", "ownerReferences", "finalizers")
+
+
+def _replaces_whole(value) -> bool:
+    """Whether a strategic merge patch's mapping says what stays instead of what changes: `$patch: replace` (or
+    `delete`), or `$retainKeys`, which clears every key it does not name."""
+    return isinstance(value, dict) and (value.get("$patch") in ("replace", "delete") or "$retainKeys" in value)
+
+
+def overwritten_metadata(op: dict) -> list[str]:
+    """Which of an object's labels, annotations, owners and finalizers a write replaces whole, or names by position in a
+    list: one added since the proposal would be lost, or taken for another. A write that names a single label or
+    annotation leaves the others alone."""
+    body = op.get("body")
+    if op.get("subresource") or op["verb"] not in ("update", "patch"):
+        return []
+    if op["verb"] == "update":
+        return list(_WRITABLE_META)
+    found: set = set()
+    if isinstance(body, list):
+        for step in body:
+            for pointer in (step, {"path": step.get("from")}) if step.get("from") else (step,):
+                parts = _pointer_parts(pointer)
+                if step.get("op") == "test":
+                    continue
+                if parts in ([], [""], ["metadata"]):
+                    found.update(_WRITABLE_META)
+                elif parts[0] == "metadata" and (len(parts) == 2 or (parts[1] in ("ownerReferences", "finalizers") and parts[2:] != ["-"])):
+                    found.add(parts[1])
+    elif isinstance(body, dict):
+        meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+        strategic = op.get("patch_type") == "strategic"
+        if strategic and (_replaces_whole(body) or _replaces_whole(meta)):
+            return list(_WRITABLE_META)
+        # A strategic merge and an apply add to these lists; a merge patch replaces them.
+        found.update(k for k, v in meta.items() if v is None or (strategic and _replaces_whole(v)) or (isinstance(v, list) and op.get("patch_type") == "merge"))
+    return [k for k in _WRITABLE_META if k in found]
+
+
+def _status_items(op: dict, obj: dict) -> list:
+    """The items of lists under `status` that a JSON patch names by position, each by its type or name (whole when it has
+    neither): the generation does not show that another item took the place."""
+    if op["verb"] != "patch" or not isinstance(op.get("body"), list):
+        return []
+    items: list = []
+    for step in op["body"]:
+        parts = _pointer_parts(step)
+        value = obj if parts[:1] == ["status"] else None
+        for part in parts:
+            if isinstance(value, list):
+                value = value[int(part)] if part.isdigit() and int(part) < len(value) else None
+                items.append({k: value[k] for k in ("type", "name") if k in value} or value if isinstance(value, dict) else value)
+            else:
+                value = value.get(part) if isinstance(value, dict) else None
+    return items
+
+
 def writes_finalizers(op: dict) -> bool:
     """Whether the write may change the object's finalizers: a `finalize` subresource, an update (which replaces the
     metadata whole), or a patch that names them."""
@@ -1346,7 +1406,7 @@ def writes_finalizers(op: dict) -> bool:
     if isinstance(body, list):
         return any(_pointer_parts(step)[:2] in ([], [""], ["metadata"], ["metadata", "finalizers"]) for step in body if step.get("op") != "test")
     meta = body.get("metadata") if isinstance(body, dict) else None
-    return isinstance(meta, dict) and ("finalizers" in meta or _DROP_FINALIZERS in meta)
+    return _replaces_whole(body) or (isinstance(meta, dict) and ("finalizers" in meta or _DROP_FINALIZERS in meta or _replaces_whole(meta)))
 
 
 def removes_finalizers(op: dict) -> bool:
@@ -1360,8 +1420,8 @@ def removes_finalizers(op: dict) -> bool:
         return False
     if isinstance(body, list):
         return any(_pointer_parts(step)[:2] == ["metadata", "finalizers"] and (step.get("op") == "remove" or step.get("value") in (None, [])) for step in body)
-    meta = body["metadata"]
-    return _DROP_FINALIZERS in meta or not meta["finalizers"]
+    meta = body.get("metadata") or {}
+    return _DROP_FINALIZERS in meta or ("finalizers" in meta and not meta["finalizers"])
 
 
 def removed_finalizers(op: dict, current: dict | None) -> list[str]:
@@ -1378,8 +1438,10 @@ def removed_finalizers(op: dict, current: dict | None) -> list[str]:
         left = held(body)
     elif isinstance(body, list):
         left = held(apply_json_patch(current, body))
+    elif op.get("patch_type") == "strategic" and (_replaces_whole(body) or _replaces_whole(body.get("metadata"))):
+        left = held(body)
     elif op.get("patch_type") in ("strategic", "apply"):
-        meta = body["metadata"]
+        meta = body.get("metadata") or {}
         left = [] if "finalizers" in meta and meta["finalizers"] is None else [f for f in have if f not in (meta.get(_DROP_FINALIZERS) or [])]
     else:
         left = held(_merged(current, body))
@@ -1766,9 +1828,41 @@ _POD_SPEC_AT = {
 _TEMPLATE_WORDS = {
     "privileged": "it runs a privileged container", "hostPath": "it mounts a path of the node (hostPath)",
     "hostNetwork": "it uses the node's network", "hostPID": "it shares the node's process namespace", "hostIPC": "it shares the node's IPC namespace",
-    "serviceAccountName": "it sets the ServiceAccount the pods run as", "secretKeyRef": "it reads a Secret", "secretRef": "it reads a Secret",
+    "serviceAccountName": "it sets the ServiceAccount the pods run as", "serviceAccount": "it sets the ServiceAccount the pods run as", "secretKeyRef": "it reads a Secret", "secretRef": "it reads a Secret",
     "secretName": "it mounts a Secret", "imagePullSecrets": "it uses an image pull Secret",
 }
+
+
+# The Linux capabilities a container may add under the baseline Pod Security Standard: any other reaches beyond it.
+_BASELINE_CAPABILITIES = frozenset({
+    "AUDIT_WRITE", "CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "SETFCAP", "SETGID", "SETPCAP",
+    "SETUID", "SYS_CHROOT",
+})
+
+
+def _strong_capabilities(value) -> list[str]:
+    """The Linux capabilities outside the baseline that a pod spec, or any part of one, adds to a container."""
+    if isinstance(value, list):
+        return [name for item in value for name in _strong_capabilities(item)]
+    if not isinstance(value, dict):
+        return []
+    held = value.get("capabilities")
+    added = held.get("add") if isinstance(held, dict) else None
+    names = [str(name).upper().removeprefix("CAP_") for name in (added if isinstance(added, list) else [added] if isinstance(added, str) else [])]
+    return [name for name in names if name not in _BASELINE_CAPABILITIES] + [name for item in value.values() for name in _strong_capabilities(item)]
+
+
+def _capability_reason(value) -> list[str]:
+    names = list(dict.fromkeys(_strong_capabilities(value)))
+    return [f"it adds Linux capabilities to a container ({', '.join(names)})"] if names else []
+
+
+def _placed_value(step: dict):
+    """What a JSON patch step writes, inside the fields its path names (positions in a list left out)."""
+    value = step.get("value") if step.get("op") != "remove" else None
+    for part in reversed(_pointer_parts(step)):
+        value = value if part == "-" or part.isdigit() else {part: value}
+    return value
 
 
 def _written_pod_specs(op: dict) -> list[dict]:
@@ -1836,6 +1930,7 @@ def template_facts(op: dict, current: dict | None = None) -> dict:
                 containers = [c for group in ("containers", "initContainers", "ephemeralContainers") for c in spec.get(group) or [] if isinstance(c, dict)]
                 if any((c.get("securityContext") or {}).get("privileged") is True for c in containers):
                     reasons.append(_TEMPLATE_WORDS["privileged"])
+                reasons += _capability_reason(containers)
                 reasons += [_TEMPLATE_WORDS[key] for key in ("hostNetwork", "hostPID", "hostIPC") if spec.get(key) is True]
                 if any(isinstance(v, dict) and "hostPath" in v for v in spec.get("volumes") or []):
                     reasons.append(_TEMPLATE_WORDS["hostPath"])
@@ -1847,8 +1942,11 @@ def template_facts(op: dict, current: dict | None = None) -> dict:
             reasons = list(dict.fromkeys(reasons))
         elif isinstance(body, list) and _patches_a_pod_spec(op):  # a JSON patch: judged by the words in its paths and values
             text = json.dumps(body)
-            found = [word for word in _TEMPLATE_WORDS if word in text and (word != "privileged" or '"privileged": true' in text or "/privileged" in text)]
+            # "serviceAccount" only as a field of its own: "serviceAccountToken" is a volume source.
+            exact = {"privileged": r'"privileged": true|/privileged', "serviceAccount": r'["/]serviceAccount["/]'}
+            found = [word for word in _TEMPLATE_WORDS if re.search(exact.get(word, word), text)]
             reasons += list(dict.fromkeys(_TEMPLATE_WORDS[word] for word in found))
+            reasons += _capability_reason([_placed_value(step) for step in body])
             secrets = any("ecret" in word for word in found)
             if _projects_a_secret(op):
                 secrets = True
@@ -2025,8 +2123,13 @@ async def observe(kube, op: dict) -> tuple[dict, dict | None]:
     meta = obj.get("metadata") or {}
     state = {"exists": True, "uid": meta.get("uid"), "deleting": bool(meta.get("deletionTimestamp"))}
     # Labels, annotations, owners and finalizers change neither uid nor generation. A first attempt does not
-    # treat that as drift; a retried one does, to be sure nothing of its own was sent before.
-    state["metadata"] = fingerprint({"metadata": {k: meta.get(k) for k in ("labels", "annotations", "ownerReferences", "finalizers")}})
+    # treat that as drift, except for what the write itself replaces or names by position; a retried one does, to be sure
+    # nothing of its own was sent before.
+    state["metadata"] = fingerprint({"metadata": {k: meta.get(k) for k in _WRITABLE_META}})
+    if replaced := overwritten_metadata(op):
+        state["replaced_metadata"] = fingerprint({"metadata": {k: meta.get(k) for k in replaced}})
+    if items := _status_items(op, obj):
+        state["status_items"] = fingerprint({"items": items})
     if meta.get("generation") is not None:
         state["generation"] = meta["generation"]
     else:
@@ -2191,7 +2294,7 @@ def summarize(op: dict, raw) -> dict:
             out.update(stdout=None, binary=True)
         return out
     if op["verb"] == "proxy":
-        return {"body": raw.get("body"), "truncated": raw.get("truncated")}
+        return {k: raw.get(k) for k in ("body", "truncated", "http_status", "location") if k in ("body", "truncated") or raw.get(k)}
     if not isinstance(raw, dict):
         return {}
     out = identity(raw)

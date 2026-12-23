@@ -292,3 +292,20 @@ async def test_a_payload_that_unpacks_to_too_much_or_is_cut_short_is_refused(mon
         await codec.decode([encoded])
     with pytest.raises(ValueError, match="can be read back"):
         await codec.encode([_json_payload({"log": "x" * 1_000_000})])
+
+
+@pytest.mark.asyncio
+async def test_a_payload_with_nothing_masked_is_returned_without_being_parsed(monkeypatch):
+    codec = EncryptionCodec(_key())
+    plain = _json_payload({"message": "ok", "rows": [[i, "Running"] for i in range(60_000)]})
+    masked = _json_payload({"api_key": "sk-ant-secret"})
+    [large, secret] = await codec.encode([plain, masked])
+
+    walked = []
+    walk = payload_codec._walk
+    monkeypatch.setattr(payload_codec, "_walk", lambda obj, fn: walked.append(obj) or walk(obj, fn))
+    [whole, opened] = await codec.decode([large, secret])
+
+    assert large.metadata["encoding"] == b"binary/xz" and json.loads(whole.data) == json.loads(plain.data)
+    assert json.loads(opened.data) == {"api_key": "sk-ant-secret"}
+    assert all("rows" not in obj for obj in walked if isinstance(obj, dict)) and walked

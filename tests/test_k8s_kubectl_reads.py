@@ -543,6 +543,50 @@ async def test_a_top_request_takes_its_number_from_the_request(cluster, clock):
     assert read_resources._top_read("top 1,000 pods", None)["limit"] == 1000
 
 
+@pytest.mark.parametrize("prompt, limit", [
+    ("kubectl top pods in shop for the last 10 minutes, per container", None), ("there are 40 pods in shop, show the top pods by cpu", None),
+    ("checkout has 3 pods, top pods in shop", None), ("top pods on 3 nodes", None), ("show the top 10 minutes of pods", None), ("top pods in shop, all 3 pods", None),
+    ("which 3 nodes use the most memory", 3), ("the 3 pods with the highest cpu, from kubectl top", 3), ("top 2 containers in shop", 2), ("3 busiest nodes", 3),
+    ("top twenty-five pods", 25), ("kubectl top pods, only 4 pods", 4),
+])
+async def test_only_a_count_of_rows_limits_a_top_read(prompt, limit):
+    assert read_resources._top_read(prompt, None).get("limit") == limit
+
+
+async def test_a_top_read_of_the_first_rows_is_sorted(cluster, clock):
+    """checkout-2 uses the most CPU and memory, and the metrics list checkout-1 first."""
+    async def top(prompt, **more):
+        asked = {"verb": "top", "kind": "pods", "namespace": "shop", **more}
+        [read] = (await read_resources.run(_read_ctx(prompt, asked)))["resources"]["reads"]
+        return read["request"].get("sortBy"), [r["name"] for r in read["result"]["rows"]]
+
+    assert await top("top 1 pods in shop", limit=1) == ("cpu", ["checkout-2"])
+    assert await top("top 1 pods in shop by memory", limit=1) == ("memory", ["checkout-2"])
+    assert await top("the usage of 1 pod in shop", limit=1) == (None, ["checkout-2"])
+    assert await top("the usage of the pods in shop") == (None, ["checkout-1", "checkout-2"])
+    assert read_resources._top_read("which nodes are using the most memory right now?", None) == {"verb": "top", "kind": "nodes", "sortBy": "memory"}
+    assert read_resources._top_read("which are the busiest nodes?", None) == {"verb": "top", "kind": "nodes", "sortBy": "cpu"}
+
+
+async def test_the_latest_objects_of_a_kind_are_the_newest_ones(cluster, clock):
+    """The API lists by name, here oldest first."""
+    cluster.page_size = 2
+    cluster.objects["ConfigMap"] = [
+        {"kind": "ConfigMap", "metadata": {"name": f"cm-{i}", "namespace": "shop", "creationTimestamp": fx.iso(1000 - 100 * i)}, "data": {}} for i in range(5)]
+
+    async def some(prompt, **more):
+        asked = {"verb": "list", "kind": "configmaps", "namespace": "shop", "sortBy": "cpu", **more}
+        [read] = (await read_resources.run(_read_ctx(prompt, asked)))["resources"]["reads"]
+        return read["request"].get("sortBy"), [i["metadata"]["name"] for i in read["result"]["items"]], read["result"]
+
+    for given in ({"limit": 2}, {}):
+        order, names, result = await some("show the yaml of the latest 2 configmaps in shop", **given)
+        assert (order, names) == ("newest", ["cm-4", "cm-3"]) and result["of"] == 5 and result["incomplete"] is False
+    assert (await some("the 2 oldest configmaps in shop", limit=2))[:2] == ("oldest", ["cm-0", "cm-1"])
+    order, names, result = await some("show 2 configmaps in shop", limit=2)
+    assert (order, names) == (None, ["cm-0", "cm-1"]) and result["incomplete"] is True
+
+
 async def test_a_rollout_status_request_gets_the_rollout_read_whatever_the_model_chose(cluster, clock):
     asked = {"verb": "describe", "kind": "deployment", "namespace": "shop", "name": "checkout"}
     result = await read_resources.run(_read_ctx("Show me the rollout status of deployment checkout in namespace shop.", asked))

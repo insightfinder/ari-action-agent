@@ -94,7 +94,14 @@ class EncryptionCodec(PayloadCodec):
         return [await self._pack(self._transform(p, self._encrypt_value)) for p in payloads]
 
     async def decode(self, payloads: Sequence[Payload]) -> list[Payload]:
-        return [self._transform(await self._unpack(p), self._decrypt_value) for p in payloads]
+        return [self._unmask(await self._unpack(p)) for p in payloads]
+
+    def _unmask(self, payload: Payload) -> Payload:
+        # A masked value starts with the prefix, so without one there is nothing to walk. A result can be megabytes of
+        # JSON, which would be parsed, copied and written out again for nothing.
+        if _ENCRYPTED_PREFIX.encode() not in payload.data:
+            return payload
+        return self._transform(payload, self._decrypt_value)
 
     @staticmethod
     async def _pack(payload: Payload) -> Payload:
