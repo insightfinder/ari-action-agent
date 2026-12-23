@@ -64,6 +64,7 @@ from .. import actions
 from ..actions import kube_operations, planned, request_level
 from ..actions.base import API_VERSIONS, CLUSTER_SCOPED
 from ..actions.node import covers
+from ..actions.set_resources import init_container_meant
 from ..stepkit import finish, name_list, options, refusal, request_only, request_text, resolved_target, scrubbed_errors
 from ..tools import capacity, governance, operations, persistence, policy, quantities, sealing
 from ..tools.client import api_status, safe_error
@@ -105,13 +106,33 @@ _COVERED = {
     "delete_pod": {"pod", "restart"},
     "rollout_pause": {"pause"},
     "rollout_resume": {"resume", "restart"},
+    "set_env": {"restart"},
+    "set_service_account": {"restart"},
+    "autoscale": {"replicas"},
 }
+# The actions that change one of the template's containers. They reach no init container and no native sidecar.
+_ONE_CONTAINER = ("set_image", "set_resources", "resize_pod", "set_startup_probe")
 
 
-def _left_out(action: str | None, prompt: str) -> list[str]:
+def _without_data(prompt: str, change: dict) -> str:
+    """The request without the variables, labels and annotations the change sets, which are data whatever they say
+    ("REPLICAS=3", a note that reads "set image to 1.4")."""
+    for item in (i for field in ("env", "labels", "annotations") for i in change.get(field) or [] if isinstance(i, dict)):
+        key, value = item.get("name") or item.get("key"), item.get("value")
+        if not isinstance(key, str) or not key:
+            continue
+        said = re.escape(key)
+        if value not in (None, ""):
+            said += rf"[`'\"]?(?:\s*[=:]\s*|\s+(?:(?:to|as|with|value|is)\s+)*)[`'\"]?{re.escape(str(value))}[`'\"]?"
+        prompt = re.sub(rf"(?<![\w./-]){said}(?![\w/-])", " ", prompt)
+    return prompt
+
+
+def _left_out(action: str | None, prompt: str, change: dict | None = None) -> list[str]:
     """The changes to the workload the request asks for that `action` (None: no typed action) does not make."""
-    covered = _COVERED.get(action) if action else set()
-    return [] if covered is None else [name for name, asks in _ASKED.items() if name not in covered and asks(prompt)]
+    prompt = _without_data(prompt, change or {})
+    covered = _COVERED.get(action, set())
+    return [name for name, asks in _ASKED.items() if name not in covered and asks(prompt)]
 
 
 def _container_summary(workload: dict) -> list[dict]:
@@ -344,6 +365,34 @@ async def propose_pod_delete(ctx: StepContext, namespace: str, name: str) -> dic
     return await _proposal(ctx, spec, state, action, facts, tier, risks, None, None)
 
 
+def _reaches(proposal: dict, workloads: list[dict]) -> bool:
+    """Whether the proposal acts on one of the `workloads`, or on a pod of one."""
+    for t in [*(proposal.get("targets") or []), proposal.get("target") or {}]:
+        for w in workloads:
+            if t.get("namespace") != w["namespace"]:
+                continue
+            name = str(t.get("name") or "")
+            if (t.get("kind") == w["kind"] and name == w["name"]) or (t.get("kind") == "Pod" and name.startswith(f"{w['name']}-")):
+                return True
+    return False
+
+
+async def _propose_beside(ctx: StepContext, found: dict) -> dict:
+    """A change whose words name a workload the cluster has only in another namespace or as another kind (`found`:
+    `reason`, `namespace`, `workloads`). It may still be about something else there (a Service of that name, a Deployment
+    to create), so it is written out; what cannot be, or would change the workload found, is refused with where that is."""
+    target = {"scope": "namespace" if found.get("namespace") else None, "namespace": found.get("namespace"), "name": None, "kind": "Deployment"}
+    result = await _generic_or_request_level(ctx, target, [])
+    proposal = result.get("pending_action")
+    if proposal and not _reaches(proposal, found["workloads"]):
+        return result
+    why = "" if proposal else (result.get("refusal") or {}).get("reason") or ""
+    if not why or why == kube_operations.NOTHING_ASKED:
+        why = "Nothing was proposed. Ask again with the kind, namespace and name of the object as it is in the cluster."
+    labels = [f"{w['namespace']}/{w['name']}" + ("" if w["kind"] == "Deployment" else f" ({w['kind']})") for w in found["workloads"]]
+    return refusal(f"{found['reason']} {why}", candidates=labels)
+
+
 def _unclear_target(ctx: StepContext, target: dict) -> dict | None:
     """The refusal of a change whose workload the model picked when the request does not single it out: the words the
     model quoted from the request must fit that workload alone ("the web deployment" fits e2e-web and
@@ -372,6 +421,9 @@ async def run(ctx: StepContext) -> dict:
         # about that namespace, so the operations are written out (generic path).
         target = {"scope": "namespace", "namespace": target["namespace"], "name": None, "kind": "Deployment"}
     kind = target.get("kind") or "Deployment"
+    beside = found.get("not_there") or found.get("other_kind") or found.get("unclear_namespace")
+    if beside:
+        return await _propose_beside(ctx, beside)
     unclear = _unclear_target(ctx, target)
     if unclear is not None:
         return unclear
@@ -420,10 +472,14 @@ async def run(ctx: StepContext) -> dict:
     if spec is not None and spec.beyond is not None and spec.beyond.search(ctx.prompt):
         # The request states fields this action does not set: written out as operations, every value as stated.
         return await _generic_or_request_level(ctx, target, [], exclude=_offered(kind))
-    if spec is not None and kind in governance.WORKLOAD_KINDS and _left_out(spec.name, ctx.prompt):
+    if spec is not None and kind in governance.WORKLOAD_KINDS and _left_out(spec.name, ctx.prompt, change):
         # The request asks for another change too ("set the image to X and scale to 5"): all of it is written out as
         # operations of one proposal, so none is dropped unsaid.
         return await kube_operations.propose(ctx, target, [])
+    if spec is not None and spec.name in _ONE_CONTAINER and init_container_meant(ctx.prompt, change, workload.get("template")):
+        if spec.name == "resize_pod":
+            return await _in_place_generic(ctx, target)
+        return await _generic_or_request_level(ctx, target, [], exclude=_offered(kind))
     if spec is None:
         # Nothing is proposed without a value the requester chose; hand back what is configured now
         # so a caller (an engineer, or the on-call coordinator) can ask again with one.

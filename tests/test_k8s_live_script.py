@@ -1113,6 +1113,19 @@ def test_every_new_scenario_runs_to_its_end_without_an_error_of_its_own(monkeypa
         assert "proposal only" in note if not writes else "succeeded" in note
 
 
+@pytest.mark.parametrize("scenario, restarts, ok", [
+    ("count_top_restarts", [7, 3, 1], True), ("count_top_restarts", [1, 3, 7], False), ("count_top_restarts", [7, 3], False),
+    ("count_pods_usage", [7, 3, 1], True), ("count_pods_usage", [7, 3], False), ("count_not_a_limit", [7, 3, 1], True), ("count_not_a_limit", [7, 3], False),
+])
+def test_the_quantity_scenarios_read_a_table_as_the_agent_sends_it(monkeypatch, scenario, restarts, ok):
+    names = ["a", "b", "c"]
+    monkeypatch.setattr(live, "_kubectl", lambda *args: json.dumps({"items": [{"metadata": {"name": n}} for n in names]}))
+    table = {"kind": "Pod", "columns": ["namespace", "name", "restarts", "memory_usage"], "query": {"limit": None},
+             "rows": [[live.NAMESPACE, n, r, "10Mi"] for n, r in zip(names, restarts)]}
+    monkeypatch.setattr(live, "_run", lambda prompt, **options: (_task(query_result=table), 1.0))
+    assert live.SCENARIOS[scenario](argparse.Namespace(allow_writes=False, allow_cluster_scope=False))[0] is ok
+
+
 # ---------------------------------------------------------------- fixtures of the new scenarios
 
 

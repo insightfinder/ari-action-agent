@@ -11,9 +11,11 @@ loadbalancer, externalname), `create_ingress`, `create_cronjob`, `create_job` an
 - An object of the same name that exists already is refused, as `kubectl create` refuses it, unless the request
   asks to replace it: then the object is replaced whole (an update bound to the existing object's uid; `high`,
   not reversible).
-- What a request states and a generator has no field for (a container's env or limits, an annotation, session
-  affinity) is not dropped: the request goes the generic way, which can write it. So does one whose stated replicas,
-  port, selector or TLS the model did not read.
+- What a request states and a generator has no field for (a container's env or limits, a label or annotation, a Secret's
+  type, session affinity) is not dropped: the request goes the generic way, which can write it. So does one that states
+  a value of the object the model did not read (replicas, a port, a selector, TLS, an RBAC verb or resource, a quota's
+  limit, a token's lifetime), or says it in words a generator does not turn into the value ("every day at 2am").
+- The namespace is the one the request names, whether or not the model read it; "in every namespace" goes the generic way.
 - The exact object travels sealed (`request_level.RequestAction`); people see it through
   `operations.display`: a Secret's values as `[SET len<..]`, a `$secretRef` as the reference, read only when the
   approved change runs. A mask marker in a value is refused.
@@ -28,9 +30,11 @@ import base64
 import json
 import re
 
-from ..tools import operations, policy
-from .planned import NotCovered, Refuse, default_namespace, stated, stated_word, writes_kind, written_beside
-from .request_level import RequestAction, asks_replace, stated_number, strings
+from ..tools import amounts, operations, policy
+from .base import artifact_int
+from .expose import unread_ports
+from .planned import NotCovered, Refuse, asked_text, every_namespace, request_namespace, stated, stated_word, writes_kind, written_beside
+from .request_level import RequestAction, _texts, asks_replace, stated_number, strings
 
 _RBAC_GROUP = "rbac.authorization.k8s.io"
 _RBAC_VERBS = ("get", "list", "watch", "create", "update", "patch", "delete", "deletecollection", "escalate", "bind",
@@ -54,17 +58,141 @@ def _replace_gate(words: str):
     return (re.compile(rf"(?i)(?P<verb>\b(?:replace|recreate|overwrite)\b){_ARTICLES}\s+(?:{words})\b"),)
 
 
-# What a pod template can state and the workload generators have no field for (kubectl's have none either): the generic
-# path writes the object. Not inside a hyphenated name ("memory-cache").
-_POD_FIELDS = (
-    r"env|environment\s+var(?:iable)?s?|limits?|requests?|cpu|memory|mem|volumes?|mount(?:s|ed|ing)?|(?:liveness|readiness|startup|health)\s+(?:probes?|checks?)|probes?|"
-    r"labels?|labell?ed|annotations?|annotated|service\s*accounts?|tolerat(?:es?|ions?)|node\s*selectors?|affinity|strategy|secrets?|config\s*maps?|"
-    r"pull\s+secrets?|privileged|security\s+context|sidecars?|init\s+containers?|run\s+as"
+# What a pod template can state and neither `run` nor the workload generators have a field for: the generic path writes the
+# object. Not inside a hyphenated name ("memory-cache").
+POD_FIELDS = (
+    r"limits?|requests?|cpu|memory|mem|volumes?|persistent\s*volumes?(?:\s*claims?)?|pvcs?|mount(?:s|ed|ing)?|(?:liveness|readiness|startup|health)\s+(?:probes?|checks?)|probes?|"
+    r"annotations?|annotated|service\s*accounts?|tolerat(?:es?|ions?)|node\s*selectors?|node\s*name|on\s+(?:the\s+)?node|affinity|topology\s*spread\w*|"
+    r"(?:image\s*)?pull\s*(?:policy|secrets?)|always\s+pull(?:s|ing)?|priority\s*class(?:\s*name)?|host\s*(?:network|pid|ipc|path|port|aliases)|hostname|"
+    r"working\s*dir(?:ectory)?|termination\s*grace\w*|grace\s+period|dns\s*(?:policy|config)|runtime\s*class|life\s*cycle|pre-?stop|post-?start|"
+    r"privileged|non-?root|read-?only\s+(?:root|file)\w*|security\s*context|capabilities|seccomp|sidecars?|init\s*containers?|run\s+as"
 )
+_POD_FIELDS = POD_FIELDS + (
+    r"|env|environment\s+var(?:iable)?s?|labels?|labell?ed|secrets?|config\s*maps?|args|arguments|strategy|rolling\s*update|max\s*(?:surge|unavailable)|"
+    r"revision\s*history|progress\s*deadline|min\s*ready"
+)
+# What every object can state and the generators have no field for.
+_METADATA = r"labels?|labell?ed|annotations?|annotated|finalizers?|owner\s*references?"
 
 
 def _beyond(words: str) -> re.Pattern:
     return re.compile(rf"(?i)(?<![\w./-])(?:{words})(?![\w/-])")
+
+
+# Fields a request states by their word alone: "mounting", "privileged", "never restart", "port 80".
+_SETS_ITSELF = re.compile(
+    r"(?i)mount(?:s|ed|ing)|tolerates?|annotated|labell?ed|always\s+pull\w*|host\s*(?:network|pid|ipc)|privileged|non-?root|read-?only.*|sidecars?|init\s*containers?|run\s+as|"
+    r"immutable|auto\s*-?mount\w*|aggregat\w*|bound\s+to|publish.*|described\s+as|.*pre-?empt.*|.*\brestart.*|.*\d.*"
+)
+_SETTING = (
+    r"(?<![\w-])(?:with|having|has|have|sets?|setting|use|uses|using|add|adding|give|giving|includ(?:e|es|ing)|attach(?:ing)?|needs?|requires?|enabl(?:e|es|ing)|under|as|via|"
+    r"carry(?:ing)?|define|specify|mount|limit|cap)(?![\w-])"
+)
+_SET_BEFORE = re.compile(rf"(?i){_SETTING}(?:[\s,]+[\w./:=@'\"-]+){{0,6}}[\s,]*$|(?<![\w.])\d[\w.]*\s+(?:of\s+|cpu\s+|memory\s+)?$")
+_NOT_WANTED = re.compile(r"(?i)(?:\bno|\bnot|\bwithout(?:\s+any)?|\bneeds?\s+no|(?:\bnot|n['’]t)\s+(?:need|want|add|set)(?:\s+any)?)\s+$")
+# What makes the field's word speak of something else: "the memory usage", "the service account permissions".
+_SPOKEN_OF = (
+    r"(?:usage|use|used|consumption|permissions?|rights|tools?|issues?|problems?|leaks?|errors?|metrics?|teams?|pressure|tests?|graphs?|dashboards?|alerts?|(?:is|are)\s+(?:not|fine|ok)|"
+    r"needed|required|please|too|there|here)(?![\w=:-])"
+)
+_VALUE_AFTER = re.compile(
+    rf"(?i)\s*[=:]\s*\S|\s+(?!{_SPOKEN_OF})(?:(?:limits?|requests?|limited|capped|set|name|called|named|value|key|selector|class|policy|account|volume|claim|it|its|to|of|is|at|as|should\s+be|the)\s+){{0,5}}"
+    rf"[\"'`]?(?!{_SPOKEN_OF})(?:\d|[\w./-]*\w=|[\w.-]*[-/\d]\w|(?:high|low|never|always|ifnotpresent|none)\b|[a-z][\w.]*(?=[\"'`]?\s*(?:$|[.,;)]|\s(?:in|with|and|on|for|from)\b)))"
+)
+
+
+def states_beyond(prompt: str, words: re.Pattern, params: dict) -> str | None:
+    """The field of `words` the request states for the object outside what the model read from it (`params`), or None: with
+    a value ("memory 128Mi") or after a word that sets it ("with a readiness probe"). A ConfigMap with a key called
+    "label", a pod whose command says "memory", one that is "to check the memory usage of the node" or that needs "no
+    labels" states no field."""
+    text = asked_text(prompt)
+    for value in sorted({t.strip() for t in _texts(params) if t.strip()}, key=len, reverse=True):
+        text = re.sub(rf"(?<![\w.@-]){re.escape(value)}(?![\w/@%-]|\.\w)", " ", text)
+    for found in words.finditer(text):
+        before, after = text[max(0, found.start() - 100) : found.start()], text[found.end() : found.end() + 100]
+        before = re.split(r"[.;!?](?=\s)|\n", before)[-1]
+        if _NOT_WANTED.search(before):
+            continue
+        if (_SETS_ITSELF.fullmatch(found.group(0)) or _VALUE_AFTER.match(after)
+                or (_SET_BEFORE.search(before) and not re.match(rf"(?i)\s+{_SPOKEN_OF}", after))):
+            return found.group(0)
+    return None
+
+
+def _as_written(prompt: str, value) -> str | None:
+    """The number `value` as the request writes it: in digits or as a word ("two"); None when it does neither."""
+    if stated(prompt, str(value)):
+        return str(value)
+    word = next((w for w, n in amounts.NUMBER_WORDS.items() if str(n) == str(value)), None)
+    found = re.search(rf"(?i)(?<![\w-]){word}(?![\w-])", prompt) if word else None
+    return found.group(0) if found else None
+
+
+def _unread_key(prompt: str, values: dict) -> str | None:
+    """A key the request gives a value for ("size=9") that is not among the `values` read; the values themselves, which may
+    hold a "=", are looked past."""
+    text = prompt
+    for value in sorted((v for v in values.values() if isinstance(v, str) and v), key=len, reverse=True):
+        text = text.replace(value, " ")
+    return next((m.group(1) for m in re.finditer(r"(?<![\w./$-])(\w[\w.-]*)=", text) if m.group(1) not in values), None)
+
+
+# A key and its value said in words: "username bob", "mode set to fast", "the key a with the value b", "a: b".
+_WORD = r"[\"'`]?(?P<key>[A-Za-z_][\w.-]*?)[\"'`]?"
+_IS = r"(?:(?P<equals>\s*=\s*)|\s*:\s+|\s+(?:is\s+set\s+to|set\s+to|is|to|(?:and\s+|with\s+)?(?:the\s+|a\s+)?value(?:\s+(?:of|is))?)\s+|\s+)"
+_VALUE = r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`|[^\s,;\"'`]+?)(?=[.!?]?(?:\s*$|\s*[,;)\n]|\s+(?:and|in|into|to|for|on|under|then|so|please)\b|\s+(?=\w+\s+namespace\b)))"
+_PAIR = re.compile(rf"(?i)(?:the\s+|a\s+)?(?:keys?\s+)?{_WORD}{_IS}{_VALUE}")
+_PAIRS_START = re.compile(r"(?i)\b(?:with|containing|holding|having|storing|holds?|contains?)\s+|[,:(]\s*(?=[\w.-]+(?:\s*=|\s*:\s|\s+(?:is|set)\s))")
+_KEY_SET = re.compile(rf"(?i)\bkey\s+{_WORD}\s*,?(?:\s*=\s*|\s*:\s+|\s+(?:is\s+set\s+to|set\s+to|is|to|(?:and\s+|with\s+)?(?:the\s+|a\s+)?value(?:\s+(?:of|is))?)\s+){_VALUE}"
+                      rf"|(?<![\w./-])[\"'`]?(?P<key2>[A-Za-z_][\w.-]*)[\"'`]?\s+(?:is\s+)?set\s+to\s+\S")
+# Words that stand where a key or a value would and are none.
+_NOT_A_KEY = frozenset(
+    "key keys value values namespace ns name named type data literal literals label labels annotation annotations it its them this that these those the a an and or no "
+    "not default same one two three each every all everything nothing something which use make add set create replace delete remove restart scale apply update deploy "
+    "entry entries pair pairs run label annotate mount expose patch put let tell check verify keep leave please then is are be should must will can".split()
+)
+_NOT_A_VALUE = frozenset("and or in on to for from of with it them this that the a an is are as be set value values key keys".split())
+
+
+def _unread_pair(prompt: str, read: dict) -> str | None:
+    """A key the request gives a value in words that is not among those `read`: one of a list of pairs ("with username bob and
+    password x"), "key a with the value b" or "a set to b" ("a=b" is `_unread_key`'s). The text of a value that was read states no
+    pair. Only the key is returned, never the value."""
+    for value in sorted((v for v in read.values() if isinstance(v, str) and re.search(r"[^\w-]", v)), key=len, reverse=True):
+        prompt = prompt.replace(value, "VALUE")
+    prompt = asked_text(re.sub(r"\s+", lambda m: "\n" if "\n" in m.group(0) else " ", prompt))
+
+    def key_of(found, group="key"):
+        key = found.group(group)
+        return key if key and (key in read or key.lower() not in (_NOT_A_KEY | _NOT_A_VALUE | amounts.NUMBER_WORDS.keys())) else None
+
+    for start in _PAIRS_START.finditer(prompt):
+        at, keys = start.end(), []
+        while (pair := _PAIR.match(prompt, at)) and key_of(pair) and pair.group("value").lower() not in _NOT_A_VALUE:
+            keys.append((key_of(pair), pair.group("equals")))
+            joined = re.compile(r"\s*(?:,\s*(?:and\s+)?|;\s*|\s+and\s+)(?:with\s+)?").match(prompt, pair.end())
+            if not joined:
+                break
+            at = joined.end()
+        if len(keys) > 1 and (left := [k for k, equals in keys if k not in read and not equals]):
+            return left[0]
+    for m in _KEY_SET.finditer(prompt):
+        key = key_of(m, "key" if m.group("key") else "key2")
+        if key and key not in read:
+            return key
+    return None
+
+
+def _listed_with(prompt: str, read: list[str]) -> list[str]:
+    """The words the request lists with one of `read` ("pods, services and secrets", "--verb=get,list"), `read` left out."""
+    known = {r.lower() for r in read}
+    out = []
+    for m in re.finditer(r"(?<![\w./-])[\w./*-]+(?:(?:\s*,\s*(?:and\s+|or\s+)?|\s+(?:and|or)\s+)[\w./*-]+)+", prompt):
+        items = [i.strip(".").lower() for i in re.split(r"\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+", m.group(0))]
+        if known & set(items):
+            out += [i for i in items if i and i not in known]
+    return out
 
 
 def _account_in_words(prompt: str, account: str, namespace: str | None) -> bool:
@@ -134,6 +262,9 @@ class Generator(RequestAction):
     # Words that must not stand before, or follow at once, the kind's words in a request that asks for it (`_gate`).
     gate_skip: str | None = None
     gate_next_not: str | None = None
+    # Words for what this object can state and the generator has no field for, looked for outside the values the model read
+    # (`states_beyond`); `beyond` is the same looked for anywhere in the request.
+    unheld: re.Pattern | None = _beyond(_METADATA)
     # A Secret's values or a credential: the proposal's `touches_secrets`.
     touches_secrets = False
     # kubectl's own label on what it creates (`app=<name>`), for the kinds it sets it on.
@@ -157,6 +288,13 @@ class Generator(RequestAction):
         """`{"risks", "notes"}` this object adds to the generic rating."""
         return {"risks": [], "notes": []}
 
+    def other_namespaces(self, p: dict) -> list[str]:
+        """Namespaces the model read as another object's, not the created one's."""
+        return []
+
+    def title(self, name: str, namespace: str | None, replace: bool) -> str:
+        return f"{'Replace' if replace else 'Create'} {self.kind} {namespace + '/' if namespace else ''}{name}"
+
     def _manifest(self, name: str, namespace: str | None, **rest) -> dict:
         meta = {"name": name, **({"namespace": namespace} if namespace else {}), **({"labels": {"app": name}} if self.labelled else {})}
         return {"apiVersion": self.api_version, "kind": self.kind, "metadata": meta, **rest}
@@ -168,12 +306,15 @@ class Generator(RequestAction):
             raise Refuse(f"The name of the {self.kind} to create is not written in the request, so nothing was proposed. Name it, e.g. \"kubectl create {self.example}\".")
         namespace = None
         if self.namespaced:
-            namespace = str(p.get("namespace") or "").strip()
-            if namespace and not stated(prompt, namespace):
-                raise Refuse(f"Namespace {namespace} is not written in the request.")
-            namespace = namespace or default_namespace(ctx)
+            command = [" ".join(strings(p.get("command")))]
+            if every_namespace(prompt, command):
+                raise NotCovered("an object in every namespace")
+            namespace = await request_namespace(ctx, p.get("namespace"), names=[name], others=self.other_namespaces(p), without=command)
             if not namespace:
                 raise Refuse(f"A {self.kind} lives in a namespace and the request names none (and none is set by default).")
+        field = states_beyond(prompt, self.unheld, p) if self.unheld else None
+        if field:
+            raise NotCovered(f"{field}, which {self.name} has no field for")
         body = await self.build(ctx, p, prompt, name, namespace)
         found = await ctx.tool("inspect_objects")({"kind": self.kind, "apiVersion": self.api_version, "namespace": namespace, "names": [name], "facts": False})
         where = f" in namespace {namespace}" if namespace else ""
@@ -191,7 +332,7 @@ class Generator(RequestAction):
         return {
             "operations": [op],
             "fields": {"replace": replace},
-            "action_name": f"{'Replace' if replace else 'Create'} {self.kind} {namespace + '/' if namespace else ''}{name}",
+            "action_name": self.title(name, namespace, replace),
             "before": {"exists": exists},
             # The object as people are shown it, from the dry run.
             "after": lambda checked: {"object": checked["operations_display"][0].get("body")},
@@ -231,7 +372,20 @@ class CreateSecret(Generator):
         '"docker_server": "<as written or null>", "docker_username": "<as written or null>", "docker_password": "<as written or null>", '
         '"docker_email": "<as written or null>"'
     )
+    unheld = _beyond(_METADATA + r"|immutable")
     _TYPES = {"generic": "Opaque", "tls": "kubernetes.io/tls", "docker-registry": "kubernetes.io/dockerconfigjson"}
+    # A type the request writes: Kubernetes' own names anywhere, any other word after "type".
+    _TYPE_WRITTEN = re.compile(r"(?i)(?<![\w.-])((?:bootstrap\.)?kubernetes\.io/(?:tls|dockerconfigjson|dockercfg|basic-auth|ssh-auth|service-account-token|token))(?![\w-])"
+                               r"|(?:--type[=\s]+|\bof\s+type\s+|\btype\s*[=:]\s*)[\"'`]?([\w.-]+(?:/[\w.-]+)?)|\b((?:basic|ssh)[\s-]auth(?:entication)?)\s+secret\b")
+
+    def other_namespaces(self, p):
+        return [str(e["from_secret"].get("namespace") or "") for e in p.get("data") or [] if isinstance(e, dict) and isinstance(e.get("from_secret"), dict)]
+
+    def _check_type(self, kind: str, prompt: str, keys: set[str]) -> None:
+        for m in self._TYPE_WRITTEN.finditer(prompt):
+            written = next(g for g in m.groups() if g).rstrip(".")
+            if written.lower() not in (kind, self._TYPES[kind].lower(), self._TYPES[kind].rpartition("/")[2]) and not ("type" in keys and re.match(r"(?i)type\s*[=:]", m.group(0))):
+                raise NotCovered(f"the Secret type {written}")
 
     def _value(self, entry: dict, prompt: str, namespace: str) -> tuple[object, str | None]:
         ref = entry.get("from_secret")
@@ -243,7 +397,7 @@ class CreateSecret(Generator):
         value = entry.get("value")
         if _literal_unstated([value], prompt):
             return None, f"the value of key {entry.get('key')} is not written in the request as it is"
-        if not policy.labelled(prompt, self._labels(str(entry.get("key"))), value):
+        if not any(written_beside(prompt, label, value) for label in self._labels(str(entry.get("key")))):
             # Never echoed: the value is a credential.
             return None, f"the value of key {entry.get('key')} is not written beside its key in the request (key=value)"
         return value, None
@@ -257,6 +411,7 @@ class CreateSecret(Generator):
         kind = str(p.get("secret_type") or "generic").lower()
         if kind not in self._TYPES or (kind != "generic" and not re.search(rf"(?i)\b{re.escape(kind)}\b", prompt)):
             raise Refuse(f"The Secret type {kind!r} is not one of generic, tls, docker-registry as the request states it. Nothing was proposed.")
+        self._check_type(kind, prompt, {str(e.get("key")).lower() for e in p.get("data") or [] if isinstance(e, dict)})
         values: dict = {}
         if kind == "docker-registry":
             server, user, email = (str(p.get(k) or "") for k in ("docker_server", "docker_username", "docker_email"))
@@ -287,6 +442,9 @@ class CreateSecret(Generator):
                 if why:
                     raise Refuse(f"Nothing was proposed: {why}.")
                 values[key] = value
+            unread = (_unread_key(prompt, values) or _unread_pair(prompt, values)) if kind == "generic" else None
+            if unread:
+                raise NotCovered(f"key {unread}, which was not read")
             if kind == "tls" and set(values) != {"tls.crt", "tls.key"}:
                 raise Refuse("A tls Secret needs a certificate (tls.crt) and a key (tls.key), written in the request or read from another Secret. Nothing was proposed.")
         return self._manifest(name, namespace, type=self._TYPES[kind], stringData=values)
@@ -306,6 +464,7 @@ class CreateConfigMap(Generator):
         "request asks to replace an existing ConfigMap of that name with them (one change, not two)."
     )
     fields = '"data": [{"key": "<key as written>", "value": "<value exactly as written>"}]'
+    unheld = _beyond(_METADATA + r"|immutable|binary\s*data")
 
     async def build(self, ctx, p, prompt, name, namespace):
         data = {}
@@ -314,9 +473,12 @@ class CreateConfigMap(Generator):
                 continue
             if not stated(prompt, entry["key"]) or _literal_unstated([entry.get("value")], prompt):
                 raise Refuse(f"Key {entry['key']} or its value is not written in the request as it is. Nothing was proposed.")
-            if not policy.labelled(prompt, (str(entry["key"]),), entry.get("value")):
+            if not written_beside(prompt, str(entry["key"]), entry.get("value")):
                 raise Refuse(f"The value of key {entry['key']} is not written beside its key in the request (key=value). Nothing was proposed.")
             data[str(entry["key"])] = entry["value"]
+        unread = _unread_key(prompt, data) or _unread_pair(prompt, data)
+        if unread:
+            raise NotCovered(f"key {unread}, which was not read")
         return self._manifest(name, namespace, data=data)
 
 
@@ -339,6 +501,7 @@ class CreateServiceAccount(Generator):
     kind_words = r"serviceaccounts?|service\s+accounts?|sa"
     example = "serviceaccount builder -n shop"
     prompt_line = "create a ServiceAccount (kubectl create serviceaccount)."
+    unheld = _beyond(_METADATA + r"|(?:image\s*)?pull\s*secrets?|auto\s*-?mount\w*|iam\s+role")
 
     async def build(self, ctx, p, prompt, name, namespace):
         return self._manifest(name, namespace)
@@ -356,6 +519,7 @@ class CreateRole(Generator):
     fields = ('"verbs": ["<each verb as written>"], "resources": ["<each resource as written, e.g. pods, deployments.apps, pods/log>"], '
               '"resource_names": ["<as written>"]')
     cluster_fields = False
+    unheld = _beyond(_METADATA + r"|aggregat(?:e[sd]?|ion|ing)(?:\s+rules?)?")
 
     async def build(self, ctx, p, prompt, name, namespace):
         verbs, resources, names = strings(p.get("verbs")), strings(p.get("resources")), strings(p.get("resource_names"))
@@ -377,11 +541,28 @@ class CreateRole(Generator):
                 raise Refuse(f"The API server serves no resource {base!r}. Nothing was proposed.")
             groups.setdefault(kind["group"], []).append(kind["plural"] + (f"/{sub}" if sub else ""))
         verbs = [v.lower() for v in verbs]
+        await self._check_all_read(ctx, prompt, verbs, resources, [name, *names, *urls])
         rules = [{"apiGroups": [group], "resources": sorted(set(res)), "verbs": verbs, **({"resourceNames": names} if names else {})}
                  for group, res in groups.items()]
         if urls:
             rules.append({"nonResourceURLs": urls, "verbs": verbs})
         return self._manifest(name, namespace, rules=rules)
+
+    @staticmethod
+    async def _check_all_read(ctx, prompt: str, verbs: list[str], resources: list[str], other: list[str]) -> None:
+        """A verb or a resource the request lists with those that were read is granted too: `NotCovered` when it was not read."""
+        flags = {f: [w.lower() for m in re.finditer(rf"--{f}[=\s]+([\w./,*-]+)", prompt) for w in m.group(1).split(",") if w] for f in ("verb", "resource")}
+        unread = [v for v in (*_listed_with(asked_text(prompt), verbs), *flags["verb"]) if v in _RBAC_VERBS and v not in verbs]
+        known = {r.lower() for r in (*resources, *other)}
+        for item in dict.fromkeys((*_listed_with(asked_text(prompt), resources), *flags["resource"])):
+            if item in known or item in _RBAC_VERBS or unread:
+                continue
+            kind = (await ctx.tool("inspect_objects")({"kind": item.partition("/")[0], "facts": False})).get("kind")
+            if kind and not any(kind["plural"] == r.partition("/")[0].partition(".")[0].lower() for r in resources):
+                unread.append(item)
+        if unread:
+            raise NotCovered(f"{', '.join(unread)}, which was not read")
+
 
 class CreateClusterRole(CreateRole):
     name = "create_clusterrole"
@@ -407,6 +588,8 @@ class CreateRoleBinding(Generator):
               '"users": ["<as written>"], "groups": ["<as written>"], "serviceaccounts": ["<namespace:name as written>"]')
 
     async def build(self, ctx, p, prompt, name, namespace):
+        # "Cluster role view" is one label: its "role" is not the Role's.
+        prompt = re.sub(r"(?i)\bcluster[\s-]+role(?![\w])", "clusterrole", prompt)
         role, clusterrole = str(p.get("role") or "").strip() if self.kind == "RoleBinding" else "", str(p.get("clusterrole") or "").strip()
         users, groups, accounts = strings(p.get("users")), strings(p.get("groups")), strings(p.get("serviceaccounts"))
         in_words = [a for a in accounts if _account_in_words(prompt, a, namespace)]
@@ -431,6 +614,9 @@ class CreateRoleBinding(Generator):
             subjects.append({"kind": "ServiceAccount", "namespace": sa_ns, "name": sa_name})
         ref = {"apiGroup": _RBAC_GROUP, "kind": "Role" if role else "ClusterRole", "name": role or clusterrole}
         return self._manifest(name, namespace, roleRef=ref, subjects=subjects)
+
+    def other_namespaces(self, p):
+        return [a.partition(":")[0] for a in strings(p.get("serviceaccounts"))]
 
     async def analyse(self, ctx, body, namespace):
         ref = body["roleRef"]
@@ -465,6 +651,7 @@ class CreateQuota(Generator):
     example = "quota team-a --hard=pods=10,requests.cpu=4 -n team-a"
     prompt_line = "create a ResourceQuota (kubectl create quota) with the hard limits written in the request."
     fields = '"hard": [{"resource": "<the quota\'s resource name, e.g. pods, cpu, requests.cpu (\\"cpu requests\\"), limits.memory (\\"memory limits\\")>", "value": "<as written>"}]'
+    unheld = _beyond(_METADATA + r"|scopes?|scope\s*selector")
 
     @staticmethod
     def _names(resource: str) -> tuple[str, ...]:
@@ -473,12 +660,20 @@ class CreateQuota(Generator):
         part, dot, what = resource.partition(".")
         if dot and part in ("requests", "limits"):
             return (resource, f"{what} {part}", f"{what} {part[:-1]}", f"{part} {what}", f"{part[:-1]} {what}")
-        return (resource, resource[:-1] if resource.endswith("s") else f"{resource}s", *(("pvc", "pvcs") if resource == "persistentvolumeclaims" else ()))
+        return (resource, resource[:-1] if resource.endswith("s") else f"{resource}s", *(("pvc", "pvcs") if resource == "persistentvolumeclaims" else ()),
+                *(("load balancer", "load balancers") if resource == "services.loadbalancers" else ()))
 
     def _beside(self, prompt: str, resource: str, value: str) -> bool:
         if resource in ("cpu", "memory") and re.search(rf"(?i)(?<![\w.]){re.escape(value)}\s+{resource}\s+(?:limits?|requests?)\b", prompt):
             return False  # "4 cpu limits" is limits.cpu
         return policy.labelled(prompt, self._names(resource), value, number_first=True)
+
+    def _times(self, prompt: str, resource: str, value: str) -> int:
+        """How often the request writes this limit ("1 load balancer services.loadbalancers=1"); at least once."""
+        names = "|".join(sorted(map(re.escape, self._names(resource)), key=len, reverse=True))
+        v = re.escape(value)
+        found = re.findall(rf"(?i)(?<![\w.])(?:{names})(?:\s*[=:]\s*|\s+(?:to\s+|of\s+)?){v}(?![\w-])|(?<![\w.=-]){v}\s+(?:{names})(?![\w-])", prompt)
+        return max(1, len(found))
 
     async def build(self, ctx, p, prompt, name, namespace):
         hard = {}
@@ -494,10 +689,20 @@ class CreateQuota(Generator):
             hard[resource] = value
         if not hard:
             raise Refuse("A quota needs at least one hard limit written in the request. Nothing was proposed.")
+        # Each limit is one number: one more than was read is a limit that would be lost.
+        rest = asked_text(prompt)
+        for text in (name, namespace):
+            rest = re.sub(rf"(?<![\w-]){re.escape(text)}(?![\w-])", " ", rest)
+        if len(re.findall(r"(?<![\w./@-])\d+(?:\.\d+)?[A-Za-z]{0,2}(?![\w-])", rest)) > sum(self._times(rest, resource, value) for resource, value in hard.items()):
+            raise NotCovered("a limit that was not read")
         return self._manifest(name, namespace, spec={"hard": hard})
 
     async def analyse(self, ctx, body, namespace):
         return {"risks": [{"level": "medium", "message": f"From now on a create or update in namespace {namespace} that would go past these limits is refused, workloads' new pods included."}], "notes": []}
+
+
+# A class whose pods preempt others is the default; only the other policy is one the request must state.
+_NO_PREEMPTION = re.compile(r"(?i)(?<!\w)(?:non-?\s?pre-?empt\w*|(?:never|not|\w+n['’]t|no|without)\s+(?:\w+\s+)?pre-?empt\w*|--preemption-policy\S*|pre-?emption\s*policy)(?!\w)")
 
 
 class CreatePriorityClass(Generator):
@@ -511,20 +716,28 @@ class CreatePriorityClass(Generator):
     common_fields = '"name": "<the object name as written>", '
     fields = ('"value": <int>, "global_default": <true only when the request asks for it>, "description": "<as written or null>", '
               '"preemption_policy": "Never" | "PreemptLowerPriority" | null')
+    _GLOBAL_DEFAULT = re.compile(r"(?i)\bglobal[\s_-]*default\b")
+    _NOT_GLOBAL = re.compile(r"(?i)\b(?:not|never|without|no|isn'?t|don'?t)\b[^.;,\n]{0,30}\bglobal[\s_-]*default\b|\bglobal[\s_-]*default\s*(?:[=:]|is|to|set\s+to)?\s*(?:false|no|off)\b")
 
     async def build(self, ctx, p, prompt, name, namespace):
         value = stated_number(prompt, p.get("value"))
         if value is None:
             raise Refuse("A PriorityClass needs its value written in the request. Nothing was proposed.")
         body = self._manifest(name, None, value=value)
-        if p.get("global_default") is True and re.search(r"(?i)global[\s_-]*default", prompt):
+        if self._GLOBAL_DEFAULT.search(prompt) and not self._NOT_GLOBAL.search(prompt):
+            if p.get("global_default") is not True:
+                raise NotCovered("a global default that was not read")
             body["globalDefault"] = True
         description = str(p.get("description") or "")
         if description:
             if description not in prompt:
                 raise Refuse("The description is not written in the request as it is. Nothing was proposed.")
             body["description"] = description
+        elif states_beyond(prompt, _beyond(r"description|described\s+as"), p):
+            raise NotCovered("a description that was not read")
         preemption = str(p.get("preemption_policy") or "")
+        if not preemption and states_beyond(prompt, _NO_PREEMPTION, p):
+            raise NotCovered("a preemption policy that was not read")
         if preemption:
             if preemption not in ("Never", "PreemptLowerPriority") or not re.search(re.escape(preemption), prompt, re.I):
                 raise Refuse("The preemption policy is not written in the request as Never or PreemptLowerPriority. Nothing was proposed.")
@@ -551,19 +764,25 @@ class CreatePodDisruptionBudget(Generator):
     kind_words = r"pdbs?|poddisruptionbudgets?|pod\s+disruption\s+budgets?"
     example = "poddisruptionbudget web --selector=app=web --min-available=1 -n shop"
     prompt_line = "create a PodDisruptionBudget (kubectl create poddisruptionbudget) for the pods of a label selector."
+    # Labels are how it says which pods it is for.
+    unheld = _beyond(r"annotations?|annotated|finalizers?|unhealthy\s*pod\w*(?:\s+eviction\s+policy)?")
     fields = '"selector": "<label selector as written, e.g. app=web>", "min_available": "<as written or null>", "max_unavailable": "<as written or null>"'
 
     async def build(self, ctx, p, prompt, name, namespace):
-        selector = str(p.get("selector") or "")
-        labels = _labels(selector) if selector and selector in prompt else None
-        bounds = {k: str(p.get(k)) for k in ("min_available", "max_unavailable") if p.get(k) not in (None, "")}
-        if not labels or len(bounds) != 1 or _unstated(bounds.values(), prompt):
+        selector = str(p.get("selector") or "").strip()
+        labels = _labels(selector) if selector else None
+        if not selector or (labels and selector not in prompt and not all(written_beside(prompt, k, v, "label") for k, v in labels.items())):
+            # "For the checkout deployment": the generic way reads the workload's labels.
+            raise NotCovered("which pods the budget is for")
+        bounds = {k: _as_written(prompt, p.get(k)) for k in ("min_available", "max_unavailable") if p.get(k) not in (None, "")}
+        if not labels or len(bounds) != 1 or None in bounds.values():
             raise Refuse("A PodDisruptionBudget needs an equality label selector (k=v) and exactly one of min available or max unavailable, "
                                  "written in the request. Nothing was proposed.")
         key, value = next(iter(bounds.items()))
         own, other = (_MIN_AVAILABLE, _MAX_UNAVAILABLE) if key == "min_available" else (_MAX_UNAVAILABLE, _MIN_AVAILABLE)
         if policy.labelled(prompt, other, value, number_first=True) and not policy.labelled(prompt, own, value, number_first=True):
             raise Refuse(f"{value} is written beside the other bound ({other[0]}) in the request, not {own[0]}. Nothing was proposed.")
+        value = str(p[key])
         number = int(value) if value.isdigit() else value
         field = "minAvailable" if key == "min_available" else "maxUnavailable"
         return self._manifest(name, namespace, spec={"selector": {"matchLabels": labels}, field: number})
@@ -581,11 +800,15 @@ def _image_and_command(p: dict, prompt: str) -> tuple[list[str], list[str], str 
     return images, command, None
 
 
+_REPLICA_WORDS = ("replicas", "replica", "instances", "instance", "copies", "copy", "pods", "pod")
+
+
 class CreateDeployment(Generator):
     name = "create_deployment"
     kind = "Deployment"
     api_version = "apps/v1"
     kind_words = r"deployments?|deploy"
+    unheld = None
     example = "deployment web --image=nginx:1.27 --replicas=2 -n shop"
     labelled = True
     beyond = _beyond(_POD_FIELDS)
@@ -596,19 +819,25 @@ class CreateDeployment(Generator):
         images, command, why = _image_and_command(p, prompt)
         if why:
             raise Refuse(f"Nothing was proposed: {why}.")
-        replicas = stated_number(prompt, p.get("replicas")) if p.get("replicas") is not None else 1
+        replicas, written = 1, None
+        if p.get("replicas") is not None:
+            replicas = artifact_int(p["replicas"])
+            written = _as_written(prompt, replicas) if isinstance(replicas, int) and not isinstance(replicas, bool) else None
         port = stated_number(prompt, p.get("port")) if p.get("port") is not None else None
         # Each number beside its own field: "--replicas=2 --port=8080" never gives 8080 replicas.
-        if p.get("replicas") is not None and replicas is not None and not policy.labelled(prompt, ("replicas", "replica"), replicas, number_first=True):
+        if p.get("replicas") is not None and (written is None or not policy.labelled(prompt, _REPLICA_WORDS, written, number_first=True)):
             replicas = None
-        if port is not None and not policy.labelled(prompt, ("port", "container-port"), port, number_first=True):
+        if port is not None and not policy.labelled(prompt, ("port", "ports", "container-port"), port, number_first=True):
             port = None
         if replicas is None or (p.get("port") is not None and port is None):
             raise Refuse("The replicas or the port is not written in the request. Nothing was proposed.")
-        if p.get("replicas") is None and re.search(r"(?i)(?<![\w.-])\d+\s+replicas?\b|\breplicas?\s*(?:[=:]|\bto\b|\bof\b)?\s*\d", prompt):
+        asked = asked_text(prompt)
+        if p.get("replicas") is None and re.search(rf"(?i)(?<![\w.-]){amounts.NUMBER}\s+(?:{'|'.join(_REPLICA_WORDS)})\b|\breplicas?\s*(?:[=:]|\bto\b|\bof\b)?\s*{amounts.NUMBER}", asked):
             raise NotCovered("a replica count that was not read")
-        if p.get("port") is None and re.search(r"(?i)\bports?\s*(?:[=:]|\bto\b)?\s*\d", prompt):
+        if p.get("port") is None and re.search(r"(?i)\bports?\s*(?:[=:]|\bto\b)?\s*\d", asked):
             raise NotCovered("a port that was not read")
+        if port is not None and unread_ports(re.sub(r"\s--\s.*", "", prompt, flags=re.S), [port]):
+            raise NotCovered("a second port")
         containers = [{"name": _container_name(image), "image": image} for image in images]
         if command:
             containers[0]["command"] = command
@@ -624,6 +853,8 @@ class CreateService(Generator):
     kind = "Service"
     kind_words = r"services?|svc"
     gate_next_not = r"\s+accounts?\b"
+    # Labels are how it says which pods it selects.
+    unheld = _beyond(r"finalizers?|publish\s*not\s*ready\w*")
     example = "service clusterip web --tcp=80:8080 -n shop"
     prompt_line = "create a Service (kubectl create service clusterip / nodeport / loadbalancer / externalname) selecting pods labelled app=<name>, or by the labels the request gives."
     labelled = True
@@ -669,6 +900,8 @@ class CreateService(Generator):
             raise NotCovered("a node port that was not read")
         if not headless and re.search(r"(?i)(?<![\w-])headless(?![\w-])", prompt):
             raise NotCovered("a headless Service that was not read as one")
+        if ports and unread_ports(prompt, [n for e in ports for n in (e["port"], e["targetPort"], e.get("nodePort"))]):
+            raise NotCovered("a port that was not read")
         if ports:
             spec["ports"] = ports
         if kind != "externalname":
@@ -827,11 +1060,24 @@ class CreateIngress(Generator):
         return {"risks": [{"level": "high", "message": "It exposes services through the ingress controller, often to the internet: " + (", ".join(routes) or "the default backend") + "."}], "notes": []}
 
 
+# A cron schedule as Kubernetes reads it, and the words of one that is not written so.
+_CRON = re.compile(r"(?<!\S)[\"'`]?(?:[\d*/,-]+\s+){4}[\w*/,-]+|@(?:hourly|daily|midnight|weekly|monthly|yearly|annually|every)\b")
+_SCHEDULE_WORDS = re.compile(r"(?i)\b(?:every|each|hourly|daily|nightly|weekly|monthly|yearly|weekdays?|midnight|noon)\b|\bat\s+\d")
+
+
+# A restart policy, not a restart of something else ("it should not restart checkout") or a name ("restart-check").
+_RESTART_POLICY = re.compile(
+    r"(?i)(?<![\w-])(?:restart\s*policy\s+\w+|restart\s*[=:]\s*\w+|(?:never|don['’]?t|do\s+not|not|without|no)\s+restart(?:s|ed|ing)?(?=\s*(?:$|[.,;)]|(?:it|them|on|the\s+(?:pods?|jobs?|containers?))\b))|"
+    r"restart(?:s|ed|ing)?\s+(?:it\s+|them\s+|the\s+\w+\s+)?(?:on\s+failure|onfailure|never|always|only))(?![\w-])"
+)
+
+
 class CreateCronJob(Generator):
     name = "create_cronjob"
     kind = "CronJob"
     api_version = "batch/v1"
     kind_words = r"cronjobs?|cron\s*jobs?|cj"
+    unheld = None
     example = "cronjob report --image=busybox:1.36 --schedule=\"0 2 * * *\" -n shop -- date"
     beyond = _beyond(_POD_FIELDS + r"|time\s*zone|concurren(?:cy|t)|suspend(?:ed)?|history|deadline|back\s*off|parallelism|completions|ttl")
     prompt_line = "create a CronJob (kubectl create cronjob) from an image, a schedule and a command written in the request."
@@ -840,6 +1086,10 @@ class CreateCronJob(Generator):
     async def build(self, ctx, p, prompt, name, namespace):
         images, command, why = _image_and_command(p, prompt)
         schedule, restart = str(p.get("schedule") or ""), str(p.get("restart") or "OnFailure")
+        if (not schedule or schedule not in prompt) and not _CRON.search(prompt) and _SCHEDULE_WORDS.search(prompt):
+            raise NotCovered("a schedule in words")
+        if (restart != "OnFailure" and not stated_word(prompt, restart)) or (not p.get("restart") and states_beyond(prompt, _RESTART_POLICY, {"name": name})):
+            raise NotCovered("a restart policy that was not read as the request states it")
         if why or len(images) != 1 or not schedule or schedule not in prompt or restart not in ("OnFailure", "Never"):
             raise Refuse("A CronJob needs one image and its schedule written in the request" + (f" ({why})" if why else "") + ". Nothing was proposed.")
         container = {"name": name, "image": images[0], **({"command": command} if command else {})}
@@ -855,6 +1105,7 @@ class CreateJob(Generator):
     kind = "Job"
     api_version = "batch/v1"
     kind_words = r"jobs?"
+    unheld = None
     gate_skip = r"cron"
     # A created Job runs its command at once; deleting the Job does not undo what it did.
     reversible = False
@@ -878,8 +1129,16 @@ class CreateJob(Generator):
         return {"risks": [{"level": "medium", "message": "It runs as soon as it is created; what it did is not undone by deleting it."}], "notes": []}
 
 
-_DURATION = re.compile(r"^(\d+)\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)?$", re.I)
-_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+_UNITS = r"s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?|w|weeks?"
+_DURATION = re.compile(rf"^(\d+)\s*({_UNITS})?$", re.I)
+# A duration in the request: "24h", "24 hours", "a 24-hour token", "one day", "an hour".
+_DURATION_WRITTEN = re.compile(rf"(?i)(?<![\w.-])({amounts.NUMBER}|an?)[\s-]*({_UNITS})(?![\w-]|\.\w)")
+# A duration said of the token: "valid for 24 hours", "for an hour", "that expires in 2 days", "a 1 hour token".
+_LIFETIME = re.compile(
+    rf"(?i)\b(?:for|valid|duration|last(?:s|ing)?|expir(?:es?|ing|y|ation)|ttl|lifetime|living|lives?)\b[\s:=]*(?:(?:for|in|after|of|is|to|about|within|the\s+next)\s+)*(?:{amounts.NUMBER}|an?)[\s-]*(?:{_UNITS})(?![\w-]|\.\w)"
+    rf"|(?<![\w.-])(?:{amounts.NUMBER}|an?)[\s-]*(?:{_UNITS})[\s-]+(?:(?:long|lived|\w+)[\s-]+)?(?:tokens?|lifetime|validity|ttl)\b"
+)
+_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 # The shortest lifetime the API server gives a token.
 MIN_TOKEN_SECONDS = 600
 
@@ -895,6 +1154,7 @@ class CreateToken(Generator):
     verbs = ("create",)
     reversible = False
     touches_secrets = True
+    unheld = _beyond(r"bound\s+to|bound\s*object\w*")
 
     def accepts(self, prompt):
         words = (re.compile(r"(?i)(?P<verb>\b(?:create|issue|mint|generate|request)\b)(?:\s+(?:a|an|the|new|another))*\s+(?:[\w.:/-]+\s+){0,2}?tokens?\b"),)
@@ -903,9 +1163,15 @@ class CreateToken(Generator):
     async def build(self, ctx, p, prompt, name, namespace):
         spec: dict = {}
         duration = str(p.get("duration") or "").strip()
+        written = {int((1 if m.group(1).lower() in ("a", "an") else amounts.number_of(m.group(1))) * _SECONDS[m.group(2)[0].lower()]) for m in _DURATION_WRITTEN.finditer(prompt)}
+        if not duration and _LIFETIME.search(asked_text(prompt)):
+            raise NotCovered("a duration that was not read")
         if duration:
             match = _DURATION.match(duration)
-            if not match or duration not in prompt:
+            if not match and written and stated(prompt, duration):
+                raise NotCovered(f"the duration {duration}")
+            # The model may write "24 hours" as 24h: the same time counts as written.
+            if not match or (not stated(prompt, duration) and int(match.group(1)) * _SECONDS[(match.group(2) or "s")[0].lower()] not in written):
                 raise Refuse("The token's duration is not written in the request as a number of seconds, minutes, hours or days. Nothing was proposed.")
             seconds = int(match.group(1)) * _SECONDS[(match.group(2) or "s")[0].lower()]
             if seconds < MIN_TOKEN_SECONDS:
@@ -931,6 +1197,9 @@ class CreateToken(Generator):
                        + ". The token is masked in every output here, but it exists and works until it expires."}],
             "notes": ["Not dry-run: a dry run of a token request issues a real token, so none is sent before approval."],
         }
+
+    def title(self, name, namespace, replace):
+        return f"Issue a token for ServiceAccount {namespace}/{name}"
 
     def in_place(self, ops, observed):
         # A token request leaves nothing in the cluster to read back: whether one was issued cannot be told.

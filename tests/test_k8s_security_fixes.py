@@ -379,7 +379,7 @@ async def test_without_a_sealing_key_a_value_redaction_would_alter_is_not_propos
 
 # ---------------------------------------------------------------- text a pod produced, in reads nobody approves
 
-from k8s_agent.tools import client as kclient, table_read  # noqa: E402
+from k8s_agent.tools import client as kclient  # noqa: E402
 
 # Nothing a scrubbing pattern recognises: only the pod's own Secret values, replaced literally, keep it out.
 PRINTED = "Zq7vLm2xWk"

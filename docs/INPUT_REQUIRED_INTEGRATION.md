@@ -237,15 +237,21 @@ entirely) is HTTP 404 `TASK_NOT_FOUND`.
   proposal, and when that turn ends the task (`COMPLETED` or `FAILED`),
   the proposal can no longer be confirmed. Ask unrelated things in a new
   task.
-- **Sending the same `confirm_pending_action` twice**, after the first
-  one already resolved the task to a terminal state, will very likely
-  be refused outright at the SDK level (a terminal-state task refuses a
-  further `message/send` for that `task_id`) — verified this refusal
-  exists for the general terminal-state case, but the exact behavior for
-  two *concurrent* confirms racing each other before either completes
-  has not been specifically verified. Don't rely on a specific outcome
-  here: send one confirm and wait for its result before considering a
-  retry.
+- **Sending the same `confirm_pending_action` twice** runs the change
+  once. The confirmation is recorded on the task before the change
+  starts, and what the repeat gets depends on when it arrives:
+  - while the task still waits, or at the same moment as the first one
+    at the same API process: it is refused with "This confirmation was
+    refused and nothing was changed: this pending action has already
+    been confirmed once.", and the task is not failed;
+  - while the change is running: it starts nothing and is answered with
+    the task as it is;
+  - after the task ended: the A2A SDK refuses it (HTTP 400, "terminal
+    state").
+
+  Wait for the answer to the first confirmation instead of sending it
+  again. The rare case of a confirmation recorded but never started is
+  in [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md), section 11.
 - **A paused task survives a server restart only with a persistent task
   store** (`TASK_STORE_ROOT`). With the in-memory store it is lost, and a
   confirmation of it is HTTP 404 `TASK_NOT_FOUND`.

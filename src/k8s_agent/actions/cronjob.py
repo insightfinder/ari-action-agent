@@ -40,7 +40,7 @@ _SUFFIX_ALPHABET = string.ascii_lowercase + string.digits
 def manual_job_name(cronjob: str) -> str:
     """`<cronjob>-manual-<5>`, within the 63 characters a Job's name may have (its pods carry it as a label value)."""
     suffix = "".join(secrets.choice(_SUFFIX_ALPHABET) for _ in range(5))
-    return f"{cronjob[: 63 - len(governance.MANUAL_JOB_INFIX) - 5]}{governance.MANUAL_JOB_INFIX}{suffix}"
+    return f"{governance.manual_job_prefix(cronjob)}{governance.MANUAL_JOB_INFIX}{suffix}"
 
 
 class _CronJobAction(ActionSpec):

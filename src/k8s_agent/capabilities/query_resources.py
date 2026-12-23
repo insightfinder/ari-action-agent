@@ -60,8 +60,8 @@ async def _extract(ctx: StepContext) -> dict:
         "`kind` as the request names it (e.g. Certificate, certificates.cert-manager.io, rolebindings). Its "
         "columns are the ones `kubectl get` prints and are not known beforehand, so name a filter, sort or "
         "column only when the request states it, using the header `kubectl get` would show. For every kind, give a "
-        "`sort` only when the request states an order, and `columns` only when it names the columns to show: mentioning "
-        "usage does not (code has its own default order).\n"
+        "`sort` only when the request states an order (a ranking does: \"top 5 by restarts\", \"the 3 oldest\"), and "
+        "`columns` only when it names the columns to show: mentioning usage does not (code has its own default order).\n"
         f"End your response with a line reading exactly '{_SENTINEL}' followed by ONLY a JSON object:\n"
         '{"kind": "<a kind above, or any other kind the request names>", "namespace": "<namespace the request names, or null for all>", '
         '"label_selector": "<k=v[,k2=v2] exactly as written in the request, or null>", '
@@ -208,16 +208,19 @@ async def run(ctx: StepContext) -> dict:
     limit = None
     raw_limit = query.get("limit")
     if isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool) and raw_limit >= 1:
-        if table_filters.number_stated(raw_limit, ctx.prompt):
+        if table_filters.limit_stated(raw_limit, ctx.prompt, display):
             limit = int(raw_limit)
         else:
-            ignored.append(f"limit {raw_limit} (not stated in the request)")
+            ignored.append(f"limit {raw_limit} (not stated in the request as how many to return)")
     if limit is None:  # "list 10 pods": the number is in the request, whether or not the model passed it on
         limit = table_filters.stated_count(ctx.prompt, display)
+    # "the last 3 jobs", "the 5 newest pods": which ones the first rows have to be, when no other order is given.
+    by_time = table_filters.time_order(ctx.prompt, display, limit) if limit else None
 
     # ---- read
     source, types, count, incomplete = "catalog", None, 0, False
     rows: list = []
+    listed: list = []
 
     async def read_table() -> None:
         nonlocal source, cols, types, rows, count, incomplete
@@ -278,6 +281,14 @@ async def run(ctx: StepContext) -> dict:
             sort.append({"column": column, "desc": bool(s.get("desc"))})
         elif isinstance(s, dict):
             ignored.append(f"sort {s.get('column')} (unknown column{available})")
+    if not sort and by_time:
+        column = next((c for c in ("last_seen", "created_at") if c in cols), None)
+        sort = [{"column": column, "desc": by_time == "newest"}] if column else []
+        if not column and kind != catalog.CONTAINER and len(listed) == len(rows) and all("created_at" in v for v in listed):
+            # The kind's table has no time column: its rows are put in order here.
+            order = sorted(range(len(rows)), key=lambda i: str(listed[i]["created_at"] or ""), reverse=by_time == "newest")
+            rows = [rows[i] for i in order]
+            notes.append(f"the rows are the {by_time} first, by creation time, which this table has no column for")
     # A discovered kind's columns are the server's own; the default orders are about the catalog's.
     sort = sort or (table.default_sort(display, cols) if display != "Event" or not found else [])
     select = []

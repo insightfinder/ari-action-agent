@@ -22,6 +22,7 @@ from ..tools import governance, ownership, policy
 from .base import ActionSpec, Operation, with_uid
 from .planned import stated
 from .rollout_restart import not_ready_pods, rollout_blocked, rollout_effects, which_pods
+from .set_resources import meant_container, spoken_beside
 
 
 def _images(template: dict | None) -> dict:
@@ -86,12 +87,17 @@ class SetImage(ActionSpec):
             return None, refusal(blocked)
         images = _images(w.get("template"))
         named = str(change.get("container") or "").strip()
-        if named:
+        meant = meant_container(ctx.prompt, named or None, images, (w.get("template") or {}).get("default_container")) if len(images) > 1 else None
+        if meant:
+            container = meant
+        elif named:
             if named not in images:
                 return None, refusal(
                     f"{ref} has no container {named!r}; its containers are: {', '.join(sorted(images)) or 'none'}.",
                     containers=sorted(images),
                 )
+            if len(images) > 1 and named in set().union(*spoken_beside(ctx.prompt, images)):
+                return None, refusal(f"The request leaves the container {named} as it is; say which one to change: {', '.join(sorted(images))}.", containers=sorted(images))
             # The container the request itself names: the model's choice alone could move another container's image.
             if len(images) > 1 and not stated(ctx.prompt, named):
                 return None, refusal(f"The request does not name the container {named} as written; say which one: {', '.join(sorted(images))}.",

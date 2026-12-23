@@ -270,8 +270,9 @@ def pod_findings(pod: dict, kills: list[dict] | None = None) -> list[dict]:
             where = "sidecar" if container.get("sidecar") else "init container: the pod's own containers start only after it succeeds"
             finding["evidence"] = f"({where}) {finding['evidence']}"
         findings.extend(found)
-    for container in pod.get("containers") or []:
-        findings.extend(_container_findings(pod, container, kills))
+    if pod.get("phase") != "Succeeded":  # it finished its work, also after failed attempts
+        for container in pod.get("containers") or []:
+            findings.extend(_container_findings(pod, container, kills))
     return findings
 
 

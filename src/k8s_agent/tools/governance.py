@@ -55,6 +55,7 @@ def autoscaler_fingerprint(autoscaler: dict | None) -> dict | None:
     return {
         "kind": autoscaler.get("kind"),
         "name": autoscaler.get("name"),
+        "uid": autoscaler.get("uid"),
         "generation": autoscaler.get("generation"),
         "min": autoscaler.get("min"),
         "max": autoscaler.get("max"),
@@ -188,6 +189,12 @@ RESOLVABLE_KINDS = (*WORKLOAD_KINDS, "CronJob")
 MANUAL_JOB_INFIX = "-manual-"
 
 
+def manual_job_prefix(cronjob: str) -> str:
+    """What stands before `-manual-<5 characters>` in the name of a Job made from `cronjob`: its name, cut to what the 63
+    characters of a Job's name leave, and never ending in the "." a cut can end on (no name part may end so)."""
+    return cronjob[: 63 - len(MANUAL_JOB_INFIX) - 5].rstrip(".")
+
+
 def is_cronjob_job(job: str | None, cronjob: str) -> bool:
     """Whether a Job name is one `cronjob` makes on its schedule (`<cronjob>-<minutes since epoch>`) or one this
     agent's `create_job_from_cronjob` made from it (`<cronjob>-manual-<5>`). Read from the name: a pod view carries its
@@ -195,7 +202,7 @@ def is_cronjob_job(job: str | None, cronjob: str) -> bool:
     of their choosing and is not counted."""
     if not job:
         return False
-    prefix = re.escape(cronjob[: 63 - len(MANUAL_JOB_INFIX) - 5])
+    prefix = re.escape(manual_job_prefix(cronjob))
     return (
         re.fullmatch(rf"{re.escape(cronjob)}-\d{{8,}}", job) is not None
         or re.fullmatch(rf"{prefix}{MANUAL_JOB_INFIX}[a-z0-9]{{5}}", job) is not None

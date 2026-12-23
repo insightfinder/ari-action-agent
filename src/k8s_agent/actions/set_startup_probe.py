@@ -105,7 +105,7 @@ class SetStartupProbe(DeploymentAction):
         dep = state["workload"]
         kind = dep.get("kind") or "Deployment"
         containers = {c["name"]: c for c in dep["template"]["containers"]}
-        name, refused = pick_container(change, containers)
+        name, refused = pick_container(ctx.prompt, change, containers, dep["template"].get("default_container"))
         if refused:
             return None, refused
         blocked = rollout_blocked(dep, "this change")

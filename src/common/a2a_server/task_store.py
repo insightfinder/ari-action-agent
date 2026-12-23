@@ -2,6 +2,7 @@ import asyncio
 import os
 import tempfile
 import time
+from collections import OrderedDict
 
 import structlog
 from a2a.auth.user import User
@@ -13,6 +14,9 @@ from a2a.types import Task, TaskState
 logger = structlog.get_logger()
 
 _MAX_AGE_SECONDS = float(os.getenv("TASK_STORE_MAX_AGE_SECONDS", str(7 * 24 * 3600)))
+
+# How many tasks a store remembers the state of (see `FileTaskStore.state`).
+_REMEMBERED_STATES = 10_000
 
 # A run is in progress (or was, when the process that followed it stopped).
 UNFINISHED_STATES = frozenset(
@@ -58,7 +62,7 @@ def _copy(task: Task) -> Task:
 class FileTaskStore(TaskStore):
     """One file per task, so tasks outlive the process.
 
-    The files are the store: a task is read from its file every time and nothing of it stays in memory once it is
+    The files are the store: a task is read from its file every time, and only its state is remembered once it is
     written, however many tasks the process has served. The exception is a task whose latest state could not be
     written (a full volume): `_unsaved` keeps it, so the request still completes, until a later write succeeds.
 
@@ -74,6 +78,8 @@ class FileTaskStore(TaskStore):
         self._root = root
         self._resolve = owner_resolver
         self._unsaved: dict[str, Task] = {}  # by the path of the file each belongs in
+        # By path: which file the state was read from or written to (`_signature`), and the state.
+        self._states: OrderedDict[str, tuple[tuple, int]] = OrderedDict()
         os.makedirs(self._root, exist_ok=True)
         self._prune()
 
@@ -98,6 +104,43 @@ class FileTaskStore(TaskStore):
         if removed:
             logger.info("task_store_pruned", removed=removed, root=self._root)
 
+    @staticmethod
+    def _signature(path: str) -> tuple | None:
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        return stat.st_mtime_ns, stat.st_size, stat.st_ino
+
+    def _remember_state(self, path: str, state: int) -> None:
+        signature = self._signature(path)
+        if signature is None:
+            return
+        self._states[path] = (signature, state)
+        self._states.move_to_end(path)
+        while len(self._states) > _REMEMBERED_STATES:
+            self._states.popitem(last=False)
+
+    def state(self, task_id: str, context: ServerCallContext) -> int | None:
+        """The state of the task as `get` returns it, None for an unknown one. The file is read only when it is not the
+        one this store last wrote or read: a task can hold megabytes of results."""
+        owner = self._resolve(context)
+        path = self._path(owner, task_id)
+        unsaved = self._unsaved.get(path)
+        if unsaved is not None:
+            return unsaved.status.state
+        signature = self._signature(path)
+        if signature is None:
+            return None
+        remembered = self._states.get(path)
+        if remembered is not None and remembered[0] == signature:
+            return remembered[1]
+        task = self._read(owner, task_id)
+        if task is None:
+            return None
+        self._remember_state(path, task.status.state)
+        return task.status.state
+
     def _write(self, owner: str, task: Task) -> None:
         directory = self._owner_dir(owner)
         os.makedirs(directory, exist_ok=True)
@@ -111,6 +154,7 @@ class FileTaskStore(TaskStore):
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self._path(owner, task.id))
+            self._remember_state(self._path(owner, task.id), task.status.state)
         except Exception:
             try:
                 os.unlink(tmp)
@@ -156,12 +200,12 @@ class FileTaskStore(TaskStore):
         return list(found.values())
 
     async def save(self, task: Task, context: ServerCallContext) -> None:
-        stored = await self.get(task.id, context)
-        if stored is not None and stored.status.state in TERMINAL_STATES and task.status.state != stored.status.state:
+        stored = self.state(task.id, context)
+        if stored in TERMINAL_STATES and task.status.state != stored:
             logger.warning(
                 "task_store_kept_terminal_state",
                 task_id=task.id,
-                state=TaskState.Name(stored.status.state),
+                state=TaskState.Name(stored),
                 dropped=TaskState.Name(task.status.state),
             )
             return

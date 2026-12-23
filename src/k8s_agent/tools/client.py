@@ -52,6 +52,7 @@ can carry it out again.
 
 import asyncio
 import base64
+import codecs
 import collections
 import contextlib
 import contextvars
@@ -60,15 +61,19 @@ import hmac
 import json
 import os
 import re
+import ssl
 import threading
 import time
 
+import certifi
 import structlog
+import urllib3
+import websocket
 from kubernetes import client as k8s
 from kubernetes import config as k8s_config
+from kubernetes.client import rest
 from kubernetes.client.exceptions import ApiException
-from kubernetes.stream import stream as _k8s_stream
-from kubernetes.stream import portforward as _k8s_portforward
+from kubernetes.stream import ws_client
 
 from ..stepkit import untrusted_block
 from . import catalog, discovery, sealing
@@ -533,8 +538,14 @@ def _cap(value, limit: int, default: int) -> int:
 
 def sub_path(path: str | None) -> str:
     """A path below a proxy or a non-resource root, from the model: every segment checked, nothing that could
-    climb out ("..") or smuggle a query ("?", "%", "#") into the request. One leading and one trailing "/" are
-    dropped; an empty segment in between ("//") is refused."""
+    climb out ("..") or smuggle a query ("?", "%", "#") into the request. One leading "/" is dropped, a trailing one is
+    kept (a server can answer /items and /items/ differently); an empty segment in between ("//") is refused."""
+    segments = _path_segments(path)
+    return "/".join(segments) + ("/" if segments and str(path).endswith("/") else "")
+
+
+def _path_segments(path: str | None) -> list:
+    """The checked segments of `sub_path`, without the empty ones a leading and a trailing "/" leave."""
     segments = str(path or "").split("/")
     if segments and segments[0] == "":
         segments = segments[1:]
@@ -543,7 +554,7 @@ def sub_path(path: str | None) -> str:
     for seg in segments:
         if not _RAW_SEGMENT.fullmatch(seg) or ".." in seg or seg == ".":
             raise ValueError(f"invalid path {path!r}")
-    return "/".join(segments)
+    return segments
 
 
 # Subresources that open a connection into a container or to a backend instead of reading or writing an API
@@ -569,7 +580,7 @@ def kubelet_pod(path: str | None) -> tuple | None:
     """`(namespace, pod)` when `path`, read through a Node's proxy, serves what that pod produced:
     `containerLogs|run|exec|attach|portForward/<namespace>/<pod>/...`, and its log files
     `logs/pods/<namespace>_<pod>_<uid>/...` and `logs/containers/<pod>_<namespace>_<container>-<id>.log`; else None."""
-    segments = sub_path(path).split("/")
+    segments = _path_segments(path)
     if len(segments) >= 3 and segments[0] in _KUBELET_POD_PATHS:
         return segments[1], segments[2]
     if len(segments) >= 3 and segments[0] == "logs" and segments[1] in ("pods", "containers"):
@@ -589,20 +600,19 @@ KUBELET_PODS_WITHHELD = (
 def kubelet_lists_pods(path: str | None) -> bool:
     """Whether `path`, read through a Node's proxy, is the kubelet's `pods`: every pod on the node in full, specs and
     statuses (termination messages included)."""
-    return sub_path(path).split("/")[0] == "pods"
+    return _path_segments(path)[:1] == ["pods"]
 
 
 def raw_path(path: str | None) -> str:
     """`path` as a non-resource path `raw_get` may read, or ValueError."""
-    sub = sub_path(path)
-    segments = sub.split("/") if sub else []
+    segments = _path_segments(path)
     if not segments or segments[0] not in _RAW_ROOTS:
         raise ValueError(f"{path!r} is not a non-resource path this agent reads ({', '.join('/' + r for r in _RAW_ROOTS)})")
     # Below /api and /apis only the discovery documents are non-resource: /api, /api/v1, /apis,
     # /apis/<group>, /apis/<group>/<version>. One segment more is a resource, read by kind instead.
     if (segments[0] == "api" and len(segments) > 2) or (segments[0] == "apis" and len(segments) > 3):
         raise ValueError(f"{path!r} is a resource path: read it by kind (get or list), not as a raw path")
-    return sub
+    return sub_path(path)
 
 
 # What a component reports about its own feature gates: `kubernetes_feature_enabled{name="X",stage="BETA"} 1` (the
@@ -725,6 +735,26 @@ def _read_newest(response, max_bytes: int, deadline: float | None) -> tuple:
     return data, cut or not state["eof"]
 
 
+def _read_first_lines(response, lines: int, max_bytes: int, deadline: float | None) -> tuple:
+    """`(bytes, cut)` of `response`'s body: its first `lines` lines, or as many whole ones as `max_bytes` hold or came before
+    `deadline` (cut)."""
+    chunks, size, ends, state = [], 0, 0, {"eof": False}
+    try:
+        for chunk in _chunks(response, deadline, state):
+            chunks.append(chunk)
+            size += len(chunk)
+            ends += chunk.count(b"\n")
+            if ends >= lines or size > max_bytes:
+                break
+    finally:
+        _release(response, state["eof"])
+    data = b"".join(chunks)
+    first = b"\n".join(data.split(b"\n")[:lines])
+    if len(first) <= max_bytes and (ends >= lines or state["eof"]):
+        return first, False
+    return first[:max_bytes].rpartition(b"\n")[0], True
+
+
 def _watch_event(line: bytes, events: list) -> None:
     if not line.strip():
         return
@@ -736,6 +766,139 @@ def _watch_event(line: bytes, events: list) -> None:
         events.append({"type": event.get("type"), "object": event.get("object")})
 
 
+# One attempt per request. Without this, urllib3 follows a redirect with the agent's token (a proxied pod could send the
+# request to any path of the API server) and sends a request again whose answer was lost (a delete that was carried out).
+# Only a connection that was never made is tried again: nothing was sent.
+_ONE_ATTEMPT = urllib3.Retry(total=None, connect=3, read=False, redirect=0, status=0, other=0, raise_on_redirect=False,
+                             respect_retry_after_header=False)
+# A read of the API server itself changes nothing, so it is asked again after a dropped connection or a busy server's
+# answer. Not one through a proxy: what the backend does on a GET is not known.
+_READ_AGAIN = urllib3.Retry(total=None, connect=3, read=1, redirect=0, status=2, other=0, allowed_methods={"GET"}, status_forcelist={429, 503},
+                            backoff_factor=0.5, raise_on_redirect=False, raise_on_status=False, respect_retry_after_header=False)
+_PROXIED = re.compile(r"/proxy(?:[/?]|$)")
+
+
+class _Rest(rest.RESTClientObject):
+    """The generated client's transport, which writes every body as JSON, with a text body sent as it is and a read asked
+    again when it got no answer."""
+
+    def __init__(self, configuration):
+        super().__init__(configuration)
+        send = self.pool_manager.request
+
+        def request(method, url, **options):
+            if method == "GET" and not _PROXIED.search(url):
+                options["retries"] = _READ_AGAIN
+            return send(method, url, **options)
+
+        self.pool_manager.request = request
+
+    def request(self, method, url, headers=None, body=None, post_params=None, _request_timeout=None):
+        if not isinstance(body, str):
+            return super().request(method, url, headers=headers, body=body, post_params=post_params, _request_timeout=_request_timeout)
+        return rest.RESTResponse(self.pool_manager.request(
+            method, url, body=body.encode("utf-8"), headers=headers, preload_content=False,
+            timeout=urllib3.Timeout(total=_request_timeout) if _request_timeout else None))
+
+
+_FORM = re.compile(r"[^\s=&]+=[^\s&]*(?:&[^\s=&]+=[^\s&]*)*")
+
+
+def _text_type(body: str) -> str:
+    """The content type of a proxied request's text body: what the text is."""
+    try:
+        json.loads(body)
+        return "application/json"
+    except ValueError:
+        return "application/x-www-form-urlencoded" if _FORM.fullmatch(body) else "text/plain; charset=utf-8"
+
+
+def _query_pairs(query) -> list:
+    """A request's query as it was shown: true and false as JSON writes them."""
+    pairs = query.items() if isinstance(query, dict) else query or []
+    return [(str(k), json.dumps(v) if isinstance(v, bool) else str(v)) for k, v in pairs]
+
+
+# The channels of an exec or attach stream, and of a port-forward to one port: the first byte of every frame.
+_STDIN, _STDOUT, _STDERR, _STATUS, _CLOSE = 0, 1, 2, 3, 255
+_FORWARD_DATA, _FORWARD_ERROR = 0, 1
+
+
+def _websocket_tls(config) -> dict:
+    """The TLS options of a websocket, as the client's other requests have them."""
+    options: dict = {"cert_reqs": ssl.CERT_REQUIRED if config.verify_ssl else ssl.CERT_NONE}
+    if config.verify_ssl:
+        options["ca_certs"] = config.ssl_ca_cert or certifi.where()
+        if config.assert_hostname is not None:
+            options["check_hostname"] = config.assert_hostname
+    for option, value in (("certfile", config.cert_file), ("keyfile", config.key_file), ("server_hostname", config.tls_server_name)):
+        if value:
+            options[option] = value
+    return options
+
+
+def _next_frame(sock: websocket.WebSocket, seconds: float) -> tuple | None:
+    """The next frame as `(channel, data)`, `(None, b"")` when it holds no data or none came within `seconds`, None once the
+    connection is closed. One frame a call, so that the caller's limits hold however fast they come."""
+    sock.settimeout(max(seconds, 0.001))
+    try:
+        opcode, frame = sock.recv_data_frame(True)
+    except websocket.WebSocketTimeoutException:
+        return None, b""  # what arrived of a frame is kept for the next call
+    except (websocket.WebSocketConnectionClosedException, OSError):
+        return None
+    if opcode == websocket.ABNF.OPCODE_CLOSE:
+        return None
+    if opcode not in (websocket.ABNF.OPCODE_BINARY, websocket.ABNF.OPCODE_TEXT) or not frame.data:
+        return None, b""
+    return frame.data[0], bytes(frame.data[1:])
+
+
+def _hang_up(sock: websocket.WebSocket) -> None:
+    """Closes the connection. `close` alone leaves the socket open when the server has closed the stream first."""
+    try:
+        sock.close(timeout=0)
+    finally:
+        sock.shutdown()
+
+
+def _send_stdin(sock: websocket.WebSocket, stdin: str, seconds: float, end: bool) -> None:
+    """Writes `stdin` to an exec or attach. `end` (an exec) also ends the input: a command that reads its stdin to the end (cat,
+    sh) otherwise never finishes and is reported as timed out. That needs the v5 protocol, so it is sent only when the
+    server agreed to it. Never for an attach: that stdin belongs to the container's own process, which would read end of
+    input and could stop reading for good (found on test: a shell loop reading lines ended, and later attaches got no echo)."""
+    sock.settimeout(seconds)
+    protocol = next((v for k, v in (sock.getheaders() or {}).items() if k.lower() == "sec-websocket-protocol"), None)
+    try:
+        sock.send(bytes([_STDIN]) + stdin.encode("utf-8"), websocket.ABNF.OPCODE_BINARY)
+        if end and protocol == ws_client.V5_CHANNEL_PROTOCOL:
+            sock.send(bytes([_CLOSE, _STDIN]), websocket.ABNF.OPCODE_BINARY)
+    except (websocket.WebSocketConnectionClosedException, ConnectionError):
+        pass  # the server has ended the stream: what it sent before that says why
+
+
+def _stream_status(data: bytes) -> tuple:
+    """`(exit code, error)` from the Status an exec or attach ends with: 0 or the command's own exit code, or, when there is none
+    (the command could not be started, the container is not running), what the Status says. `(None, None)` without a Status."""
+    try:
+        status = json.loads(data)
+    except ValueError:
+        return None, None
+    if not isinstance(status, dict) or status.get("status") not in ("Success", "Failure"):
+        return None, None
+    if status["status"] == "Success":
+        return 0, None
+    for cause in (status.get("details") or {}).get("causes") or []:
+        if isinstance(cause, dict) and cause.get("reason") == "ExitCode" and str(cause.get("message") or "").lstrip("-").isdigit():
+            return int(cause["message"]), None
+    return None, str(status.get("message") or status.get("reason") or "a failure without a reason")
+
+
+def _decoded(data, whole: bool) -> str:
+    """Output as text. Of output that was cut (not `whole`), the first bytes of a character cut in two are left out."""
+    return codecs.getincrementaldecoder("utf-8")("replace").decode(bytes(data), final=whole)
+
+
 class Kube:
     """Async, dict-in/dict-out access to the Kubernetes API. See the module docstring for the two families of
     verbs; `kind` is a catalog kind name or a `catalog.Kind` (`discovery.resolve` builds one for any kind
@@ -744,8 +907,9 @@ class Kube:
     def __init__(self, api_client: k8s.ApiClient):
         self._api = api_client
         self._core = k8s.CoreV1Api(api_client)
-        # Replaced by tests: exec and attach are a websocket, not a request the stubbed transport sees.
-        self._stream = _k8s_stream
+        if isinstance(api_client.rest_client, rest.RESTClientObject):
+            api_client.configuration.retries = _ONE_ATTEMPT
+            api_client.rest_client = _Rest(api_client.configuration)
 
     # ------------------------------------------------------------ one request path
 
@@ -1049,9 +1213,9 @@ class Kube:
         text = self._send("GET", f"/openapi/v3/{group_version}", [("hash", found.group(1))] if found else None, timeout=_FEATURE_METRICS_TIMEOUT_SECONDS)
         return json.loads(text)
 
-    def _log_sync(self, namespace, pod, container, previous, tail_lines, max_bytes, since_seconds, timestamps=False) -> LogText:
-        """The log as it is read, its newest `max_bytes` kept. The kubelet's own `limitBytes` is not used: it keeps the
-        oldest part."""
+    def _log_sync(self, namespace, pod, container, previous, tail_lines, max_bytes, since_seconds, timestamps=False, head_lines=None) -> LogText:
+        """The log as it is read, its newest `max_bytes` kept, or its first `head_lines` lines. The kubelet's own
+        `limitBytes` is not used: it keeps the oldest part, and can end in the middle of a line."""
         path = f"/api/v1/namespaces/{catalog.segment(namespace, 'namespace')}/pods/{catalog.segment(pod)}/log"
         query = [("container", container)] if container else []
         if tail_lines is not None:
@@ -1070,7 +1234,7 @@ class Kube:
             if not 200 <= status <= 299:
                 data, _ = _read_body(response, _MAX_ERROR_BYTES, deadline)
                 raise ApiException.from_response(http_resp=response, body=data.decode("utf-8", errors="replace"), data=None)
-            data, cut = _read_newest(response, max_bytes, deadline)
+            data, cut = _read_first_lines(response, head_lines, max_bytes, deadline) if head_lines else _read_newest(response, max_bytes, deadline)
         except ApiException as exc:
             status = exc.status
             raise
@@ -1080,72 +1244,74 @@ class Kube:
         text.cut = cut
         return text
 
-    def _stream_sync(self, mode, namespace, pod, container, command, stdin, timeout_seconds, max_bytes) -> dict:
-        # The stream helper swaps the ApiClient's `call_api` while it connects, so it gets a client of its own:
-        # on the shared one, a request from another thread in that moment would go to the websocket.
-        core = k8s.CoreV1Api(k8s.ApiClient(self._api.configuration))
-        connect = core.connect_get_namespaced_pod_exec if mode == "exec" else core.connect_get_namespaced_pod_attach
-        kwargs = {"stderr": True, "stdout": True, "stdin": bool(stdin), "tty": False, "_preload_content": False}
-        if container:
-            kwargs["container"] = container
-        if mode == "exec":
-            kwargs["command"] = [str(part) for part in command]
+    def _websocket(self, path: str, query: list) -> websocket.WebSocket:
+        """A websocket to a pod's exec, attach or portforward subresource, open. One attempt: a redirect is not followed,
+        and each step of connecting waits at most `_TIMEOUT_SECONDS`. A handshake the server answered in any other way is
+        an `ApiException` with that HTTP status (nothing ran), one it did not answer any other error."""
+        config = self._api.configuration
+        _, url, headers, _, _ = self._api.param_serialize(method="GET", resource_path=path, query_params=query, header_params={}, auth_settings=["BearerToken"])
+        url = ws_client.get_websocket_url(url)
+        options = {"header": [f"sec-websocket-protocol: {ws_client.V5_CHANNEL_PROTOCOL},{ws_client.V4_CHANNEL_PROTOCOL}"],
+                   "timeout": _TIMEOUT_SECONDS, "redirect_limit": 0}
+        options["header"] += [f"{key}: {value}" for key, value in headers.items() if key.lower() == "authorization"]
+        if config.proxy or config.proxy_headers:
+            options = ws_client.websocket_proxycare(options, config, url, headers)
+        sock = websocket.WebSocket(sslopt=_websocket_tls(config), skip_utf8_validation=True)
         try:
-            ws = self._stream(connect, catalog.segment(pod), catalog.segment(namespace, "namespace"), **kwargs)
-        except ApiException as exc:
-            core.api_client.close()
-            # The stream helper reports a refused websocket handshake as status 0 with the HTTP status in its
-            # text ("Handshake status 403 Forbidden"). Nothing ran in the container: give it its real status,
-            # so a caller can tell "refused" from "broke off".
-            refused = re.search(r"Handshake status (\d{3})", str(exc.reason or "")) if not exc.status else None
-            if refused:
-                raise ApiException(status=int(refused.group(1)), reason=bounded(str(exc.reason), 300)) from None
-            raise
-        out: dict = {"stdout": "", "stderr": ""}
-        size, truncated, timed_out, exit_code = 0, False, False, None
+            sock.connect(url, **options)
+        except websocket.WebSocketBadStatusException as exc:
+            body = exc.resp_body.decode("utf-8", errors="replace")[:_MAX_ERROR_BYTES] if exc.resp_body else None
+            raise ApiException(status=exc.status_code, reason=exc.status_message or "", body=body) from None
+        except websocket.WebSocketException:
+            answered = getattr(sock.handshake_response, "status", None)
+            if answered is None or not 300 <= answered <= 399:
+                raise
+            raise ApiException(status=answered, reason="the server answered with a redirect, which is not followed") from None
+        return sock
+
+    def _stream_sync(self, mode, namespace, pod, container, command, stdin, timeout_seconds, max_bytes) -> dict:
+        path = f"/api/v1/namespaces/{catalog.segment(namespace, 'namespace')}/pods/{catalog.segment(pod)}/{mode}"
+        query = [("stdin", "true" if stdin else "false"), ("stdout", "true"), ("stderr", "true"), ("tty", "false")]
+        if container:
+            query.append(("container", container))
+        if mode == "exec":
+            query += [("command", str(part)) for part in command]
         started = time.monotonic()
-        deadline = started + timeout_seconds
-
-        def take() -> None:
-            nonlocal size, truncated
-            for channel, peek, read in (("stdout", ws.peek_stdout, ws.read_stdout), ("stderr", ws.peek_stderr, ws.read_stderr)):
-                if peek():
-                    chunk = read() or ""
-                    room = max_bytes - size
-                    out[channel] += chunk[:room]
-                    size += len(chunk[:room])
-                    truncated = truncated or len(chunk) > room
-
+        sock = self._websocket(path, query)
+        # Kept as bytes until the end: a character can be split between two frames.
+        out = {_STDOUT: bytearray(), _STDERR: bytearray(), _STATUS: bytearray()}
+        size, truncated, timed_out = 0, False, False
+        exit_code, error = None, None
+        deadline = time.monotonic() + timeout_seconds
         try:
             if stdin:
-                ws.write_stdin(stdin)
-                # End of input for an exec: a command that reads its stdin to the end (cat, sh) otherwise never
-                # finishes and is reported as timed out. Channel 0 is stdin; closing a channel needs the v5
-                # protocol, which the helper only does when the server agreed to it. Never for an attach: that
-                # stdin belongs to the container's own process, which would read end of input and could stop
-                # reading for good (found on test: a shell loop reading lines ended, and later attaches got no echo).
-                close_stdin = getattr(ws, "close_channel", None)
-                if mode == "exec" and callable(close_stdin):
-                    close_stdin(0)
-            while ws.is_open() and not truncated:
-                if time.monotonic() >= deadline:
-                    timed_out = True
+                _send_stdin(sock, stdin, timeout_seconds, end=mode == "exec")
+            while not truncated:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    # The status says the command has ended, whether or not the connection was closed after it.
+                    timed_out = not out[_STATUS]
                     break
-                ws.update(timeout=1)
-                take()
-            take()
-            if not ws.is_open():
-                try:
-                    exit_code = ws.returncode
-                except Exception:  # noqa: BLE001 — the status channel was empty or not the usual shape
-                    exit_code = None
+                frame = _next_frame(sock, left)
+                if frame is None:
+                    break
+                channel, data = frame
+                if channel == _STATUS:
+                    out[_STATUS] += data[: _MAX_ERROR_BYTES - len(out[_STATUS])]
+                elif channel in out:
+                    room = max_bytes - size
+                    out[channel] += data[:room]
+                    size += len(data[:room])
+                    truncated = len(data) > room
+            exit_code, error = _stream_status(bytes(out[_STATUS]))
         finally:
-            ws.close()
-            core.api_client.close()
+            _hang_up(sock)
             # Never the command or the stdin itself: either can carry a credential (the approver saw both).
             logger.debug("kube_stream", mode=mode, namespace=namespace, pod=pod, container=container, stdin_bytes=len(stdin or ""),
                          exit_code=exit_code, timed_out=timed_out, truncated=truncated, ms=round((time.monotonic() - started) * 1000))
-        return {**out, "exit_code": exit_code, "truncated": truncated, "timed_out": timed_out}
+        whole = not (truncated or timed_out)
+        return {"stdout": _decoded(out[_STDOUT], whole), "stderr": _decoded(out[_STDERR], whole), "exit_code": exit_code,
+                "truncated": truncated, "timed_out": timed_out, **({"error": error} if error else {})}
 
     def _proxy_sync(self, kind, name, namespace, path, method, query, body, max_bytes, port, scheme) -> dict:
         if kind.group or kind.plural not in _PROXY_KINDS.values():
@@ -1154,16 +1320,20 @@ class Kube:
         if method not in _PROXY_METHODS:
             raise ValueError(f"invalid proxy method {method!r}")
         target = ":".join(str(part) for part in (scheme, name, port) if part not in (None, ""))
-        base = kind.path(namespace, target) + "/proxy"
-        sub = sub_path(path)
-        pairs = [(str(k), str(v)) for k, v in (query.items() if isinstance(query, dict) else query or [])]
-        data, cut = self._send_capped(method, f"{base}/{sub}" if sub else base, pairs, body, accept="*/*", max_bytes=max_bytes, seconds=_BODY_SECONDS)
+        # Always with the "/" after "proxy": without it the API server answers a GET with a redirect to it.
+        url = f"{kind.path(namespace, target)}/proxy/{sub_path(path)}"
+        try:
+            data, cut = self._send_capped(method, url, _query_pairs(query), body, _text_type(body) if isinstance(body, str) else None,
+                                          accept="*/*", max_bytes=max_bytes, seconds=_BODY_SECONDS)
+        except ApiException as exc:
+            if not 300 <= (exc.status or 0) <= 399:
+                raise
+            # A redirect is the target's answer (a form that was accepted, a login page): shown, never followed.
+            return {"body": exc.body or "", "truncated": False, "http_status": exc.status, "location": (exc.headers or {}).get("Location")}
         return {"body": data.decode("utf-8", errors="replace"), "truncated": cut}
 
     def _raw_get_sync(self, path, query, max_bytes):
-        sub = raw_path(path)
-        pairs = [(str(k), str(v)) for k, v in (query.items() if isinstance(query, dict) else query or [])]
-        data, truncated = self._send_capped("GET", "/" + sub, pairs, accept="application/json, */*", max_bytes=max_bytes, seconds=_BODY_SECONDS)
+        data, truncated = self._send_capped("GET", "/" + raw_path(path), _query_pairs(query), accept="application/json, */*", max_bytes=max_bytes, seconds=_BODY_SECONDS)
         text = data.decode("utf-8", errors="replace")
         if not truncated:
             try:
@@ -1192,12 +1362,13 @@ class Kube:
         was read (no page failed, none was left unread)."""
         values: list[str] = []
         token = None
+        path = f"/api/v1/namespaces/{catalog.segment(namespace, 'namespace')}/secrets"
         for _ in range(_NAMESPACE_SECRET_PAGES):
             query = [("limit", MAX_NAMESPACE_SECRETS), ("fieldSelector", "type!=helm.sh/release.v1")]
             if token:
                 query.append(("continue", token))
             try:
-                page = self._request("GET", f"/api/v1/namespaces/{catalog.segment(namespace, 'namespace')}/secrets", query)
+                page = self._scrub_read(path, query)
             except Exception:  # noqa: BLE001 — a timeout or a 403 here must not cost what is already known
                 return values, False
             for item in page.get("items") or []:
@@ -1207,26 +1378,33 @@ class Kube:
                 return values, True
         return values, False
 
+    def _scrub_read(self, path, query=None) -> dict:
+        """A read for a scrub list, asked once more after a passing failure: without it the text is withheld."""
+        try:
+            return self._request("GET", path, query)
+        except (ApiException, urllib3.exceptions.HTTPError, OSError) as exc:
+            if isinstance(exc, ApiException) and exc.status not in (429, 500, 502, 503, 504):
+                raise
+            return self._request("GET", path, query)
+
     def _pod_secret_values_sync(self, namespace, pod, namespace_secrets=None, spec=None, secrets=None) -> tuple:
         secrets = {} if secrets is None else secrets
         ns = catalog.segment(namespace, "namespace")
         values: list[str] = []
         complete = True
-        gone = False
         try:
             if not isinstance(spec, dict):
-                spec = self._request("GET", f"/api/v1/namespaces/{ns}/pods/{catalog.segment(pod)}").get("spec") or {}
+                spec = self._scrub_read(f"/api/v1/namespaces/{ns}/pods/{catalog.segment(pod)}").get("spec") or {}
         except Exception as exc:  # noqa: BLE001 — each stage on its own: a transport error is not an ApiException
             # No such pod: nothing will run in it, but what it wrote while it lived (an event's message) is still
             # read, and it could hold any Secret of its namespace. Anything else: what it references is not known.
             spec, complete = {}, api_status(exc) == 404
-            gone = complete
         refs = pod_secret_refs(spec)
         complete = complete and len(refs) <= MAX_POD_SECRETS
         for name, keys in list(refs.items())[:MAX_POD_SECRETS]:
             if (ns, name) not in secrets:
                 try:
-                    secrets[(ns, name)] = self._request("GET", f"/api/v1/namespaces/{ns}/secrets/{catalog.segment(name)}").get("data") or {}
+                    secrets[(ns, name)] = self._scrub_read(f"/api/v1/namespaces/{ns}/secrets/{catalog.segment(name)}").get("data") or {}
                 except Exception as exc:  # noqa: BLE001
                     # A Secret that does not exist is not in the pod either (an optional reference); one that could
                     # not be read is in the pod and cannot be scrubbed.
@@ -1236,16 +1414,12 @@ class Kube:
                     secrets[(ns, name)] = {}
             values += secret_texts(secrets[(ns, name)], keys)
         referenced = list(dict.fromkeys(values))
-        # The scrub list is capped: a pod whose own Secrets alone exceed it could print a value left out of it.
-        complete = complete and len(referenced) <= MAX_SCRUBBED_VALUES
         # And the other Secrets of the pod's namespace: what runs in a pod can also print a Secret it fetched
-        # itself, and a pod only ever sees Secrets of its own namespace this way.
+        # itself, and a pod only ever sees Secrets of its own namespace this way. The text could hold any of them, so
+        # every one must be in the list, which is capped.
         others, all_read = namespace_secrets if namespace_secrets is not None else self._namespace_secrets_sync(namespace)
         merged = list(dict.fromkeys(referenced + list(others)))
-        if gone:
-            # A pod that is gone could have read any of them: every one must be in the list.
-            complete = all_read and len(merged) <= MAX_SCRUBBED_VALUES
-        return merged[:MAX_SCRUBBED_VALUES], complete
+        return merged[:MAX_SCRUBBED_VALUES], complete and all_read and len(merged) <= MAX_SCRUBBED_VALUES
 
     # ------------------------------------------------------------ raw verbs (catalog kinds, reduced by the caller)
 
@@ -1259,6 +1433,16 @@ class Kube:
         """`(items, token of the next page or None)`: one page of a list, for a caller that reduces each page before
         it reads the next, so that a long list is never held whole."""
         return await asyncio.to_thread(self._list_page_sync, _raw_kind(kind), namespace, label_selector, token, field_selector)
+
+    async def list_page_clean(self, kind, namespace=None, label_selector=None, token: str | None = None, field_selector=None) -> tuple:
+        """`list_page` of any kind, sanitized."""
+        k = _kind(kind)
+
+        def page() -> tuple:
+            items, following = self._list_page_sync(k, namespace, label_selector, token, field_selector)
+            return clean(k, items), following
+
+        return await asyncio.to_thread(page)
 
     async def patch(self, kind, name: str, namespace: str | None, body: dict, content_type: str, dry_run: bool, subresource: str | None = None) -> dict:
         return await asyncio.to_thread(self._patch_sync, _raw_kind(kind), name, namespace, body, content_type, dry_run, subresource)
@@ -1372,14 +1556,15 @@ class Kube:
         return clean(k, raw, scrub)
 
     async def pod_logs(self, namespace, pod, container=None, previous=False, tail_lines=None, max_bytes=MAX_READ_BYTES,
-                   since_seconds=None, timestamps=False, scrub: tuple = ()) -> LogText:
+                   since_seconds=None, timestamps=False, scrub: tuple = (), head_lines=None) -> LogText:
         """A container's whole log, or its last `tail_lines` lines, scrubbed; of one larger than `max_bytes`, the newest
-        part (`LogText.cut`). `scrub` are the pod's Secret values (`scrub_literals` of
+        part (`LogText.cut`). With `head_lines`, its first lines, read from its start. `scrub` are the pod's Secret values (`scrub_literals` of
         `pod_secret_values`): a container can print what it mounts, and no pattern recognises an arbitrary value.
         The caller reads them first and does not ask for the log when they cannot all be read."""
         lines = _cap(tail_lines, 10**9, 10**9) if tail_lines is not None else None
         size = _cap(max_bytes, MAX_READ_BYTES, MAX_READ_BYTES)
-        text = await asyncio.to_thread(self._log_sync, namespace, pod, container, bool(previous), lines, size, since_seconds, bool(timestamps))
+        text = await asyncio.to_thread(self._log_sync, namespace, pod, container, bool(previous), lines, size, since_seconds, bool(timestamps),
+                                       _cap(head_lines, 10**9, 10**9) if head_lines is not None else None)
         # In a thread: scrubbing a long log takes seconds, and the worker's heartbeats run on this event loop.
         out = LogText(await asyncio.to_thread(clean_text, text, scrub, None))
         out.cut = getattr(text, "cut", False)
@@ -1389,6 +1574,8 @@ class Kube:
         seconds, size = _cap(timeout_seconds, MAX_STREAM_SECONDS, 30), _cap(max_output_bytes, MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES)
         raw = await asyncio.to_thread(self._stream_sync, mode, namespace, pod, container, command, stdin, seconds, size)
         stdout, stderr = [await asyncio.to_thread(clean_text, raw[channel], scrub, size) for channel in ("stdout", "stderr")]
+        if raw.get("error"):
+            raw["error"] = forward_error(raw["error"], scrub)
         return {**raw, "stdout": stdout, "stderr": stderr, "timeout_seconds": seconds}
 
     async def exec(self, namespace, pod, command, container=None, stdin=None, timeout_seconds=30, max_output_bytes=MAX_OUTPUT_BYTES, scrub: tuple = ()) -> dict:
@@ -1419,7 +1606,10 @@ class Kube:
                 return {"body": KUBELET_PODS_WITHHELD, "truncated": bool(raw["truncated"])}
             return {"body": await asyncio.to_thread(clean_text, text, scrub, size, False), "truncated": len(text.encode("utf-8")) > size}
         raw = await asyncio.to_thread(self._proxy_sync, k, name, namespace, path, method, query, body, size, port, scheme)
-        return {"body": await asyncio.to_thread(clean_text, raw["body"], scrub, size, False), "truncated": raw["truncated"]}
+        out = {"body": await asyncio.to_thread(clean_text, raw["body"], scrub, size, False), "truncated": raw["truncated"]}
+        if raw.get("http_status"):
+            out.update(http_status=raw["http_status"], location=forward_error(raw["location"], scrub) if raw.get("location") else None)
+        return out
 
     async def raw_get(self, path: str, query=None, max_bytes=MAX_READ_BYTES) -> dict:
         """A non-resource GET (/version, /healthz, /metrics, /openapi/v3, discovery documents)."""
@@ -1432,8 +1622,8 @@ class Kube:
     async def pod_secret_values(self, namespace: str, pod: str, namespace_secrets: tuple | None = None, spec: dict | None = None,
                                 secrets: dict | None = None) -> "tuple[list[str], bool]":
         """`(values, complete)`: the values of every Secret a pod references (env, envFrom, secret and projected
-        volumes) and of the other Secrets of its namespace (a few pages, short values, best effort), as text;
-        `complete` is False when the pod or a Secret it references could not be read, so that its output could
+        volumes) and of the other Secrets of its namespace (short values), as text; `complete` is False when the pod or
+        one of those Secrets could not be read, or they are more than one scrub list holds, so that its output could
         show a value nothing here can scrub. Only for the scrub list of an approved exec, attach or proxy into
         that pod: what runs there can print a mounted Secret, and no pattern recognises an arbitrary value.
         Never returned or logged by the caller. `namespace_secrets`: the namespace's `(values, all_read)` when the
@@ -1494,9 +1684,6 @@ class Kube:
 
     # ------------------------------------------------------------ reads that are POSTs, any non-resource GET, port-forward
 
-    # Replaced by tests, like `_stream`: a port-forward is a websocket, not a request the stubbed transport sees.
-    _portforward = staticmethod(_k8s_portforward)
-
     async def self_review(self, review: str, spec: dict | None = None) -> dict:
         """One of the reviews the API server answers about the caller itself: `access` (SelfSubjectAccessReview,
         "can I"), `rules` (SelfSubjectRulesReview, "what can I do here"), `whoami` (SelfSubjectReview). A POST on
@@ -1519,9 +1706,7 @@ class Kube:
         fenced; a binary answer (a heap profile, a gzip) is not returned at all, only its size: nothing in it could be
         scrubbed reliably."""
         size = _cap(max_bytes, MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES)
-        sub = nonresource_path(path)
-        pairs = [(str(k), str(v)) for k, v in (query.items() if isinstance(query, dict) else query or [])]
-        data, cut = await asyncio.to_thread(self._send_capped, "GET", "/" + sub, pairs, None, None, "application/json, text/plain, */*",
+        data, cut = await asyncio.to_thread(self._send_capped, "GET", "/" + nonresource_path(path), _query_pairs(query), None, None, "application/json, text/plain, */*",
                                             None, size, _BODY_SECONDS)
         try:
             text = data.decode("utf-8")
@@ -1538,60 +1723,46 @@ class Kube:
         return {"text": await asyncio.to_thread(clean_text, text, scrub, size, False), "truncated": cut}
 
     def _port_forward_sync(self, namespace, pod, port, payload, timeout_seconds, max_bytes) -> dict:
-        # A client of its own, as for exec: the helper swaps the ApiClient's request function while it connects.
-        core = k8s.CoreV1Api(k8s.ApiClient(self._api.configuration))
-        try:
-            forward = self._portforward(core.connect_get_namespaced_pod_portforward, catalog.segment(pod), catalog.segment(namespace, "namespace"), ports=str(port))
-        except ApiException as exc:
-            core.api_client.close()
-            refused = re.search(r"Handshake status (\d{3})", str(exc.reason or "")) if not exc.status else None
-            if refused:
-                raise ApiException(status=int(refused.group(1)), reason=bounded(str(exc.reason), 300)) from None
-            raise
-        sock = forward.socket(port)
-        received, sent, ended = b"", 0, "time"
+        path = f"/api/v1/namespaces/{catalog.segment(namespace, 'namespace')}/pods/{catalog.segment(pod)}/portforward"
         started = time.monotonic()
-        deadline = started + timeout_seconds
+        sock = self._websocket(path, [("ports", str(port))])
+        received, sent, ended, error = bytearray(), 0, "time", bytearray()
+        opened: set = set()
+        deadline = time.monotonic() + timeout_seconds
         quiet_since = None
         try:
             if payload:
                 data = payload.encode("utf-8")
-                sock.settimeout(max(1.0, deadline - time.monotonic()))
-                sock.sendall(data)
+                sock.settimeout(timeout_seconds)
+                sock.send(bytes([_FORWARD_DATA]) + data, websocket.ABNF.OPCODE_BINARY)
                 sent = len(data)
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    break
-                sock.settimeout(min(left, _PORTFORWARD_POLL_SECONDS))
-                try:
-                    chunk = sock.recv(65536)
-                except (TimeoutError, OSError) as exc:
-                    if not isinstance(exc, TimeoutError) and "timed out" not in str(exc):
-                        ended = "closed"
-                        break
-                    # A server that keeps the connection open (HTTP keep-alive) has answered once it goes quiet.
-                    if received and quiet_since is not None and time.monotonic() - quiet_since >= _PORTFORWARD_IDLE_SECONDS:
-                        ended = "idle"
-                        break
-                    continue
-                if not chunk:
+            while (left := deadline - time.monotonic()) > 0:
+                frame = _next_frame(sock, min(left, _PORTFORWARD_POLL_SECONDS))
+                if frame is None:
                     ended = "closed"
                     break
-                received += chunk
-                quiet_since = time.monotonic()
-                if len(received) > max_bytes:
-                    ended = "limit"
+                channel, data = frame
+                if channel is not None and channel not in opened:
+                    opened.add(channel)  # the first frame of each channel holds the port, not data
+                elif channel == _FORWARD_ERROR and data:
+                    error += data[:_MAX_ERROR_BYTES]
+                    ended = "closed"
+                    break
+                elif channel == _FORWARD_DATA and data:
+                    received += data
+                    quiet_since = time.monotonic()
+                    if len(received) > max_bytes:
+                        ended = "limit"
+                        break
+                elif received and time.monotonic() - quiet_since >= _PORTFORWARD_IDLE_SECONDS:
+                    # A server that keeps the connection open (HTTP keep-alive) has answered once it goes quiet.
+                    ended = "idle"
                     break
         finally:
-            try:
-                sock.close()
-                forward.close()
-            finally:
-                core.api_client.close()
-                logger.debug("kube_portforward", namespace=namespace, pod=pod, port=port, bytes_sent=sent, bytes_received=len(received),
-                             ended=ended, ms=round((time.monotonic() - started) * 1000))
-        return {"data": received, "bytes_sent": sent, "ended": ended, "error": forward.error(port)}
+            _hang_up(sock)
+            logger.debug("kube_portforward", namespace=namespace, pod=pod, port=port, bytes_sent=sent, bytes_received=len(received),
+                         ended=ended, ms=round((time.monotonic() - started) * 1000))
+        return {"data": bytes(received), "bytes_sent": sent, "ended": ended, "error": error.decode("utf-8", errors="replace") or None}
 
     async def port_forward(self, namespace: str, pod: str, port: int, payload: str | None = None, timeout_seconds=10,
                            max_bytes=MAX_OUTPUT_BYTES, scrub: tuple = ()) -> dict:
@@ -1625,7 +1796,7 @@ class Kube:
 
 
 def forward_error(error, scrub: tuple = ()) -> str:
-    """The kubelet's error about a port-forward (nothing listening on the port), scrubbed of `scrub` (the pod's Secret
+    """The kubelet's error about a port-forward (nothing listening on the port), an exec or an attach, scrubbed of `scrub` (the pod's Secret
     values) and of anything shaped like a credential, and bounded."""
     return bounded(redact_text(_replace_literals(str(error), scrub) if scrub else str(error)), 800)
 
@@ -1660,19 +1831,20 @@ def nonresource_path(path: str | None) -> str:
     """`path` as a non-resource path `raw_get_any` may read, or ValueError. Any root the API server serves; below /api
     and /apis only the discovery documents (/api, /api/v1, /apis, /apis/<group>, /apis/<group>/<version>): one
     segment more is a resource (/api/v1/namespaces/shop/secrets), read by kind so that it is sanitized as one."""
-    sub = sub_path(path)
-    segments = sub.split("/") if sub else []
+    segments = _path_segments(path)
     if not segments:
         raise ValueError("a raw read needs a path (for example /version)")
     if (segments[0] == "api" and len(segments) > 2) or (segments[0] == "apis" and len(segments) > 3):
         raise ValueError(f"{path!r} is a resource path: read it by kind (get or list), not as a raw path")
-    return sub
+    return sub_path(path)
 
 
-MAX_POD_SECRETS = 30
+# What one scrub list is gathered from, at most: the Secrets one pod references, the Secrets of its namespace (pages of
+# MAX_NAMESPACE_SECRETS), and the values of all of them. Scrubbing takes about two milliseconds a value for 8 MB of text.
+MAX_POD_SECRETS = 200
 MAX_NAMESPACE_SECRETS = 200
-_NAMESPACE_SECRET_PAGES = 5
-MAX_SCRUBBED_VALUES = 3000
+_NAMESPACE_SECRET_PAGES = 25
+MAX_SCRUBBED_VALUES = 10_000
 # Of a Secret the pod does not reference, only values a command would plausibly print: not a Helm release
 # archive, not a certificate bundle.
 _MAX_UNREFERENCED_VALUE_CHARS = 4096
@@ -1734,10 +1906,11 @@ def secret_texts(data: dict, keys=None) -> list:
     return out
 
 
-# What stands for text a pod produced when the Secrets it can read could not all be read: the text could hold one of
-# their values, and nothing here could tell.
+# What stands for text a pod produced when the Secrets it can read could not all be read, or hold more than one scrub list
+# does: the text could hold one of their values, and nothing here could tell.
 POD_TEXT_WITHHELD = (
-    "[withheld: the Secrets this pod can read could not all be read, so this text could not be scrubbed of their values]"
+    "[withheld: the Secrets this pod can read could not all be read, or hold more values than one answer is scrubbed of, "
+    "so this text could not be scrubbed of their values]"
 )
 # For how many pods one answer reads Secrets (some requests per pod). Text of further pods is withheld, not shown unscrubbed.
 MAX_SCRUBBED_PODS = 2_000

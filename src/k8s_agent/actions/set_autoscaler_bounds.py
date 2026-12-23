@@ -4,7 +4,7 @@ never patched (KEDA would overwrite them)."""
 
 from ..stepkit import refusal
 from ..tools import amounts, governance, policy
-from .base import DeploymentAction, Operation, artifact_int
+from .base import DeploymentAction, Operation, artifact_int, with_uid
 
 _FIELDS = {
     "ScaledObject": {"min": "minReplicaCount", "max": "maxReplicaCount"},
@@ -34,7 +34,7 @@ class SetAutoscalerBounds(DeploymentAction):
                 resource=target["kind"],
                 name=target["name"],
                 namespace=action.get("namespace"),
-                body={"spec": spec},
+                body=with_uid({"spec": spec}, target.get("uid")),
                 patch_type="merge",
             )
         ]
@@ -46,7 +46,7 @@ class SetAutoscalerBounds(DeploymentAction):
 
     def patch_action(self, proposal):
         action = {k: proposal.get(k) for k in ("action", "namespace", "deployment")}
-        action["autoscaler"] = proposal["autoscaler"]
+        action["autoscaler"] = {**proposal["autoscaler"], "uid": ((proposal.get("snapshot") or {}).get("autoscaler") or {}).get("uid")}
         for bound in ("min", "max"):
             if proposal.get(bound) is not None:
                 action[bound] = artifact_int(proposal[bound])

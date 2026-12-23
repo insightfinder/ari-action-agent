@@ -42,9 +42,9 @@ import asyncio
 import threading
 import time
 from collections import OrderedDict
+from weakref import WeakValueDictionary
 
 from google.protobuf import json_format
-from google.protobuf.struct_pb2 import Value
 from temporalio.client import WorkflowExecutionStatus
 from temporalio.service import RPCError, RPCStatusCode
 
@@ -64,6 +64,7 @@ from common.a2a_server.confirmations import (
     consumed_marker,
     last_confirmed_action_id,
 )
+from common.a2a_server.publishing import Publishing
 from common.a2a_server.switch import WritesSwitch
 from common.a2a_server.task_store import TERMINAL_STATES, UNFINISHED_STATES, FileTaskStore
 from common.agent_meta import get_agent_meta
@@ -78,6 +79,10 @@ _MARKER_WAIT_SECONDS = 0.02
 # How old the latest single-use record must be before a repeat confirmation checks whether its run was ever
 # started (see `_confirmed_run_lost`): far longer than the API takes from the record to starting the workflow.
 _LOST_RUN_AFTER_SECONDS = 60
+# How long a published result may take to reach the task store before it is waited for no longer (see
+# `_until_stored`): 500 x 10 ms.
+_STORED_WAIT_STEPS = 500
+_STORED_WAIT_SECONDS = 0.01
 
 _TERMINAL_STATE_BY_STATUS = {
     "completed": TaskState.TASK_STATE_COMPLETED,
@@ -172,9 +177,9 @@ def _extract_history(context: RequestContext) -> list[dict]:
 
 
 def _dict_to_part(data: dict) -> Part:
-    value = Value()
-    json_format.ParseDict(data, value)
-    return Part(data=value)
+    part = Part()
+    json_format.ParseDict(data, part.data)  # into the part itself: a large result is not built twice
+    return part
 
 
 def _find_pending_action(task: Task | None, action_id: str) -> dict | None:
@@ -206,9 +211,8 @@ async def _publish_result(updater: TaskUpdater, result: dict) -> None:
     # as documented (docs/DEVELOPER_GUIDE.md) and a different agent kind
     # publishes whatever it declared, with zero agent-specific code here.
     for name in get_agent_meta().artifacts:
-        value = result.get(name)
-        if value:
-            await updater.add_artifact([_dict_to_part(value)], name=name)
+        if result.get(name):
+            await updater.add_artifact([_dict_to_part(result[name])], name=name)
 
     final_message = updater.new_agent_message([Part(text=result["message"])])
     state = _TERMINAL_STATE_BY_STATUS.get(result["status"], TaskState.TASK_STATE_COMPLETED)
@@ -278,6 +282,7 @@ class AriAgentExecutor(AgentExecutor):
         writes: WritesSwitch | None = None,
         audit: AuditLog | None = None,
         task_store: TaskStore | None = None,
+        publishing: Publishing | None = None,
     ) -> None:
         # Confirmations accepted by this process, for two racing inside it before either is in the task store.
         self._confirmed: OrderedDict[tuple[str, str], None] = OrderedDict()
@@ -285,6 +290,33 @@ class AriAgentExecutor(AgentExecutor):
         self._writes = writes or WritesSwitch()
         self._audit = audit or AuditLog(False)
         self._task_store = task_store
+        self.publishing = publishing or Publishing()
+        # One lock per task, for as long as someone holds or waits for it (see `run_lock`).
+        self._run_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+    def run_lock(self, task_id: str) -> asyncio.Lock:
+        """Held while the task's workflow is being started and while the task is being cancelled. Without it a cancel
+        could look for the run just before Temporal has it, find nothing to stop, and end the task as cancelled while
+        the run goes on."""
+        return self._run_locks.setdefault(task_id, asyncio.Lock())
+
+    async def _publish(self, updater: TaskUpdater, context: RequestContext, result: dict) -> None:
+        """Publishes a run's result, in its turn, which lasts until the task store has it."""
+        async with self.publishing.turn(result):
+            await _publish_result(updater, result)
+            await self._until_stored(context)
+
+    async def _until_stored(self, context: RequestContext) -> None:
+        """Waits until the stored task shows that its run ended: the SDK applies the events some time after they are
+        enqueued."""
+        store = self._task_store
+        if not isinstance(store, FileTaskStore):
+            return
+        for _ in range(_STORED_WAIT_STEPS):
+            state = store.state(context.task_id, context.call_context)
+            if state is not None and state not in UNFINISHED_STATES:
+                return
+            await asyncio.sleep(_STORED_WAIT_SECONDS)
 
     def _claim(self, task_id: str, action_id: str) -> bool:
         """Whether this is the first confirmation of `action_id` on `task_id` this process accepted."""
@@ -500,23 +532,38 @@ class AriAgentExecutor(AgentExecutor):
 
         try:
             client = await get_temporal_client()
-            handle = await client.start_workflow(
-                AriAgentWorkflow.run,
-                workflow_input,
-                id=context.task_id,
-                task_queue=settings.task_queue_for(config),
-            )
-            result = await handle.result()
+            async with self.run_lock(context.task_id):
+                handle = await client.start_workflow(
+                    AriAgentWorkflow.run,
+                    workflow_input,
+                    id=context.task_id,
+                    task_queue=settings.task_queue_for(config),
+                )
         except Exception as exc:
-            _record_task_error(target, config, exc)
-            await updater.failed(message=updater.new_agent_message([Part(text=f"Internal error: {exc}")]))
+            await self._fail(updater, context, target, config, exc)
             return
+        # Nothing is awaited between giving up the lock and this, so a cancel that waited for the lock finds the run followed.
+        with self.publishing.following(context.task_id):
+            try:
+                result = await handle.result()
+            except Exception as exc:
+                await self._fail(updater, context, target, config, exc)
+                return
+            # Every step's result once more, for whoever reads the run in Temporal. Nothing of it is published, and a
+            # large one would otherwise stay in memory until this result's turn comes.
+            result.pop("data", None)
+            await self._publish(updater, context, result)
 
-        await _publish_result(updater, result)
+    async def _fail(self, updater: TaskUpdater, context: RequestContext, target, config: dict, error: Exception) -> None:
+        """Ends the task of a run that could not be started or ended without a result."""
+        _record_task_error(target, config, error)
+        await updater.failed(message=updater.new_agent_message([Part(text=f"Internal error: {error}")]))
+        await self._until_stored(context)
 
-    async def stop_run(self, context: RequestContext) -> None:
-        """Cancels the task's Temporal workflow, whichever process started it. A workflow that has finished (a task
-        paused on a proposal) is no error, nor is one Temporal no longer knows: there is nothing to stop."""
+    async def stop_run(self, context: RequestContext) -> bool:
+        """Cancels the task's Temporal workflow, whichever process started it, and returns whether there was one to
+        stop. Called with `run_lock` held. A workflow that has finished (a task paused on a proposal) is no error, nor is
+        one Temporal no longer knows."""
         self._audit_task(context, "tasks/cancel", "accepted")
         client = await get_temporal_client()
         try:
@@ -524,6 +571,8 @@ class AriAgentExecutor(AgentExecutor):
         except RPCError as exc:
             if exc.status != RPCStatusCode.NOT_FOUND:
                 raise
+            return False
+        return True
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
         # Called only for a task this process is following; its workflow is already stopped (request_handler.py).

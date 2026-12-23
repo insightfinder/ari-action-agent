@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from a2a.server.tasks import InMemoryTaskStore  # noqa: E402
 from a2a.types import Artifact, ListTasksRequest, Message, Task, TaskState  # noqa: E402
 
+from common.a2a_server import task_store as task_store_module  # noqa: E402
 from common.a2a_server.task_store import FileTaskStore, build_task_store  # noqa: E402
 
 
@@ -181,6 +182,37 @@ async def test_a_task_that_has_ended_keeps_its_state_whoever_writes_next(tmp_pat
         await store.save(_finished("t-1", 3, TaskState.Value(f"TASK_STATE_{late}")), ctx)
 
     assert (await store.get("t-1", ctx)).status.state == state
+
+
+@pytest.mark.asyncio
+async def test_saving_a_task_does_not_read_the_stored_one_and_still_sees_what_another_store_wrote(tmp_path, monkeypatch):
+    """A result can be megabytes, and a running task is saved several times."""
+    ctx, reads = _Ctx(), []
+    store, other = FileTaskStore(str(tmp_path)), FileTaskStore(str(tmp_path))
+    read = FileTaskStore._read
+    monkeypatch.setattr(FileTaskStore, "_read", lambda self, owner, task_id: reads.append(task_id) or read(self, owner, task_id))
+
+    for i in range(3):
+        await store.save(_finished("t-1", i, TaskState.TASK_STATE_WORKING), ctx)
+    assert store.state("t-1", ctx) == TaskState.TASK_STATE_WORKING and store.state("unknown", ctx) is None
+    assert "t-1" not in reads
+
+    await other.save(_finished("t-1", 4, TaskState.TASK_STATE_CANCELED), ctx)
+    await store.save(_finished("t-1", 5), ctx)
+
+    assert store.state("t-1", ctx) == (await store.get("t-1", ctx)).status.state == TaskState.TASK_STATE_CANCELED
+
+
+@pytest.mark.asyncio
+async def test_the_states_a_store_remembers_stay_bounded(tmp_path, monkeypatch):
+    monkeypatch.setattr(task_store_module, "_REMEMBERED_STATES", 3)
+    ctx = _Ctx()
+    store = FileTaskStore(str(tmp_path))
+    for i in range(6):
+        await store.save(_finished(f"t-{i}", i), ctx)
+
+    assert len(store._states) == 3
+    assert store.state("t-0", ctx) == TaskState.TASK_STATE_COMPLETED  # read from its file
 
 
 @pytest.mark.asyncio

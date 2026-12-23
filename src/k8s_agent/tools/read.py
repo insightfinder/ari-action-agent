@@ -45,6 +45,33 @@ async def _retry(fn):
             delay *= 2
 
 
+async def relisted(listing):
+    """What `listing()` (a whole listing) returns. One whose continue token expired on the way (HTTP 410: it took longer than
+    the API server keeps the version it was listing) is read again from its start, once."""
+    try:
+        return await listing()
+    except Exception as exc:  # noqa: BLE001
+        if api_status(exc) != 410:
+            raise
+    return await listing()
+
+
+async def paged(page, start) -> bool:
+    """Reads a list page by page, up to MAX_LISTED objects: `page(token)` reads one, and what `start()` returned, called anew
+    for each reading of the list (`relisted`), takes its objects. Whether there are more than were read."""
+    async def listing() -> bool:
+        take, token, read = start(), None, 0
+        while True:
+            at = token
+            items, token = await _retry(lambda: page(at))
+            read += len(items)
+            await take(items)
+            if not token or read >= MAX_LISTED:
+                return bool(token)
+
+    return await relisted(listing)
+
+
 def _selector(labels: dict | str | None) -> str | None:
     if isinstance(labels, str):
         return labels or None
@@ -58,7 +85,7 @@ MAX_LISTED = 20_000
 
 async def _list_dicts(kind: str, *, namespace=None, labels=None, fields=None) -> list[dict]:
     field_selector = ",".join(f"{k}={v}" for k, v in fields.items()) if fields else None
-    return await _retry(lambda: get_client().list(kind, namespace, _selector(labels), field_selector))
+    return await _retry(lambda: relisted(lambda: get_client().list(kind, namespace, _selector(labels), field_selector)))
 
 
 async def _list_reduced(kind: str, view, *, namespace=None, labels=None, fields=None) -> Listing:
@@ -67,15 +94,18 @@ async def _list_reduced(kind: str, view, *, namespace=None, labels=None, fields=
     field_selector = ",".join(f"{k}={v}" for k, v in fields.items()) if fields else None
     kube = get_client()
     text = PodText(kube) if kind in ("Pod", "Event") else None  # one for the whole answer
-    out, token, read = Listing(), None, 0
-    while True:
-        at = token
-        raws, token = await _retry(lambda: kube.list_page(kind, namespace, _selector(labels), at, field_selector))
-        read += len(raws)
-        out += [v for r in (await text.objects(kind, raws) if text else raws) if (v := view(r)) is not None]
-        if not token or read >= MAX_LISTED:
-            out.incomplete = bool(token)
-            return out
+    out = Listing()
+
+    def start():
+        out.clear()
+
+        async def take(raws) -> None:
+            out.extend(v for r in (await text.objects(kind, raws) if text else raws) if (v := view(r)) is not None)
+
+        return take
+
+    out.incomplete = await paged(lambda token: kube.list_page(kind, namespace, _selector(labels), token, field_selector), start)
+    return out
 
 
 async def _get_dict(kind: str, name, namespace=None) -> dict:
@@ -101,7 +131,7 @@ async def _own_text_scrubbed(kind: str, raws):
 
 async def _list_names(kind: str, namespace=None) -> list[dict]:
     """`{namespace, name}` of every object of a kind, read as metadata only (`Kube.list_metadata`)."""
-    raws = await _retry(lambda: get_client().list_metadata(kind, namespace))
+    raws = await _retry(lambda: relisted(lambda: get_client().list_metadata(kind, namespace)))
     return [{"namespace": r["metadata"].get("namespace"), "name": r["metadata"].get("name")} for r in raws]
 
 

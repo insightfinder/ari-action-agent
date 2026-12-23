@@ -31,6 +31,7 @@ Besides get, list, logs, watch, raw and api-resources, the reads kubectl offers 
 """
 
 import asyncio
+import heapq
 import json
 import re
 import time
@@ -91,8 +92,19 @@ def fit(result: dict, limit: int = MAX_RESULT_CHARS) -> dict:
     for key in ("log", "text"):
         if isinstance(result.get(key), str):
             over = size - limit + 200
-            return {**result, key: carry.shorten(result[key], max(1, len(result[key]) - over)), "truncated": True}
+            shorten = _shorten_end if result.get("part") == "first" else carry.shorten
+            return {**result, key: shorten(result[key], max(1, len(result[key]) - over)), "truncated": True}
     return {"truncated": True, "size": size, "preview": json.dumps(result, default=str)[: limit // 2]}
+
+
+def _shorten_end(text: str, chars: int) -> str:
+    """The first `chars` characters of a text, whole lines, inside its fence when it has one, with a line that says what is left out."""
+    lines = text.split("\n")
+    fenced = len(lines) > 2 and lines[0].startswith("<<<") and lines[-1].startswith("<<<END")
+    body = "\n".join(lines[1:-1] if fenced else lines)
+    kept = body[:chars].rpartition("\n")[0]
+    out = [*([kept] if kept else []), f"[{len(body) - len(kept)} later characters left out: larger than one result can carry]"]
+    return "\n".join([lines[0], *out, lines[-1]] if fenced else out)
 
 
 def fit_together(results: list) -> tuple:
@@ -152,16 +164,17 @@ async def kube_read(request: dict, limit: int = MAX_RESULT_CHARS) -> dict:
             literals, complete = await PodText(kube).values(namespace, name)
             if not complete:
                 return {"log": None, "withheld": (
-                    "the Secrets this pod can read could not all be read, so its log could not be scrubbed of their values and "
-                    "was not read")}
+                    "the Secrets this pod can read could not all be read, or hold more values than one answer is scrubbed of, so its "
+                    "log could not be scrubbed of their values and was not read")}
+            first = _limit(request["headLines"], 1, 10**9) if request.get("headLines") is not None else None
             text = await kube.pod_logs(namespace, name, request.get("container"), bool(request.get("previous")), request.get("tailLines"),
                                    max_bytes=limit, since_seconds=request.get("sinceSeconds"), timestamps=bool(request.get("timestamps")),
-                                   scrub=literals)
+                                   scrub=literals, head_lines=first)
             out = {"log": text}
-            if request.get("headLines") is not None:
-                out["log"] = _first_lines(text, request["headLines"])
+            if first is not None:
+                out.update(log=_first_lines(text, first), part="first")
             if getattr(text, "cut", False):
-                out.update(truncated=True, note="the log is larger than one read returns: this is its newest part")
+                out.update(truncated=True, note=f"the log is larger than one read returns: this is its {'first' if first else 'newest'} part")
             return fit(out, limit)
         needed = "watch" if verb == "watch" else verb
         if needed not in kind.verbs:
@@ -179,10 +192,12 @@ async def kube_read(request: dict, limit: int = MAX_RESULT_CHARS) -> dict:
         if verb == "watch":
             watched = await kube.watch(kind, namespace, name, *selectors, request.get("resourceVersion"), request.get("timeoutSeconds"), request.get("maxEvents"))
             return fit(await PodText(kube).objects(kind, watched), limit)
-        if kind.name == "Event" and kind.group in ("", "events.k8s.io") and request.get("limit") is not None:
-            return fit(await _newest_events(kube, kind, namespace, selectors, request, limit), limit)
-        items = await PodText(kube).objects(kind, await kube.list_clean(
-            kind, namespace, *selectors, max_items=_limit(request.get("limit"), read.MAX_LISTED, read.MAX_LISTED), max_chars=limit))
+        if request.get("limit") is not None:
+            order = request.get("sortBy") if request.get("sortBy") in ("newest", "oldest") else None
+            if order or (kind.name == "Event" and kind.group in ("", "events.k8s.io")):
+                return fit(await _first_by_time(kube, kind, namespace, selectors, request, limit, order or "newest"), limit)
+        items = await PodText(kube).objects(kind, await read.relisted(lambda: kube.list_clean(
+            kind, namespace, *selectors, max_items=_limit(request.get("limit"), read.MAX_LISTED, read.MAX_LISTED), max_chars=limit)))
         return fit({"items": list(items), "count": len(items), "incomplete": bool(getattr(items, "incomplete", False))}, limit)
     except (ValueError, KeyError, TypeError) as exc:
         return {"error": str(exc)}
@@ -200,13 +215,45 @@ def _first(result: dict, key: str, request: dict) -> dict:
     return result if count >= len(rows) else {**result, key: rows[:count], "returned": count, "of": len(rows)}
 
 
-async def _newest_events(kube, kind, namespace, selectors: tuple, request: dict, limit: int) -> dict:
-    """The `limit` newest events, newest first: the API lists them by name, so its first ones are not the latest."""
-    items = await kube.list_clean(kind, namespace, *selectors, max_items=read.MAX_LISTED, max_chars=limit)
+async def _first_by_time(kube, kind, namespace, selectors: tuple, request: dict, limit: int, order: str) -> dict:
+    """The `limit` newest (or oldest) objects, those first: the API lists objects by name, so its first ones are not the
+    latest. Every page is read and only the ones to return are kept, no more of them than `limit` characters hold."""
     count = _limit(request.get("limit"), read.MAX_LISTED, read.MAX_LISTED)
-    newest = sorted(items, key=lambda e: str(views.event_time(e) or ""), reverse=True)[:count]
-    shown = await PodText(kube).objects(kind, newest)
-    return {"items": shown, "count": len(shown), "incomplete": len(items) > count or bool(getattr(items, "incomplete", False))}
+    when = views.event_time if kind.name == "Event" else (lambda item: (item.get("metadata") or {}).get("creationTimestamp"))
+    pick = heapq.nlargest if order == "newest" else heapq.nsmallest
+    kept: list = []  # (time, characters, object), in order
+    seen = 0
+    cut: str | None = None  # the time of the first one left out for its size: none that comes after it may take its place
+
+    def start():
+        nonlocal kept, seen, cut
+        kept, seen, cut = [], 0, None
+
+        async def take(items) -> None:
+            nonlocal kept, seen, cut
+            seen += len(items)
+            sized = [(str(when(item) or ""), len(json.dumps(item, default=str)), item) for item in items]
+            if cut is not None:
+                sized = [entry for entry in sized if (entry[0] > cut if order == "newest" else entry[0] < cut)]
+            room, kept = limit, pick(count, [*kept, *sized], key=lambda entry: entry[0])
+            for at, (_, size, _) in enumerate(kept):
+                room -= size
+                if room < 0 and at:
+                    cut = kept[at][0]
+                    kept = kept[:at]
+                    break
+
+        return take
+
+    label_selector, field_selector = selectors
+    incomplete = await read.paged(lambda token: kube.list_page_clean(kind, namespace, label_selector, token, field_selector), start)
+    shown = await PodText(kube).objects(kind, [item for _, _, item in kept])
+    out = {"items": shown, "count": len(shown), "of": seen, "incomplete": incomplete}
+    if incomplete:
+        out["note"] = f"there are more than the {seen} {kind.name} objects one listing reads: some that are not read may be {order.replace('est', 'er')} than these"
+    if len(shown) < min(count, seen):
+        out.update(truncated=True, returned=len(shown))
+    return out
 
 
 def _first_lines(text: str, count) -> str:
@@ -323,7 +370,7 @@ async def _events_of(kube, kind, obj: dict, text: PodText, most=None) -> dict:
     selector = ",".join(filter(None, [f"involvedObject.uid={uid}" if uid and not node else None, f"involvedObject.name={name}", f"involvedObject.kind={kind.name}"]))
     try:
         event_kind = await discovery.resolve(kube, "Event", "v1")
-        items = await kube.list_clean(event_kind, meta.get("namespace") if kind.namespaced else None, None, selector, max_items=read.MAX_LISTED)
+        items = await read.relisted(lambda: kube.list_clean(event_kind, meta.get("namespace") if kind.namespaced else None, None, selector, max_items=read.MAX_LISTED))
         items = await text.objects(event_kind, items)
     except Exception as exc:  # noqa: BLE001
         why = _answerable(exc)
@@ -763,7 +810,7 @@ async def _top(kube, request: dict) -> dict:
         ), "metrics_api": False}
     namespace = None if nodes else (request.get("namespace") or None)
     try:
-        items = await kube.list_clean(kind, namespace, request.get("labelSelector"), request.get("fieldSelector"), max_items=read.MAX_LISTED)
+        items = await read.relisted(lambda: kube.list_clean(kind, namespace, request.get("labelSelector"), request.get("fieldSelector"), max_items=read.MAX_LISTED))
     except Exception as exc:  # noqa: BLE001
         status = api_status(exc)
         if status in (404, 503):
@@ -783,7 +830,8 @@ async def _top(kube, request: dict) -> dict:
             rows += [{"namespace": meta.get("namespace"), "pod": meta.get("name"), "container": n, "cpu_m": c, "memory_bytes": m} for n, c, m in parts]
         else:
             rows.append({"namespace": meta.get("namespace"), "name": meta.get("name"), "cpu_m": sum(p[1] for p in parts), "memory_bytes": sum(p[2] for p in parts)})
-    sort = str(request.get("sortBy") or "").lower()
+    # The first rows of an unsorted list are not the top ones.
+    sort = str(request.get("sortBy") or ("cpu" if request.get("limit") is not None else "")).lower()
     if sort and sort not in ("cpu", "memory"):
         raise ValueError("sortBy is cpu or memory")
     if nodes:

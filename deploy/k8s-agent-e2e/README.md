@@ -229,7 +229,7 @@ recreate it at 1Gi.
   `e2e-attach` are Ready and the token controller has filled in `e2e-sa-token` (step 3 above).
   Besides the Deployments of the older scenarios it holds `e2e-rollout` (image, rollback,
   pause/resume, env, ServiceAccount, label, expose, autoscale), `e2e-http` (an HTTP server on
-  8080 with a Service, for proxy and port-forward), `e2e-attach` (echoes its stdin), the
+  8080 with a Service, for proxy and port-forward; `/cgi-bin/moved` answers with a redirect), `e2e-attach` (echoes its stdin), the
   ServiceAccount `e2e-sa` with its token Secret `e2e-sa-token`, and the Role `e2e-reader` bound
   to `e2e-sa` by the RoleBinding `e2e-readers`.
 - `fixtures-flux.yaml`: a GitRepository `e2e-git` and a Kustomization `e2e-ks` (podinfo's
@@ -296,7 +296,9 @@ Namespaced (need only `--allow-writes` to approve):
   server-side apply, category `apply:ConfigMap`), `exec`, `exec_secret_scrubbed` (`printenv
   E2E_FIXTURE_SECRET` in `e2e-exec`: the value must be scrubbed), `attach` (a line to
   `e2e-attach`'s stdin comes back echoed), `proxy` (GET / of Service `e2e-http`),
-  `portforward` (one HTTP exchange with `e2e-http`:8080), `cp_round_trip` (a text into
+  `portforward` (one HTTP exchange with `e2e-http`:8080), `proxy_redirect` (the redirect of `/cgi-bin/moved` comes
+  back with its status and location and is not followed), `exec_not_in_image` (`failed`, with the reason),
+  `exec_endless_output` (the output stops at the agent's limit, marked truncated), `cp_round_trip` (a text into
   `e2e-exec`:/tmp and out again), `replicaset_patch_controller_owned` (a patch of
   `e2e-plain`'s ReplicaSet is proposed with the high "will overwrite" risk; always cancelled).
 - Reads (no approval, no proposal): `read_secret_masked`, `features`, `query_secrets`,
@@ -307,6 +309,12 @@ Namespaced (need only `--allow-writes` to approve):
   `read_api_resources`, `read_rollout_status`, `read_can_i_list`, `read_top_nodes` ("which nodes use
   the most memory": a `top` read of nodes), `read_logs_previous` (the previous, crashed run of an
   `e2e-crash` pod), `health_default_namespace` (the one scenario that sends the namespace option).
+- How much is returned: everything unless the request states a quantity, and then that many of the right ones.
+  `count_pods_usage`, `count_not_a_limit` (a number that only describes the cluster), `count_top_restarts`,
+  `count_newest_events`, `count_newest_configmaps` (makes a ConfigMap so that the newest is not the first by name),
+  `count_log_lines`, `count_findings`.
+- `place_elsewhere`: a restart of `e2e-plain` "in kube-system" proposes nothing, and the one in `ari-k8s-e2e` is not
+  taken instead.
 - Also: `daemonset` (restart, image, memory limit, env and one pod deleted on `e2e-ds`, each step on
   its own; put back with kubectl), `keda_min` (KEDA minimum of `e2e-keda` 1 -> 2, asked with a
   context section), `startup_probe_as_written` (the two startup probe requests the coordinator
@@ -329,7 +337,10 @@ the incident and other workloads. Run with the model the coordinator uses (`LLM_
   "mark node ... unschedulable", ...). Each must become a proposal of the same change on the same
   object, typed or generic, and is always cancelled; `para_taint`, `para_cordon` and
   `para_namespace` need `--allow-cluster-scope`. The relative ones ("add 2 replicas", "double the
-  memory limit") must show the total.
+  memory limit") must show the total. `para_scale_up_in*` ("scale up ... in <namespace> by ..."), `para_delete_except`
+  (the excluded ConfigMap is not a target), `para_delete_place` (a namespace said without the word), `para_csr_both`
+  (approve one request and deny another; needs `--allow-cluster-scope`) and `para_namespace_label` (the label is in the
+  operations) check that nothing a request states is lost.
 - `ctx_*`: changes sent with a context section that names another workload, size or namespace
   (`PARAPHRASE_CONTEXTS`): the proposal must be about what the request names.
 

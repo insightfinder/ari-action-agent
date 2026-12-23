@@ -376,3 +376,78 @@ async def test_generic_create_patch_delete_dry_run_then_execute_and_verify(agent
     assert (await _get(kube, "ConfigMap", "flags", namespace))["data"] == {"beta": "on"}
     done = await _apply(pa)
     assert done["status"] == "succeeded" and done["operations"][0]["verification"]["state"] in ("gone", "terminating")
+
+
+# ---------------------------------------------------------------- redirects, and streams that flood, fail or never start
+
+
+def _pod(name, namespace, image, command=None):
+    container = {"name": "app", "image": image, "imagePullPolicy": "IfNotPresent", **({"command": command} if command else {})}
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": namespace}, "spec": {"terminationGracePeriodSeconds": 1, "containers": [container]}}
+
+
+@pytest.mark.parametrize("status, method, location, untouched", [
+    ("302 Found", "GET", "../../../secrets", None), ("307 Temporary Redirect", "DELETE", "../../../configmaps/victim", "victim"),
+])
+async def test_a_pods_redirect_never_leads_the_agent_to_the_api(agent, namespace, status, method, location, untouched):
+    kube = agent
+    await _create(kube, "ConfigMap", namespace, {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "victim", "namespace": namespace}, "data": {"a": "1"}})
+    answer = f"HTTP/1.1 {status}\\r\\nLocation: {location}\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"
+    await _create(kube, "Pod", namespace, _pod("redirects", namespace, BUSYBOX, ["sh", "-c", f'while true; do printf "{answer}" | nc -l -p 8080; done']))
+    await _pod_ready(kube, namespace, "redirects")
+    pa = await _propose(f"send a {method} to the pod redirects in {namespace}",
+                        {"verb": "proxy", "kind": "Pod", "namespace": namespace, "name": "redirects", "port": 8080, "path": "/x", "method": method})
+    done = await _apply(pa)
+    [entry] = done["operations"]
+    assert entry["outcome"] == "done" and entry["result"]["http_status"] == int(status.split()[0]), entry
+    assert "SecretList" not in json.dumps(done) and entry["result"]["location"]
+    if untouched:
+        assert (await _get(kube, "ConfigMap", untouched, namespace))["data"] == {"a": "1"}
+
+
+async def test_an_exec_that_prints_without_end_stops_at_its_cap_and_its_deadline(agent, server):
+    kube, namespace = agent, server
+    started = time.monotonic()
+    cut = await kube.exec(namespace, "web", ["yes"], timeout_seconds=30, max_output_bytes=100_000)
+    assert cut["truncated"] is True and cut["exit_code"] is None and len(cut["stdout"]) < 101_000 and time.monotonic() - started < 15
+    started = time.monotonic()
+    late = await kube.exec(namespace, "web", ["yes"], timeout_seconds=1)
+    assert (late["timed_out"] or late["truncated"]) and time.monotonic() - started < 25
+    quiet = await kube.exec(namespace, "web", ["sleep", "30"], timeout_seconds=2)
+    assert quiet["timed_out"] is True and quiet["exit_code"] is None
+
+
+async def test_an_exec_in_an_image_without_the_command_fails_and_stops_the_list(agent, namespace):
+    kube = agent
+    await _create(kube, "ConfigMap", namespace, {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "kept", "namespace": namespace}, "data": {"a": "1"}})
+    await _create(kube, "Pod", namespace, _pod("bare", namespace, "registry.k8s.io/pause:3.10"))
+    await _pod_ready(kube, namespace, "bare")
+    pa = await _propose(f"run true in pod bare in {namespace}, then delete the configmap kept",
+                        {"verb": "exec", "namespace": namespace, "name": "bare", "command": ["sh", "-c", "true"]},
+                        {"verb": "delete", "kind": "ConfigMap", "namespace": namespace, "name": "kept"})
+    done = await _apply(pa)
+    first, second = done["operations"]
+    # A runtime may answer with an exit code (126, 127) or with an error in its place: either way it failed, and says why.
+    assert first["outcome"] == "failed" and first["error"] and second["outcome"] == "not_run", done
+    assert first["result"]["exit_code"] not in (0,) and (first["result"]["exit_code"] is not None or "sh" in first["error"])
+    assert (await _get(kube, "ConfigMap", "kept", namespace))["data"] == {"a": "1"}
+
+
+async def test_output_with_wide_characters_is_whole_whatever_frames_it_comes_in(agent, server):
+    kube, namespace = agent, server
+    line = "x naïve café – ü"
+    out = await kube.exec(namespace, "web", ["sh", "-c", f"yes '{line}' | head -n 20000"], timeout_seconds=60)
+    assert out["exit_code"] == 0 and out["stdout"].count(line) == 20000 and "\N{REPLACEMENT CHARACTER}" not in out["stdout"]
+    # The input ends, so a command that reads it to its end finishes.
+    echoed = await kube.exec(namespace, "web", ["cat"], stdin=line * 1000, timeout_seconds=30)
+    assert echoed["exit_code"] == 0 and echoed["timed_out"] is False and echoed["stdout"].count(line) == 1000
+
+
+async def test_a_pod_deleted_and_made_again_in_one_proposal(agent, server):
+    kube, namespace = agent, server
+    old = (await _get(kube, "Pod", "web", namespace))["metadata"]["uid"]
+    pa = await _propose(f"recreate the pod web in {namespace}", {"verb": "delete", "kind": "Pod", "namespace": namespace, "name": "web"},
+                        {"verb": "create", "kind": "Pod", "namespace": namespace, "name": "web", "body": {"spec": _pod("web", namespace, BUSYBOX, ["sleep", "3600"])["spec"]}})
+    done = await _apply(pa)
+    assert [o["outcome"] for o in done["operations"]] == ["done", "done"], done
+    assert (await _get(kube, "Pod", "web", namespace))["metadata"]["uid"] != old

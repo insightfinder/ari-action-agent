@@ -2,7 +2,7 @@
 an operation the model wrote, generic proposals and their approval, and the full-object reads.
 
 The cluster is `k8s_fixtures.FakeClient`, whose generic verbs answer through the real `client.clean`; the real
-client's request path (content types, delete options in the body, exec over a mocked stream) is in
+client's request path (content types, delete options in the body, exec over a loopback connection) is in
 test_k8s_client.py.
 """
 
@@ -1242,6 +1242,7 @@ async def test_reads_larger_than_one_result_are_cut_as_little_as_needed_and_say_
 @pytest.mark.parametrize("number, request_, stated", [
     (10, "the last 10 events", True), (10, "the last ten events", True), (1000, "1,000 lines", True), (100, "a hundred lines", True),
     (300, "three hundred lines", True), (12, "a dozen pods", True), (10.0, "10 pods", True), (1, "show the latest event", True), (1, "just one pod", True),
+    (25, "twenty-five pods", True), (25, "twenty five pods", True), (120, "a hundred and twenty lines", True), (24, "two dozen pods", True), (5, "twenty-five pods", False),
     (50, "show the events", False), (5, "the last 50 events", False), (1, "show the latest events", False), (True, "1 pod", False), (200, "port 100,200", True),
 ])
 def test_a_count_is_stated_in_digits_or_words(number, request_, stated):
@@ -1254,9 +1255,67 @@ def test_a_count_is_stated_in_digits_or_words(number, request_, stated):
     ("list 3 certificates", "certificates.cert-manager.io", 3), ("show all configmaps", "configmaps", None), ("are 3 pods down in shop?", "Pod", None),
     ("list pods with more than 3 restarts", "Pod", None), ("show the last 10 minutes of events", "events", None), ("why are 2 of 3 pods down", "Pod", None),
     ("list pods on 3 nodes", "Pod", None), ("show 2 pods and then list 5 pods", "Pod", None), ("show pods with 2 containers", "Pod", None),
+    # Short names, on either side.
+    ("show 3 pvcs", "PersistentVolumeClaim", 3), ("list 3 hpas", "HorizontalPodAutoscaler", 3), ("the yaml of 3 configmaps", "cm", 3), ("get 3 deployments", "deploy", 3),
+    ("show 2 ingresses", "ing", 2), ("the last 3 hr of helmreleases", "HelmRelease", None), ("show 3 pods so I can pick one", "ScaledObject", None),
+    # A number that says how many there are.
+    ("Only 2 pods are running in shop. List all pods in shop.", "Pod", None), ("There are only 2 nodes ready, show all nodes", "Node", None),
+    ("the last 2 jobs failed, list all jobs in shop", "Job", None), ("we get 3 pods crashing in shop, list all the pods", "Pod", None),
+    ("only 2 pods run in shop; list every pod in shop", "Pod", None), ("why did only 3 lines appear in the log? show the whole log", "lines", None),
+    ("the last 100 lines were cut before, show everything", "lines", None), ("show all 3 pods", "Pod", None), ("list all of the 3 pods", "Pod", None),
+    ("the logs show 5 events, what are they", "events", None), ("only 2 out of 3 pods came up", "Pod", None),
+    # The same with words between the thing counted and the verb.
+    ("Only 2 pods of web are running. List all pods in namespace shop.", "Pod", None), ("Only 2 pods in namespace shop are running. List all pods in shop.", "Pod", None),
+    ("Just 2 pods of the web deployment are ready, list all pods", "Pod", None), ("only 2 pods of web in shop restarted. List every pod in shop.", "Pod", None),
+    ("only 2 pods of web that are running", "Pod", 2), ("list only 2 pods of web", "Pod", 2), ("only the last 5 events of pod p are needed", "events", 5),
+    ("show the last 3 jobs in shop which have failed", "Job", 3), ("show pods; only 2 pods of web are enough", "Pod", 2),
+    # And one that says how many to return, beside words like those.
+    ("show the 5 newest pods", "Pod", 5), ("the 2 oldest jobs in shop", "Job", 2), ("describe pod p; its last 5 events are enough", "events", 5),
+    ("show the last 20 lines the pod printed", "lines", 20), ("show the last 20 lines the pod printed", "Pod", None),
+    ("list only 3 failed jobs", "Job", 3), ("show 3 pods running in shop", "Pod", 3), ("the last 5 events of all pods in shop", "events", 5),
+    ("top 5 pods by cpu, and list all deployments", "Pod", 5), ("can I get 3 pods from shop", "Pod", 3), ("Yesterday 4 jobs ran. Show the last 2 jobs", "Job", 2),
+    ("show everything about pod p with the last 20 lines of its log", "lines", 20), ("list 3 pods and say whether they are healthy", "Pod", 3),
+    # Everything is what the request does not want, or is something else.
+    ("the last 20 lines of the logs of pod p, don't give me the entire log", "lines", 20), ("the last 20 log lines of p. I do not need the whole log.", "lines", 20),
+    ("the 2 newest pods in shop; don't list every pod", "Pod", 2), ("The last 10 events. No need to show everything.", "events", 10),
+    ("last 5 jobs, without listing all jobs", "Job", 5), ("only 5 pods, it takes too long to list all pods", "Pod", 5), ("the last 50 lines, show everything that failed", "lines", 50),
+    ("last 50 lines of the logs and list all lines with an error", "lines", 50), ("latest 5 jobs failed", "Job", 5), ("the last 3 jobs look slow, describe them", "Job", 3),
+    ("the last 10 events are what I need", "events", 10), ("the newest 5 pods will do", "Pod", 5), ("why not list 5 pods", "Pod", 5), ("make it show the last 5 events", "events", 5),
 ])
 def test_the_count_a_request_states_for_a_kind(request_, kind, count):
     assert table_filters.stated_count(request_, kind) == count
+
+
+@pytest.mark.parametrize("number, request_, kind, stated", [
+    (5, "list all pods in shop, only the first 5", "Pod", True), (3, "which 3 pods are using the most memory", "Pod", True), (10, "no more than 10 pods", "Pod", True),
+    (2, "list pods in shop, 2 pods will do", "Pod", True), (2, "list pods in shop; 2 pods would be enough", "Pod", True), (2, "list pods, 2 pods suffice", "Pod", True),
+    (2, "list pods in shop, 2 pods are fine", "Pod", True), (9, "list pods, 9 pods are all I need", "Pod", True), (9, "No more than 9 events are needed", "events", True),
+    (5, "I want a table that shows 5 pods", "Pod", True), (2, "2 pods are fine, but list all pods", "Pod", True), (2, "2 pods are down, list all pods", "Pod", False),
+    # How many there ought to be.
+    (2, "List all pods in shop, we expect 2", "Pod", False), (2, "There should be 2 pods in shop. List them.", "Pod", False), (2, "list the pods in shop (expected 2)", "Pod", False),
+    (2, "checkout is supposed to have 2 pods, list them", "Pod", False), (2, "there must be at least 2 pods in shop, list them", "Pod", False), (2, "we need to have 2 pods, list the pods", "Pod", False),
+    (2, "list the pods in shop, 2 pods are expected", "Pod", False), (2, "2 pods should be running in shop, list them", "Pod", False), (2, "web needs 2 pods. List the pods.", "Pod", False),
+    (2, "list the pods, the expected number is 2", "Pod", False), (2, "there are 2 pods in shop, list them", "Pod", False),
+    (2, "the list should have 2 pods", "Pod", True), (2, "list pods, 2 pods should be enough", "Pod", True), (2, "only 2 pods should be listed", "Pod", True), (2, "I need 2 pods", "Pod", True),
+    (2, "I expect trouble in shop, list 2 pods", "Pod", True), (2, "it should be quick: show 2 pods", "Pod", True), (5, "I would like to have the last 5 events", "events", True),
+    (3, "list 3 pods; checkout has 3 pods", "Pod", True), (5, "kubectl logs p --tail=5", "lines", True), (1, "the latest event", "Event", True),
+    (3, "show all 3 pods", "Pod", False), (2, "checkout has 2 pods, list them all", "Pod", False), (10, "events of the last 10 minutes", "Event", False),
+    (2, "Only 2 of the web pods are running. List all pods in shop.", "Pod", False), (2, "2 pods from web/v1.2 aren't up, list all pods", "Pod", False),
+    (3, "which 3 pods in shop are using the most memory", "Pod", True), (2, "2 pods of web in shop are all I need", "Pod", True),
+    (100, "the last 100 lines were cut before, show everything", "lines", False), (5, "show the whole log rather than 5 lines", "lines", False), (7, "list 5 pods", "Pod", False),
+])
+def test_a_number_of_the_model_is_a_limit_only_when_the_request_asks_for_that_many(number, request_, kind, stated):
+    assert table_filters.limit_stated(number, request_, kind) is stated
+
+
+@pytest.mark.parametrize("request_, kind, count, order", [
+    ("the last 3 jobs", "Job", 3, "newest"), ("show the 5 newest pods", "Pod", 5, "newest"), ("the latest deployment in shop", "Deployment", 1, "newest"),
+    ("5 most recent failed jobs", "Job", 5, "newest"), ("the 2 oldest pvcs", "PersistentVolumeClaim", 2, "oldest"), ("the latest 3 configmaps", "cm", 3, "newest"),
+    ("list 3 jobs", "Job", 3, None), ("the first 3 jobs", "Job", 3, None), ("3 jobs of the last 3 hours", "Job", 3, None), ("the last 5 revisions and 3 jobs", "Job", 3, None),
+    ("the last 3 pods that restarted", "Pod", 3, None), ("the last 3 restarted pods", "Pod", 3, None), ("the last 3 jobs that failed", "Job", 3, "newest"),
+])
+def test_the_last_objects_are_the_newest_ones(request_, kind, count, order):
+    assert table_filters.time_order(request_, kind, count) == order
 
 
 @pytest.mark.parametrize("request_, read_, field, count", [
@@ -1285,7 +1344,8 @@ async def test_every_read_is_whole_and_takes_a_stated_number(cluster):
     listing = {"verb": "list", "kind": "Event", "namespace": "shop", "limit": 4}
     _, whole = await _one_read("list the events", listing)
     _, some = await _one_read("the last 4 events in shop", listing)
-    assert whole["count"] == 30 and seen(some["items"]) == [0, 1, 2, 3] and some["incomplete"] is True
+    # All of them were read, so none newer is missing: `of` says how many there are.
+    assert whole["count"] == 30 and seen(some["items"]) == [0, 1, 2, 3] and some["incomplete"] is False and some["of"] == 30
 
     described = {"verb": "describe", "kind": "Pod", "namespace": "shop", "name": "checkout-1", "maxEvents": 3}
     _, whole = await _one_read("describe pod checkout-1", described)
@@ -2032,3 +2092,201 @@ def test_a_partitioned_statefulset_is_settled_without_the_pods_below_the_partiti
 
     obj = {"kind": "StatefulSet", "metadata": {"generation": 2}, "spec": spec, "status": {"observedGeneration": 2, "replicas": 4, "readyReplicas": 4, "updatedReplicas": updated}}
     assert kube_operations._settled(obj)[0] is done
+
+
+# ---------------------------------------------------------------- what is known of an operation whose answer is not a plain one
+
+
+EXEC = {"verb": "exec", "namespace": "shop", "name": "checkout-1", "command": ["sh", "-c", "true"]}
+DROP = {"verb": "delete", "kind": "ConfigMap", "namespace": "shop", "name": "app-config"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", [EXEC, {"verb": "attach", "namespace": "shop", "name": "checkout-1"},
+                                {"verb": "cp", "namespace": "shop", "name": "checkout-1", "direction": "to", "path": "/tmp/x", "content": "hello"}])
+@pytest.mark.parametrize("answer, outcome, words", [
+    ({"exit_code": None, "error": 'exec: "sh": executable file not found in $PATH'}, "failed", 'ended without an exit code: exec: "sh": executable file not found'),
+    ({"exit_code": None}, "unknown", "whether the command ran to its end is not known"),
+])
+async def test_a_command_without_an_exit_code_is_not_done_and_stops_the_list(cluster, op, answer, outcome, words):
+    pa = await _proposed("run it, then delete the configmap", op, DROP)
+    cluster.exec_results.append({"stdout": "", **answer})
+    done = (await _apply(pa))["action_result"]
+    first, second = done["operations"]
+    assert first["outcome"] == outcome and first["sent"] is True and words in first["error"], first
+    assert second["outcome"] == "not_run" and _has(cluster, "ConfigMap", "app-config") and done["status"] == "partially_applied"
+
+
+@pytest.mark.asyncio
+async def test_a_stream_ended_by_its_own_limits_is_still_what_it_was(cluster):
+    pa = await _proposed("watch it", {"verb": "attach", "namespace": "shop", "name": "checkout-1"})
+    cluster.exec_results.append({"stdout": "line\n", "exit_code": None, "timed_out": True})
+    assert (await _apply(pa))["action_result"]["operations"][0]["outcome"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_a_delete_whose_answer_is_lost_is_not_reported_as_nothing_changed(cluster, monkeypatch):
+    """Over a real connection: the server deletes, its answer does not arrive in time, and nothing is sent twice."""
+    import threading
+
+    from k8s_api_server import ApiServer
+
+    release, deleted = threading.Event(), []
+
+    def answer(request):
+        if request["method"] == "DELETE":
+            deleted.append(request["path"])
+            if len(deleted) == 1:
+                release.wait(20)
+            return 404, {}, {"kind": "Status", "message": 'configmaps "app-config" not found'}
+        return 200, {}, {}
+
+    pa = await _proposed("delete the configmap app-config", DROP)
+    monkeypatch.setattr(client, "_TIMEOUT_SECONDS", 0.3)
+    with ApiServer(answer=answer) as server:
+        monkeypatch.setattr(cluster, "delete_clean", server.kube.delete_clean)
+        done = (await _apply(pa))["action_result"]
+        release.set()
+    assert len(deleted) == 1
+    assert done["operations"][0]["outcome"] == "unknown" and "whether it was applied is not known" in done["verification"]["detail"]
+
+
+@pytest.mark.asyncio
+async def test_a_proxied_redirect_is_shown_as_the_answer(cluster, monkeypatch):
+    from k8s_api_server import ApiServer
+
+    pa = await _proposed("log in", {"verb": "proxy", "kind": "Pod", "namespace": "shop", "name": "checkout-1", "path": "/login", "method": "POST", "body": "user=a&team=b"})
+    with ApiServer(answer=lambda request: (303, {"Location": "/home"}, b"see /home")) as server:
+        monkeypatch.setattr(cluster, "proxy", server.kube.proxy)
+        done = (await _apply(pa))["action_result"]
+    [entry] = done["operations"]
+    assert entry["outcome"] == "done" and entry["result"]["http_status"] == 303 and entry["result"]["location"] == "/home" and "see /home" in entry["result"]["body"]
+    assert [r["body"] for r in server.requests] == [b"user=a&team=b"]
+
+
+# ---------------------------------------------------------------- metadata that moves neither uid nor generation
+
+
+def _finalizers(cluster, *names):
+    _obj(cluster, "Deployment", "checkout")["metadata"]["finalizers"] = list(names)
+
+
+CHECKOUT = {"kind": "Deployment", "apiVersion": "apps/v1", "namespace": "shop", "name": "checkout"}
+
+
+def _replacement(cluster):
+    spec = json.loads(json.dumps(_obj(cluster, "Deployment", "checkout")["spec"]))
+    for container in spec["template"]["spec"]["containers"]:
+        container.pop("env", None), container.pop("args", None)
+    return {**CHECKOUT, "verb": "update", "body": {"metadata": {"name": "checkout", "namespace": "shop"}, "spec": {**spec, "replicas": 4}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make, words", [
+    (lambda c: {**CHECKOUT, "verb": "patch", "patch_type": "json", "body": [{"op": "remove", "path": "/metadata/finalizers/0"}]}, "finalizers"),
+    (lambda c: {**CHECKOUT, "verb": "patch", "patch_type": "json", "body": [{"op": "replace", "path": "/metadata/finalizers", "value": ["example.com/b"]}]}, "finalizers"),
+    (lambda c: {**CHECKOUT, "verb": "patch", "patch_type": "merge", "body": {"metadata": {"finalizers": ["example.com/b"]}}}, "finalizers"),
+    (_replacement, "labels, annotations, ownerReferences"),
+])
+async def test_a_write_that_replaces_metadata_is_refused_when_it_changed(cluster, make, words):
+    _finalizers(cluster, "example.com/a", "example.com/b")
+    pa = await _proposed("change deployment checkout", make(cluster))
+    _finalizers(cluster, "example.com/b", "example.com/a")
+    with pytest.raises(StepRefused, match=f"the {words}.* of Deployment shop/checkout changed.*Nothing was changed"):
+        await _apply(pa)
+    assert _obj(cluster, "Deployment", "checkout")["metadata"]["finalizers"] == ["example.com/b", "example.com/a"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", [
+    {**CHECKOUT, "verb": "patch", "patch_type": "merge", "body": {"spec": {"replicas": 4}}},
+    {**CHECKOUT, "verb": "patch", "patch_type": "merge", "body": {"metadata": {"labels": {"team": "x"}}}},
+    {**CHECKOUT, "verb": "patch", "patch_type": "json", "body": [{"op": "add", "path": "/metadata/annotations/note", "value": "x"}]},
+    {**CHECKOUT, "verb": "patch", "patch_type": "json", "body": [{"op": "remove", "path": "/metadata/finalizers/0"}]},
+])
+async def test_an_annotation_a_controller_moves_does_not_refuse_another_change(cluster, op):
+    _finalizers(cluster, "example.com/a")
+    _obj(cluster, "Deployment", "checkout")["metadata"].setdefault("annotations", {})["controller.example/seen"] = "1"
+    pa = await _proposed("change deployment checkout", op)
+    _obj(cluster, "Deployment", "checkout")["metadata"]["annotations"]["controller.example/seen"] = "2"
+    assert (await _apply(pa))["action_result"]["operations"][0]["outcome"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_status_and_managed_fields_do_not_refuse_an_update(cluster):
+    pa = await _proposed("replace deployment checkout", _replacement(cluster))
+    live = _obj(cluster, "Deployment", "checkout")
+    live["status"] = {**(live.get("status") or {}), "observedGeneration": 99}
+    live["metadata"].update(managedFields=[{"manager": "kube-controller-manager"}], resourceVersion="999999")
+    assert (await _apply(pa))["action_result"]["operations"][0]["outcome"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_a_status_item_named_by_position_must_still_be_the_one(cluster):
+    pod = _obj(cluster, "Pod", "checkout-1")
+    pod["status"]["conditions"] = [{"type": "example.com/gate", "status": "False", "lastProbeTime": "1"}, {"type": "Ready", "status": "True"}]
+    op = await _normalized(cluster, {"verb": "patch", "patch_type": "json", "kind": "Pod", "namespace": "shop", "name": "checkout-1",
+                                     "body": [{"op": "replace", "path": "/status/conditions/0/status", "value": "True"}]})
+    before = {"targets": [{"index": 0, **(await operations.observe(cluster, op))[0]}]}
+
+    async def drift():
+        return kube_operations._drift([op], before, [{"index": 0, **(await operations.observe(cluster, op))[0]}])
+
+    pod["status"]["conditions"][0].update(lastProbeTime="2", status="Unknown")
+    assert await drift() == []
+    pod["status"]["conditions"].reverse()
+    [found] = await drift()
+    assert "names by position are not the ones it named" in found
+
+
+# ---------------------------------------------------------------- deletecollection and a name, and the same object made again
+
+
+@pytest.mark.asyncio
+async def test_a_delete_of_many_takes_no_name(cluster):
+    named = {"verb": "deletecollection", "kind": "Pod", "namespace": "shop", "name": "checkout-1"}
+    with pytest.raises(operations.OperationRejected, match="takes no name.*delete verb"):
+        await _normalized(cluster, named)
+    # "*" names no object: every one is meant.
+    assert "name" not in await _normalized(cluster, {**named, "name": "*"})
+    assert (await _normalized(cluster, {**named, "verb": "delete"}))["name"] == "checkout-1"
+
+
+NEW_POD = {"verb": "create", "kind": "Pod", "namespace": "shop", "name": "checkout-1", "body": {"spec": {"containers": [{"name": "app", "image": "nginx:1"}]}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [{"verb": "delete", "kind": "Pod", "namespace": "shop", "name": "checkout-1"},
+                                   {"verb": "deletecollection", "kind": "Pod", "namespace": "shop", "options": {"labelSelector": "only=this"}}])
+async def test_an_object_deleted_and_made_again_waits_until_the_old_one_is_gone(cluster, monkeypatch, first):
+    monkeypatch.setattr(write, "_GONE_POLL_SECONDS", 0.01)
+    _obj(cluster, "Pod", "checkout-1")["metadata"].setdefault("labels", {})["only"] = "this"
+    old = _obj(cluster, "Pod", "checkout-1")["metadata"]["uid"]
+    cluster.held.add(("Pod", "checkout-1"))
+    pa = await _proposed("recreate pod checkout-1", first, NEW_POD)
+    looks, get = [], cluster.get_clean
+
+    async def ends_after_three_looks(kind, name, namespace=None, subresource=None):
+        pod = next((p for p in cluster.objects["Pod"] if p["metadata"]["name"] == "checkout-1"), None)
+        if name == "checkout-1" and pod and pod["metadata"].get("deletionTimestamp"):
+            looks.append(name)
+            if len(looks) == 3:
+                cluster.objects["Pod"].remove(pod)
+        return await get(kind, name, namespace, subresource)
+
+    monkeypatch.setattr(cluster, "get_clean", ends_after_three_looks)
+    done = (await _apply(pa))["action_result"]
+    assert [o["outcome"] for o in done["operations"]] == ["done", "done"], done["operations"]
+    assert len(looks) == 3 and _obj(cluster, "Pod", "checkout-1")["metadata"]["uid"] != old
+
+
+@pytest.mark.asyncio
+async def test_an_object_that_does_not_go_is_not_made_again(cluster, monkeypatch):
+    monkeypatch.setattr(write, "_GONE_SECONDS", 0)
+    cluster.held.add(("Pod", "checkout-1"))
+    pa = await _proposed("recreate pod checkout-1", {"verb": "delete", "kind": "Pod", "namespace": "shop", "name": "checkout-1"}, NEW_POD)
+    before = len(cluster.creates)
+    done = (await _apply(pa))["action_result"]
+    first, second = done["operations"]
+    assert first["outcome"] == "done" and second["outcome"] == "failed" and second["sent"] is False
+    assert "still there after 0 seconds" in second["error"] and "could not be created again" in second["error"] and len(cluster.creates) == before

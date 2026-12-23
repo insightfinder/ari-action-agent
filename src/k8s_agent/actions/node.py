@@ -451,10 +451,13 @@ class Drain(_NodeAction):
             await run_operation(kube, cordon, dry_run)  # before any eviction; an error here leaves the node as it was
         summary["cordoned"] = True
 
-        pending = sorted(evict, key=lambda p: (_is_own(p), p.get("namespace") or "", p["name"]))
+        evict = sorted(evict, key=lambda p: (p.get("namespace") or "", p["name"]))
+        # The agent's own pod goes once every other one is evicted or given up on: its eviction ends this process.
+        pending, own = [p for p in evict if not _is_own(p)], [p for p in evict if _is_own(p)]
+        given_up = []
         seconds = action.get("eviction_seconds")
         deadline = time.monotonic() + float(EVICTION_SECONDS if seconds is None else seconds)
-        while pending:
+        while pending or own:
             held = []
             for pod in pending:
                 ref = f"{pod['namespace']}/{pod['name']}"
@@ -480,10 +483,15 @@ class Drain(_NodeAction):
                         if status is None or status == 403:
                             summary["unsent"].append(summary["failed"][-1])
             pending = held
-            if not pending or dry_run or time.monotonic() >= deadline:
+            ended = dry_run or time.monotonic() >= deadline
+            if own and (ended or not pending):
+                given_up += pending
+                pending, own = own, []
+                continue
+            if ended or not pending:
                 break
             await asyncio.sleep(min(_EVICTION_RETRY_SECONDS, max(1.0, deadline - time.monotonic())))
-        summary["blocked"] = sorted(f"{p['namespace']}/{p['name']}" for p in pending)
+        summary["blocked"] = sorted(f"{p['namespace']}/{p['name']}" for p in [*given_up, *pending])
         if dry_run and summary["unsent"]:
             # An eviction that could not even be asked for (the request was not built, or the ServiceAccount may not
             # evict: 403) means the drain cannot run: nothing is proposed. Any other answer of the API (a pod under

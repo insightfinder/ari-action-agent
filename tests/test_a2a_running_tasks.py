@@ -6,10 +6,13 @@ from pathlib import Path
 
 import pytest
 import structlog
+from a2a.types import TaskState
 from temporalio.service import RPCError, RPCStatusCode
 
+import common.app_factory as app_factory
 import common.a2a_server.executor as executor_module
 import common.a2a_server.reconciler as reconciler_module
+from common.a2a_server.publishing import _is_large
 from common.a2a_server.task_store import FileTaskStore
 from tests.a2a_security_fakes import (
     KEY_HEADERS,
@@ -32,6 +35,7 @@ COMPLETED = "TASK_STATE_COMPLETED"
 CANCELED = "TASK_STATE_CANCELED"
 FAILED = "TASK_STATE_FAILED"
 APPLIED = {"status": "completed", "message": "applied", "action_result": {"ran": True}}
+LARGE = {**APPLIED, "action_result": {"ran": True, "rows": ["x" * 1000] * 1100}}
 CONFIRM = {"confirm_pending_action": {"id": "pa1"}}
 
 
@@ -293,6 +297,380 @@ def test_a_plain_message_on_a_running_task_leaves_it_running(monkeypatch, tmp_pa
             late = await client.post("/message:send", json=message_body({}, task))
             assert late.status_code == 400 and "is in terminal state: TASK_STATE_COMPLETED" in late.text
             assert temporal.started == []
+
+    asyncio.run(go())
+
+
+# --- a cancel that crosses the start of the confirmed run ------------------------------------------------
+
+
+class _SlowTemporal(FakeTemporal):
+    """The server has a confirmed run some time after its start was sent, and answers later still."""
+
+    def __init__(self, reachable: bool = True):
+        super().__init__()
+        self.sent, self.running, self.reachable = asyncio.Event(), False, reachable
+        self._end = asyncio.Event()
+
+    async def start_workflow(self, _run, workflow_input, id, task_queue):
+        if not workflow_input.get("confirmed_action"):
+            return await super().start_workflow(_run, workflow_input, id=id, task_queue=task_queue)
+        temporal = self
+
+        async def server():
+            await asyncio.sleep(0.05)
+            temporal.running = True
+            temporal.started.append(workflow_input)
+
+        class Handle:
+            async def result(self):
+                await temporal._end.wait()
+                return APPLIED
+
+        self.sent.set()
+        # The request is with the server: a caller that goes away does not take it back.
+        await asyncio.shield(asyncio.create_task(server()))
+        await asyncio.sleep(0.05)
+        return Handle()
+
+    def finish(self):
+        self.running = False
+        self._end.set()
+
+    def get_workflow_handle(self, workflow_id):
+        temporal = self
+
+        class Handle:
+            async def cancel(self):
+                if not temporal.reachable:
+                    raise RPCError("connection refused", RPCStatusCode.UNAVAILABLE, b"")
+                if not temporal.running:
+                    raise RPCError("workflow execution already completed", RPCStatusCode.NOT_FOUND, b"")
+                temporal.running = False
+                temporal.cancelled.append(workflow_id)
+
+        return Handle()
+
+
+async def _confirm_until_sent(client, temporal) -> tuple[dict, asyncio.Task]:
+    task = (await client.post("/message:send", json=message_body({}))).json()["task"]
+    confirming = asyncio.create_task(client.post("/message:send", json=message_body(CONFIRM, task)))
+    await temporal.sent.wait()
+    return task, confirming
+
+
+def test_a_cancel_while_the_confirmed_run_is_being_started_stops_that_run(monkeypatch, tmp_path):
+    async def go():
+        temporal = _SlowTemporal()
+        async with make_async_client(monkeypatch, temporal, TASK_STORE_ROOT=str(tmp_path / "tasks")) as client:
+            task, confirming = await _confirm_until_sent(client, temporal)
+            cancelled = await client.post(f"/tasks/{task['id']}:cancel", json={})
+            await confirming
+            await asyncio.sleep(0.1)
+            assert cancelled.json()["status"]["state"] == CANCELED and await _state(client, task) == CANCELED
+            assert temporal.cancelled == [task["id"]] and not temporal.running
+
+    asyncio.run(go())
+
+
+def test_a_run_that_was_being_started_and_cannot_be_stopped_leaves_the_task_running(monkeypatch, tmp_path):
+    async def go():
+        temporal = _SlowTemporal(reachable=False)
+        async with make_async_client(monkeypatch, temporal, TASK_STORE_ROOT=str(tmp_path / "tasks")) as client:
+            task, confirming = await _confirm_until_sent(client, temporal)
+            assert (await client.post(f"/tasks/{task['id']}:cancel", json={})).status_code == 500
+            assert temporal.running and await _state(client, task) == WORKING
+            # The run is still followed, so what it did is what the task says in the end.
+            temporal.finish()
+            assert (await confirming).json()["task"]["status"]["state"] == COMPLETED
+
+    asyncio.run(go())
+
+
+def test_a_confirmed_run_that_was_about_to_start_does_not_start_once_the_task_is_being_cancelled(monkeypatch, tmp_path):
+    async def go():
+        temporal = _SlowTemporal()
+        asked, answer = asyncio.Event(), asyncio.Event()
+
+        class Handle:
+            async def cancel(self):
+                asked.set()
+                await answer.wait()
+                raise RPCError("workflow execution already completed", RPCStatusCode.NOT_FOUND, b"")
+
+        monkeypatch.setattr(temporal, "get_workflow_handle", lambda workflow_id: Handle())
+        async with make_async_client(monkeypatch, temporal, TASK_STORE_ROOT=str(tmp_path / "tasks")) as client:
+            task = (await client.post("/message:send", json=message_body({}))).json()["task"]
+            cancelling = asyncio.create_task(client.post(f"/tasks/{task['id']}:cancel", json={}))
+            await asked.wait()  # Temporal has looked for a run and found none
+            confirming = asyncio.create_task(client.post("/message:send", json=message_body(CONFIRM, task)))
+            await asyncio.sleep(0.2)
+            answer.set()
+            assert (await cancelling).json()["status"]["state"] == CANCELED
+            await confirming
+            assert temporal.confirmations == [] and not temporal.sent.is_set()
+            assert await _state(client, task) == CANCELED
+
+    asyncio.run(go())
+
+
+# --- what stays in memory --------------------------------------------------------------------------------
+
+
+def _sdk_tasks(monkeypatch) -> dict:
+    """The tasks the SDK holds in memory, by id."""
+    from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
+
+    held: dict = {}
+    made = ActiveTaskRegistry.__init__
+
+    def init(self, *args, **kwargs):
+        made(self, *args, **kwargs)
+        self._active_tasks = held
+
+    monkeypatch.setattr(ActiveTaskRegistry, "__init__", init)
+    return held
+
+
+def test_a_paused_task_leaves_memory_and_is_still_confirmed_exactly_once(monkeypatch, tmp_path):
+    monkeypatch.setattr(app_factory, "_PAUSED_TASK_IN_MEMORY_SECONDS", 0.05)
+    held = _sdk_tasks(monkeypatch)
+
+    async def go():
+        temporal = FakeTemporal([{"status": "needs_approval", "message": "and this?", "pending_action": {**PENDING, "id": "pa2"}}])
+        async with make_async_client(monkeypatch, temporal, TASK_STORE_ROOT=str(tmp_path / "tasks")) as client:
+
+            async def send(data, task=None):
+                return await client.post("/message:send", json=message_body(data, task))
+
+            async def released():
+                for _ in range(200):
+                    if not held:
+                        return
+                    await asyncio.sleep(0.01)
+                raise AssertionError(f"still in memory: {list(held)}")
+
+            task = (await send({})).json()["task"]
+            assert list(held) == [task["id"]]
+            await released()
+            assert await _state(client, task) == PAUSED
+
+            confirmed = (await send(CONFIRM, task)).json()["task"]
+            assert confirmed["status"]["state"] == PAUSED and len(temporal.confirmations) == 1
+            assert temporal.confirmations[0]["confirmed_action"]["id"] == "pa1"
+
+            await released()
+            again = (await send(CONFIRM, task)).json()["task"]
+            assert "already been confirmed once" in status_text(again) and len(temporal.confirmations) == 1
+
+    asyncio.run(go())
+
+
+def test_large_results_are_published_one_at_a_time(monkeypatch, tmp_path):
+    """Each until the task store has it: a large result needs many times its size in memory on the way there."""
+    env = {"TASK_STORE_ROOT": str(tmp_path / "tasks")}
+    built, most = set(), 0
+    publish, save = executor_module._publish_result, FileTaskStore.save
+
+    async def publishing(updater, result):
+        nonlocal most
+        built.add(updater.task_id)
+        most = max(most, len(built))
+        await publish(updater, result)
+
+    async def saving(self, task, context):
+        await save(self, task, context)
+        if task.status.state == TaskState.TASK_STATE_COMPLETED:
+            built.discard(task.id)
+
+    monkeypatch.setattr(executor_module, "_publish_result", publishing)
+    monkeypatch.setattr(FileTaskStore, "save", saving)
+
+    class Finished(FakeTemporal):
+        async def start_workflow(self, _run, workflow_input, id, task_queue):
+            class Handle:
+                async def result(self):
+                    return {**LARGE, "data": {"step": {"ran": True}}}
+
+            return Handle()
+
+    async def go():
+        async with make_async_client(monkeypatch, Finished(), **env) as client:
+            answers = await asyncio.gather(*(client.post("/message:send", json=message_body({})) for _ in range(5)))
+            assert [answer.json()["task"]["status"]["state"] for answer in answers] == [COMPLETED] * 5
+            assert all([a["name"] for a in answer.json()["task"]["artifacts"]] == ["action_result"] for answer in answers)
+
+    asyncio.run(go())
+    assert most == 1 and not built
+
+
+@pytest.mark.parametrize("value,large", [
+    ({}, False), ({"rows": [{"name": "web", "ready": 1}] * 1000}, False), ({"text": "x" * 900_000}, False), ({"text": "x" * 1_000_000}, True),
+    ({"rows": [{"name": "web", "ready": 1}] * 20_000}, True), ({"counts": list(range(60_000))}, True), ({"a": {"b": [["x" * 1_000_000]]}}, True),
+])
+def test_what_counts_as_a_large_result(value, large):
+    assert _is_large({**APPLIED, "action_result": value}) is large
+
+
+# --- a run that has finished, and whose result is not on the task yet ------------------------------------
+
+
+class _FinishedRuns(FakeTemporal):
+    """Every confirmed run is over at once with the next of `results`; Temporal answers a cancel as for a finished run."""
+
+    def __init__(self, *results, delivered: asyncio.Event | None = None):
+        super().__init__()
+        self._next, self._delivered = iter(results), delivered
+
+    async def start_workflow(self, _run, workflow_input, id, task_queue):
+        if not workflow_input.get("confirmed_action"):
+            return await super().start_workflow(_run, workflow_input, id=id, task_queue=task_queue)
+        self.started.append(workflow_input)
+        result, delivered = dict(next(self._next)), self._delivered
+
+        class Handle:
+            async def result(self):
+                if delivered is not None:
+                    await delivered.wait()
+                return result
+
+        return Handle()
+
+    def get_workflow_handle(self, workflow_id):
+        class Handle:
+            async def cancel(self):
+                raise RPCError("workflow execution already completed", RPCStatusCode.NOT_FOUND, b"")
+
+        return Handle()
+
+
+def _hold_publishing(monkeypatch, message: str) -> tuple[asyncio.Event, asyncio.Event]:
+    """Stops the result that says `message` on its way to the task: (it is on its way, let it go on)."""
+    publish, on_its_way, go_on = executor_module._publish_result, asyncio.Event(), asyncio.Event()
+
+    async def publishing(updater, result):
+        if result["message"] == message:
+            on_its_way.set()
+            await asyncio.wait_for(go_on.wait(), 5)
+        await publish(updater, result)
+
+    monkeypatch.setattr(executor_module, "_publish_result", publishing)
+    return on_its_way, go_on
+
+
+async def _propose_and_confirm(client) -> tuple[dict, asyncio.Task]:
+    task = (await client.post("/message:send", json=message_body({}))).json()["task"]
+    return task, asyncio.create_task(client.post("/message:send", json=message_body(CONFIRM, task)))
+
+
+async def _assert_the_cancel_waits(cancelling) -> None:
+    await asyncio.sleep(0.2)
+    assert not cancelling.done()
+
+
+def test_a_cancel_does_not_take_the_result_of_a_finished_run_that_waits_for_another(monkeypatch, tmp_path):
+    async def go():
+        temporal = _FinishedRuns({**LARGE, "message": "first"}, LARGE)
+        on_its_way, go_on = _hold_publishing(monkeypatch, "first")
+        async with make_async_client(monkeypatch, temporal, TASK_STORE_ROOT=str(tmp_path / "tasks")) as client:
+            _, first = await _propose_and_confirm(client)
+            await on_its_way.wait()
+            task, second = await _propose_and_confirm(client)
+            while len(temporal.confirmations) < 2:
+                await asyncio.sleep(0.01)
+            cancelling = asyncio.create_task(client.post(f"/tasks/{task['id']}:cancel", json={}))
+            await _assert_the_cancel_waits(cancelling)
+
+            go_on.set()
+            refused = await cancelling
+
+            assert refused.status_code == 400 and "TASK_NOT_CANCELABLE" in refused.text
+            for answer in (await first, await second):
+                ended = answer.json()["task"]
+                assert ended["status"]["state"] == COMPLETED and ended["artifacts"][-1]["name"] == "action_result"
+            assert await _state(client, task) == COMPLETED
+
+    asyncio.run(go())
+
+
+def test_a_cancel_waits_for_the_result_temporal_is_still_delivering(monkeypatch, tmp_path):
+    async def go():
+        delivered = asyncio.Event()
+        temporal = _FinishedRuns(APPLIED, delivered=delivered)
+        async with make_async_client(monkeypatch, temporal, TASK_STORE_ROOT=str(tmp_path / "tasks")) as client:
+            task, confirming = await _propose_and_confirm(client)
+            while not temporal.confirmations:
+                await asyncio.sleep(0.01)
+            cancelling = asyncio.create_task(client.post(f"/tasks/{task['id']}:cancel", json={}))
+            await _assert_the_cancel_waits(cancelling)
+            delivered.set()
+            assert (await cancelling).status_code == 400
+            assert (await confirming).json()["task"]["status"]["state"] == COMPLETED
+
+    asyncio.run(go())
+
+
+def test_a_proposal_cancelled_on_its_way_to_the_task_is_declined(monkeypatch, tmp_path):
+    async def go():
+        another = {"status": "needs_approval", "message": "and this?", "pending_action": {**PENDING, "id": "pa2"}}
+        on_its_way, go_on = _hold_publishing(monkeypatch, "and this?")
+        async with make_async_client(monkeypatch, _FinishedRuns(another), TASK_STORE_ROOT=str(tmp_path / "tasks")) as client:
+            task, confirming = await _propose_and_confirm(client)
+            await on_its_way.wait()
+            cancelling = asyncio.create_task(client.post(f"/tasks/{task['id']}:cancel", json={}))
+            await _assert_the_cancel_waits(cancelling)
+            go_on.set()
+            assert (await cancelling).json()["status"]["state"] == CANCELED
+            await confirming
+            assert await _state(client, task) == CANCELED
+
+    asyncio.run(go())
+
+
+def test_after_a_restart_a_cancel_does_not_take_the_result_of_a_finished_run_either(monkeypatch, tmp_path):
+    task, env = _lose_the_api_mid_run(monkeypatch, tmp_path)
+
+    async def go():
+        async def already_over():
+            raise RPCError("workflow execution already completed", RPCStatusCode.NOT_FOUND, b"")
+
+        temporal = _RunInProgress(already_over)
+
+        async def client_of_temporal():
+            return temporal
+
+        monkeypatch.setattr(reconciler_module, "get_temporal_client", client_of_temporal)
+        # The API starts as it does in production, so that the cancel and the reconciler share what they share there.
+        async with make_async_client(monkeypatch, temporal, **env) as client:
+            async with client._transport.app.router.lifespan_context(client._transport.app):
+                await asyncio.sleep(0.05)
+                cancelling = asyncio.create_task(client.post(f"/tasks/{task['id']}:cancel", json={}))
+                await _assert_the_cancel_waits(cancelling)
+                temporal.finish()
+                assert (await cancelling).status_code == 400
+                assert await _state(client, task) == COMPLETED
+
+    asyncio.run(go())
+
+
+def test_a_small_result_does_not_wait_for_a_large_one(monkeypatch, tmp_path):
+    async def go():
+        temporal = _FinishedRuns({**LARGE, "message": "large"}, APPLIED)
+        on_its_way, go_on = _hold_publishing(monkeypatch, "large")
+        async with make_async_client(monkeypatch, temporal, TASK_STORE_ROOT=str(tmp_path / "tasks")) as client:
+            _, large = await _propose_and_confirm(client)
+            await on_its_way.wait()
+
+            async def small():
+                _, confirming = await _propose_and_confirm(client)
+                return await confirming
+
+            answering = asyncio.create_task(small())
+            done, _ = await asyncio.wait({answering, large}, return_when=asyncio.FIRST_COMPLETED)
+            go_on.set()
+            assert done == {answering}
+            for answer in (await answering, await large):
+                assert answer.json()["task"]["status"]["state"] == COMPLETED
 
     asyncio.run(go())
 

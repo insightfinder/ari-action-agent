@@ -21,7 +21,7 @@ capabilities:
       workload at all (a namespace to create, RBAC, a ConfigMap) comes back
       with no resolution, which is not a refusal. Read-only. The first step
       before check_health and propose_change. Optional param: `namespace`.
-    tools: [list_workloads, list_nodes, list_pvcs, list_flux_objects, llm_complete]
+    tools: [list_workloads, list_nodes, list_pvcs, list_flux_objects, namespace_names, llm_complete]
     retry:
       max_attempts: 2
       backoff_seconds: 5
@@ -152,6 +152,7 @@ capabilities:
       - dry_run_operations
       - inspect_objects
       - list_objects
+      - namespace_names
     retry:
       max_attempts: 2
       backoff_seconds: 5

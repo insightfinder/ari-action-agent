@@ -337,8 +337,11 @@ once.
 [section 10.2](#102-a-typed-change-proposal-confirmation-result)), and can no longer be confirmed.
 
 Cancelling a task after a confirmation stops the agent's verification only: a change already written stays. This also holds
-after an API restart. A cancelled task stays `TASK_STATE_CANCELED`, whatever its run returns later; when the run ends while
-it is being cancelled, the task keeps that result.
+after an API restart. A cancel that arrives while the confirmed run is being started waits for the start and then stops the
+run. When the run cannot be stopped (the workflow service cannot be reached), the cancel is answered with HTTP 500, the
+task stays `TASK_STATE_WORKING` and its run is still followed: cancel again, or wait for the result. A cancelled task stays `TASK_STATE_CANCELED`, whatever its run returns later. When the run ends
+while it is being cancelled, or has ended and its result is not yet on the task, the cancel waits for that result (seconds,
+for a very large one), the task keeps it, and the cancel is answered with HTTP 400 `TASK_NOT_CANCELABLE`.
 
 ### 2.9 Timeouts: how long to wait
 
@@ -386,7 +389,8 @@ failed before writing; with both attempts a confirmation can take about 1,900 s,
   running it ([section 2.7](#27-proposals-pause-confirm-decline)). After a lost response, `GET /tasks/{id}` shows at once whether
   the confirmation arrived (the task is WORKING or terminal) and, once terminal, its outcome.
 - Paused tasks live in the API's task store. With a persistent store (`TASK_STORE_ROOT`), a paused task survives an API
-  restart, and task files older than 7 days are removed when the API starts. With the in-memory store, a restart
+  restart and can be confirmed however long it has waited, until its file is removed: task files older than 7 days are
+  removed when the API starts. The proposal's own age limit (`options.proposal_max_age_hours`) still applies. With the in-memory store, a restart
   loses every task and a confirmation gets 404 `TASK_NOT_FOUND`.
 - Tasks are not scoped per caller: every API key can list, read, confirm and cancel every task, whichever key created it.
 
@@ -549,7 +553,25 @@ shows up in the other artifacts (`health_report.scope`, `pending_action.target`,
 - Resolves, in this order: a PVC named verbatim in a request to change a disk's size; a Flux object named with its
   kind word next to the name, or with the word "flux"; a Deployment, StatefulSet, DaemonSet or CronJob (also from the
   name of one of its pods or a CronJob's run); a node, when no workload matches; a namespace; the whole cluster.
-- A namespace the request names is the one searched; a workload of that name in another namespace is not used.
+- A namespace the request names is the one used, for a health check and for a change; `options.namespace` never
+  replaces it. It can be said with the word ("in namespace shop", "-n shop", "in the shop namespace"), or without it when
+  the cluster has a namespace of that name. Either way it counts when it is attached to the object ("checkout in shop",
+  "scale checkout to 5 in shop", "in shop, restart checkout", "shop/checkout", "the shop checkout", "delete configmap
+  app-config in shop"). A place where something else is ("it cannot reach the api in staging"), that the request leaves
+  alone ("keep the one in staging") or only compares with ("the same image as in staging") is not where the change is made.
+  When several places are attached to one name, or it is not clear what a namespace the request mentions is to the object,
+  a change is refused and the refusal says how to write it ("checkout in namespace <name>"); a read or a health check
+  goes on. One such unclear namespace is used for a workload when the model, asked on its own, reads the same one. A place that is no namespace of the cluster is ignored, so check the namespace a proposal shows.
+- When the workload is not in the namespace the request names, it is not used, there or elsewhere. A health check answers
+  `unresolved`, says in `gaps` where the workload is and lists it in `candidates`. A change is still written out as operations when it is about something else in that namespace (a Service
+  of that name, an object to create) and they do not reach the workload found elsewhere. Otherwise nothing is proposed:
+  the refusal says where the workload is and lists it in `candidates` ("The request names namespace staging, but
+  Deployment checkout is in namespace shop. Nothing was proposed. Ask again with the kind, namespace and name of the
+  object as it is in the cluster."; the second part is replaced by the generic path's own reason when it has one).
+- A stated kind (Deployment, StatefulSet, DaemonSet, CronJob; "statefulset redis", "sts/redis", "the redis daemonset")
+  picks among workloads of one name. When the only workload of that name is of another kind, a change is handled the same
+  way, and the refusal names the real kind ("The request names a StatefulSet, but shop/checkout is a Deployment. ...");
+  a health check still answers. "app", "service" and "workload" are not read as kinds.
 - Text a coordinator appends under a heading `## Context from previous steps` or `## Current time` is background. The
   models are given it, marked as such, but it never supplies the target, a value or the verb of a change: a workload, a
   size or a word such as "in place" found only there changes nothing, and a namespace found only there does not single out
@@ -557,9 +579,13 @@ shows up in the other artifacts (`health_report.scope`, `pending_action.target`,
   a name that exists in several namespaces uses the one the background names. Everything from the first such heading to
   the end of the message is background, whatever headings follow. A message that starts with such a heading is
   a request as a whole.
-- A namespace written without the word ("restart web in shop") is read as one too. Where a workload has the namespace's
-  name, that workload is meant only when the request names nothing else there ("the memory limit of container app in
-  shop"); "everything in shop" and "the shop cluster" are the namespace, and a workload that does not exist is reported as not found.
+- When a workload is also called like a namespace, say `shop`:
+  - a request that names another workload ("restart web in shop") is about that other workload;
+  - a request that names no other workload ("the memory limit of container app in shop") can be about the workload
+    `shop`;
+  - "everything in shop" and "the shop cluster" mean the namespace;
+  - a workload the request names that does not exist is reported as not found; the workload `shop` does not take its
+    place.
 - Several matches come back as candidates instead of a guess. No match is not a refusal: a change about no workload
   (a namespace to create, RBAC, a ConfigMap) goes on to the generic path.
 - A change is proposed only for a workload the request singles out: its name (or one of its pods' names) is in the
@@ -567,10 +593,11 @@ shows up in the other artifacts (`health_report.scope`, `pending_action.target`,
   that workload's name or namespace and no other workload's. "scale the web deployment" with Deployments `e2e-web` and
   `e2e-web-gateway` is refused with `refusal.candidates` listing both, whatever the model would pick; "scale the web
   gateway" goes on for `e2e-web-gateway`. A generic proposal that would act on one of the candidates (or a pod of one)
-  the request does not name verbatim is refused the same way. A workload the model picks that only shares its name with
-  a namespace the request names only as a namespace ("port-forward to pod x in namespace shop" with a Deployment `shop`,
-  also when a context section names it again as "Namespace: shop") is not the target: the change is planned as one about that namespace (generic path). A health check or a read may still
-  use the model's match.
+  the request does not name verbatim is refused the same way. Take "port-forward to pod x in namespace shop" when there is
+  also a Deployment called `shop`. The request uses `shop` only as a namespace (a context section that says
+  "Namespace: shop" does not change that), so a change never targets the Deployment `shop`, even if the model picks it:
+  it is planned as a change about the namespace (a generic operation). A health check or a read may still use the
+  model's pick.
 - Optional param: `namespace` (the planner fills it from the request). `options.namespace` is the default.
 
 ### 4.3 check_health: Pod health
@@ -583,13 +610,13 @@ Deployments, StatefulSets and DaemonSets), init containers and native sidecars i
 and unschedulable pods, crash loops with the previous container's termination reason and what killed it (an OOM kill
 with a suggested memory limit, a startup or liveness probe with how long the probe allows), image pull failures,
 restarts, warning events (with what their wording means), usage near limits, replicas unavailable, a suspended
-CronJob, a NotReady or cordoned node.
+CronJob, a NotReady or cordoned node. A pod that finished successfully has no findings for its containers.
 
 **`health_report`:**
 
 | Field | Meaning |
 |---|---|
-| `scope` | `{type, namespace, deployment}`; `type` is `deployment`, `workload` (adds `kind`, `name`), `node` (adds `kind: "Node"`, `name`), `namespace`, `cluster`, or `unresolved` (adds `candidates`; nothing was checked, `findings` is empty and `gaps` says why). |
+| `scope` | `{type, namespace, deployment}`; `type` is `deployment`, `workload` (adds `kind`, `name`), `node` (adds `kind: "Node"`, `name`), `namespace`, `cluster`, or `unresolved` (adds `candidates`; nothing was checked and `gaps` says so). An `unresolved` report has every field of a report: all the counts of `summary` are null, `limits` and `container_resources` are `{}`, the lists are empty and the omitted counts are 0. |
 | `as_of` | When the report was made (ISO 8601). |
 | `summary` | `deployments`, `deployments_degraded`, `workloads`, `workloads_degraded` (StatefulSets and DaemonSets), `pods`, `pods_unhealthy`, `findings`, `warning_events`, `settled_events` (counts). Info findings count in neither `pods_unhealthy` nor `deployments_degraded`. |
 | `limits` | The quantities the request stated, any of `findings`, `pods`, `events`, `log_lines`; `{}` when it stated none. `summary` counts everything either way. |
@@ -597,7 +624,7 @@ CronJob, a NotReady or cordoned node.
 | `pods` | One row per pod of the scope, healthy ones included, unhealthy first, then by namespace and name: `{namespace, name, phase, ready ("<ready containers>/<containers>", native sidecars counted), restarts (summed over containers, and init containers while they run), node}`, plus `deleting: true` for a pod being deleted and `usage` (`{<container>: {cpu, memory}}`) when metrics-server reports it. Every pod has a row; `pods_omitted` is 0, except in a report too large for one result (see Limits below). |
 | `warning_events` | Every group of Warning events of the last 60 minutes that is still current, most frequent first. |
 | `settled_events` | Every group that the cluster shows is over. |
-| `container_resources` | `{"<namespace>/<deployment>": [{container, requests, limits}]}` for each flagged Deployment: the values a follow-up change is stated against. |
+| `container_resources` | `{"<namespace>/<name>": [{container, requests, limits}]}`: the values a follow-up change is stated against. The report of one Deployment lists that Deployment; of one StatefulSet, DaemonSet or CronJob, that workload (the key does not carry the kind); of a namespace or the cluster, each Deployment a finding is about. |
 | `gaps` | What could not be checked (a gap is never "healthy"). |
 
 A finding: `severity` (`critical`, `warning`, `info`), `kind` (`Pod`, `Deployment`, `Node`, ...), `namespace`, `name`,
@@ -630,7 +657,8 @@ wrote it), and when they apply:
   `autoscaler_cannot_help`, `node_provisioning_failed`, `failed_scheduling`) and `autoscaler` (Cluster Autoscaler's event
   messages, fenced). The finding is `info` with reason `Unschedulable (waiting for a new node)` only when the pod has its
   own TriggeredScaleUp event, Cluster Autoscaler's status shows a scale-up under way, and the pod has been Pending for at
-  most 10 minutes; otherwise it is `critical`.
+  most 10 minutes; such a finding also has `scheduling.meaning`, a sentence saying that a node is being added and the pod is
+  scheduled when it joins. Otherwise the finding is `critical`.
 - A Deployment short of replicas only because its missing pods are under 10 minutes old and starting without a
   failure, or waiting for a node Cluster Autoscaler is adding, gets `ReplicasStarting` (`info`).
 
@@ -671,7 +699,8 @@ limit.
 `memory_usage_pct_of_request` and `memory_usage_pct_of_limit` are the **highest** value among its containers (a container
 is killed at its own memory limit, so 950Mi of 1Gi beside a sidecar at 10Mi of 1Gi reads 92.8, not 46.9). Such a
 percentage is therefore not `memory_usage` divided by anything on the row. The containers counted are those of the
-`Container` table (init containers and native sidecars are not). `null`: no container has a value (no metric, or no
+`Container` table: the app containers and the native sidecars (init containers with `restartPolicy: Always`), each with a
+row of its own there; other init containers are not counted. `null`: no container has a value (no metric, or no
 request or limit set), or the pod is Succeeded or Failed; the row stays. When metrics cannot be read all six are `null`
 and `gaps` has a line starting "usage columns are empty:". The configured requests and limits are on `Container` only.
 
@@ -681,6 +710,10 @@ descending, `null` last. It is applied before any cut, also to a limit the reque
 the 10 with the most restarts), and `query.sort` shows it like a stated sort. A stated order replaces it whole. `Event`
 tables are sorted by `last_seen`, newest first. Other kinds have no default order (`query.sort` is empty).
 
+"The latest", "the last" or "the oldest N `<kind>`" returns the N newest or oldest by creation time (events: by last
+seen). For a kind whose table has no time column, the rows are put in that order and `notes` says so. A ranking by a column
+other than CPU or memory use ("top 5 pods by restarts") is a table sorted by that column.
+
 **`query_result`** (data only; how to render it is the caller's choice; no `id`):
 
 | Field | Meaning |
@@ -689,7 +722,7 @@ tables are sorted by `last_seen`, newest first. Other kinds have no default orde
 | `kind`, `api_version` | The kind listed and its apiVersion (`null` for `Container`). |
 | `source` | `catalog` (the agent's own columns for a common kind), `server_table` (the columns the API server prints for the kind, as `kubectl get -o wide`, a custom resource's `additionalPrinterColumns` included), or `fields` (the server prints no table: name, namespace, age and the object's top-level scalar fields, `spec.<key>` and `status.<key>`). |
 | `query` | As applied: `namespace`, `all_namespaces`, `label_selector`, `filters: [{column, op, value, value_is_column?}]`, `sort: [{column, desc}]`, `limit` (`null` when the request states none). `op` is one of `=`, `!=`, `>`, `>=`, `<`, `<=`, `contains`, `not_contains`. `value` is as applied: `1GB` becomes `1G`, a duration on a time column becomes the moment it means (said in `notes`), `null` means not set; `value_is_column: true` compares with another column of the same row (`ready` `<` `replicas`). |
-| `ignored` | A list of strings. Parts of the model's query that were not applied, each with why. A namespace, label selector, filter value or limit is applied only when the request states it in its own words; `options.namespace` is applied as the caller's default, with a note, except when the request asks for every namespace ("all namespaces", `-A`, `--all-namespaces`, "every namespace", "across the cluster", "cluster-wide"): then `all_namespaces` is true and `notes` says the default was not applied. Null, true/false, 0 and another column's name need not be stated. A filter that cannot be compared with its column is listed here with the reason, never applied as matching nothing. A column that does not exist is listed here with the real column names. |
+| `ignored` | A list of strings. Parts of the model's query that were not applied, each with why. A namespace, label selector, filter value or limit is applied only when the request states it in its own words (a limit: as how many to return); `options.namespace` is applied as the caller's default, with a note, except when the request asks for every namespace ("all namespaces", `-A`, `--all-namespaces`, "every namespace", "across the cluster", "cluster-wide"): then `all_namespaces` is true and `notes` says the default was not applied. Null, true/false, 0 and another column's name need not be stated. A filter that cannot be compared with its column is listed here with the reason, never applied as matching nothing. A column that does not exist is listed here with the real column names. |
 | `columns` | Column names, once. `namespace` (namespaced kinds), `name`, the server's columns by header (lower case, other characters as `_`, at most 60 characters, at most 40 columns), `created_at`. |
 | `column_types` | One type per column, same order (table below). |
 | `rows` | Lists in column order; `null` for a missing value, never NaN. A cell is at most 4,096 characters. |
@@ -743,7 +776,8 @@ always answered here with a `top` read (pods or nodes, the namespace it names, `
 as a `query_resources` table, whatever the planner or the model would choose. A request for a schema ("explain the
 field spec.replicas of a Deployment", "kubectl explain pod.spec", "explain the fields of a HelmRelease", "the schema of
 HelmRelease") always runs this capability, so the answer comes from the schema this cluster's API server serves, not
-from the model's memory; "explain why ..." and "explain the incident" are not schema requests.
+from the model's memory; "explain why ..." and "explain the incident" are not schema requests. A ranking by anything
+other than CPU or memory use ("top 5 pods by restarts") is a `query_resources` table instead.
 
 **`resources`:** `{"reads": [{"request", "result"}], "gaps": [...]}`. `request` is the read as run (a `diff`'s operation
 as a proposal displays it); `result` is one of the shapes below, or `{"error": "..."}` (also listed in `gaps`).
@@ -760,26 +794,26 @@ when the request states the number ("the last 100 lines"), and `sinceSeconds` on
 - A list reads at most 20,000 objects (`incomplete: true`).
 
 A list that is cut loses items from its end (`truncated: true`, `returned`, `of`, or `incomplete: true`). A log or text
-keeps its newest part, starts with a line that says how much is left out, and has `truncated: true`. Anything else becomes
+keeps its newest part (a log read with `headLines` keeps its first part), starts with a line that says how much is left out, and has `truncated: true`. Anything else becomes
 `{"truncated": true, "size", "preview"}`.
 
 | Read (`verb`) | Request fields | Result |
 |---|---|---|
 | `get` | `kind`, `apiVersion?`, `namespace`, `name`, `subresource?` (`status` or `scale`) | `{"object"}`: the whole object, sanitized |
-| `list` | `kind`, `namespace` (null: all), `labelSelector?`, `fieldSelector?`, `limit?` (all without it) | `{"items", "count", "incomplete"}`; `incomplete` is true when there are more than were returned. Events with a `limit` are the newest ones, newest first; other kinds are the first in the API's order |
-| `logs` | `namespace`, `name` (pod), `container?`, `previous?`, `tailLines?` (the last lines), `headLines?` (the first lines; the whole log without either), `sinceSeconds?`, `timestamps?` | `{"log"}`: scrubbed (of the pod's Secret values too, [section 8.2](#82-what-is-scrubbed)), fenced. `truncated: true` and a `note` when the log is larger than one read returns: then it is its newest part. When the Secrets the pod can read cannot all be read, the log is not read: `{"log": null, "withheld": "the Secrets this pod can read could not all be read, so its log could not be scrubbed of their values and was not read"}` |
+| `list` | `kind`, `namespace` (null: all), `labelSelector?`, `fieldSelector?`, `limit?` (all without it), `sortBy?`: `newest` or `oldest` (with `limit`; set from the request) | `{"items", "count", "incomplete"}`; without an order, `incomplete` is true when there are more than were returned, and the items are the first in the API's order. With `sortBy`, and for events with a `limit` (newest first unless the oldest are asked), the items are the newest or oldest by creation time (events: by last seen), those first, with `of` (the objects read); `incomplete` is true, with a `note`, only when there are more objects than one listing reads, and `truncated` and `returned` appear when the size limit left some out |
+| `logs` | `namespace`, `name` (pod), `container?`, `previous?`, `tailLines?` (the last lines), `headLines?` (the first lines; the whole log without either), `sinceSeconds?`, `timestamps?` | `{"log"}`: scrubbed (of the pod's Secret values too, [section 8.2](#82-what-is-scrubbed)), fenced. With `headLines` the log is read from its start and the result has `part: "first"`. `truncated: true` and a `note` when the log is larger than one read returns: then it is its newest part (with `headLines` its first part, and the later lines are left out). When the Secrets the pod can read cannot all be read, or hold more values than one answer is scrubbed of ([section 8.2](#82-what-is-scrubbed)), the log is not read: `{"log": null, "withheld": "the Secrets this pod can read could not all be read, or hold more values than one answer is scrubbed of, so its log could not be scrubbed of their values and was not read"}` |
 | `watch` | `kind`, `namespace`, `name?`, `labelSelector?`, `fieldSelector?`, `resourceVersion?`, `timeoutSeconds?` (default 10, at most 60), `maxEvents?` (default and at most 10,000) | `{"events": [{type, object}], "truncated", "timeout_seconds"}`. A watch of a collection reports what changes after it starts (from `resourceVersion` when given, else from the collection's current one), never the objects already there (read those with `list`); a watch of one named object starts with its current state as `ADDED`. It ends when `timeoutSeconds` pass, at `maxEvents` events or at 16 MB of events (then `truncated: true`). |
 | `raw` | `path`: `/version`, `/healthz`, `/livez`, `/readyz`, `/metrics...`, `/openapi/...`, `/api`, `/apis`, `/.well-known/openid-configuration`, `/openid/v1/jwks`; `query?`, `limit?` (the first lines of a text answer) | `{"json"}` or `{"text"}`, scrubbed, fenced |
 | `api-resources` | `limit?` | `{"resources"}` (with a `limit` that cuts it, `returned` and `of`, how many there are): the kinds the API server serves, each in its group's preferred version, or the first that serves it |
-| `describe` | `kind`, `namespace`, `name`, `maxEvents?` (the newest events only) | `object`, `owners: [{apiVersion, kind, name, uid, controller, exists, note?}]`, `events: [{type, reason, message, count, first, last, from, field}]` (all of them, oldest first; the last `maxEvents` when given), `events_total` (how many there are), `events_error?`, `containers?` (pods: `name`, `type` init/app/ephemeral, `image`, `ready`, `started`, `restartCount`, `state`, `lastState`) |
+| `describe` | `kind`, `namespace`, `name`, `maxEvents?` (the newest events only) | `object`, `owners: [{apiVersion, kind, name, uid, controller, exists, note?, error?, other_owners?}]` (the chain of controlling owners; `other_owners` lists the object's other owner references as "Kind/name"; an owner that could not be read has `error` in place of `exists` and ends the chain), `events: [{type, reason, message, count, first, last, from, field}]` (all of them, oldest first; the last `maxEvents` when given), `events_total` (how many there are; absent with `events_error`), `events_error?`, `containers?` (pods: `name`, `type` init/app/ephemeral, `image`, `ready`, `started`, `restartCount`, `state`, `lastState`) |
 | `explain` | `kind`, `apiVersion?`, `field?` (dotted, `spec.template.spec.containers`) | `kind`, `apiVersion`, `field`, `type`, `description`, `fields: [{field, type, required}]`, `field_descriptions`, `enum?` |
-| `wait` | `kind`, `namespace`, `name` or `labelSelector`, `for`: `condition=<Type>[=<Status>]`, `jsonpath={.path}[=<value>]`, `delete`, `create` or `rollout`; `timeoutSeconds` (default 30, at most 300) | `satisfied`, `timed_out`, `failed?`, `waited_seconds`, `timeout_seconds`, `objects: [{name, namespace, satisfied, observed}]` |
+| `wait` | `kind`, `namespace`, `name` or `labelSelector`, `for`: `condition=<Type>[=<Status>]`, `jsonpath={.path}[=<value>]`, `delete`, `create` or `rollout`; `timeoutSeconds` (default 30, at most 300) | `kind`, `namespace`, `name`, `labelSelector` (as asked), `for`, `satisfied`, `timed_out`, `failed?`, `waited_seconds`, `timeout_seconds`, `objects: [{name, namespace, satisfied, observed}]` |
 | `rollout-status` | as `wait`, `for: rollout` implied | as `wait` |
 | `diff` | `operation`: a create, update, patch or apply written as for `kube_operations` ([section 5.10](#510-generic-operations-kube_operations)) | `operation` (as displayed), `summary`, `category`, `exists`, `dry_run: true`, `result`, `diff: {changes, more}`, `risk_tier`, `risks`, `reversible`, `touches_agent_itself`, `touches_secrets` |
-| `top` | `kind`: `pods` or `nodes`, `namespace?`, `labelSelector?`, `sortBy?`: `cpu` or `memory`, `containers?`, `limit?` | `metrics`, `rows: [{name, namespace?, cpu, memory, cpu_m, memory_bytes, cpu_percent?, memory_percent?}]` (with `containers`: `pod` and `container` instead of `name`), every row unless the request states a `limit`; `count`, `incomplete` (more rows than returned), `window`, `timestamp` |
+| `top` | `kind`: `pods` or `nodes`, `namespace?`, `labelSelector?`, `sortBy?`: `cpu` or `memory`, `containers?`, `limit?` | `metrics`, `rows: [{name, namespace?, cpu, memory, cpu_m, memory_bytes, cpu_percent?, memory_percent?}]` (with `containers`: `pod` and `container` instead of `name`), every row unless the request states a `limit` (with a `limit` and no `sortBy`, sorted by CPU); `count`, `incomplete` (more rows than returned), `window`, `timestamp` |
 | `rollout-history` | `kind`: Deployment, StatefulSet or DaemonSet, `namespace`, `name`, `revision?`, `limit?` (the newest revisions only) | `revisions: [{revision, name, change_cause, created, images, current, ...}]`, `revisions_total`, `current_revision`, `detail?: {revision, template}` |
-| `can-i` | `resourceVerb`, `kind` or `*`, `namespace?`, `name?`, `subresource?`; or `resourceVerb` and `path` | `allowed`, `denied`, `reason`, `asked` |
-| `can-i-list` | `namespace` | `resourceRules`, `nonResourceRules`, `incomplete` |
+| `can-i` | `resourceVerb`, `kind` or `*`, `namespace?`, `name?`, `subresource?`; or `resourceVerb` and `path` | `allowed`, `denied`, `reason`, `asked`, `evaluationError?` |
+| `can-i-list` | `namespace` | `namespace`, `resourceRules`, `nonResourceRules`, `incomplete`, `evaluationError?` |
 | `whoami` | none | `userInfo` (credential id masked) |
 | `features` | `gate?` | [section 9](#9-kubernetes-version-support) |
 
@@ -794,12 +828,15 @@ Rules and limits:
   answer would tell whether the value sent is the one already there. Both are answered with one fixed error, whatever
   the value.
 - `can-i`, `can-i-list` and `whoami` answer for the agent's own identity only.
+- A read of the API server that loses its connection is asked once more, and one answered HTTP 429 or 503 up to twice
+  more. A listing (a table or a list read) whose page token expires (HTTP 410) starts over once; a second expiry is the
+  error.
 - Objects are sanitized ([section 8](#8-secrets-and-untrusted-text)); descriptions, event messages and other text the
   cluster wrote are fenced as untrusted.
 - exec, attach, proxy, port-forward, cp and non-resource paths outside `raw`'s list are not reads: they are proposed as
   changes.
 
-Errors a read answers (`result.error`; nothing is sent to the cluster for them):
+Errors a read answers (`result.error`; nothing in the cluster is changed):
 
 - `can-i` / `can-i-list` / `whoami` with `as`, `asGroup`, `asGroups`, `asUid`, `user`, `groups`, `uid`, `impersonate` or
   `extra`: "`<verb>` answers for the agent's own identity only (`<fields>` given). What another user, group or
@@ -858,7 +895,8 @@ depends on moved since the proposal, writes once, and verifies. Its output is `a
 
 Without a number in the request, every capability returns everything it found. To get less, say how many in the request's
 own words; there is no separate parameter. A number is read in digits ("1000", "1,000") or in words ("ten", "a hundred"),
-and "the latest event" is one. A number the request does not state is never applied.
+and "the latest event" is one. A number the request does not state is never applied, and a number that only describes the
+cluster ("only 2 pods are running") is not a limit.
 
 | Say | Get | Echoed in |
 |---|---|---|
@@ -867,6 +905,7 @@ and "the latest event" is one. A number the request does not state is never appl
 | "list 10 pods in namespace shop", "the 5 pods using the most memory" | the first rows in the table's order (stated or default) | `query.limit` |
 | "show the last 5 events in namespace shop" | the newest events | `query.limit`, or the read's `request.limit` |
 | "show the full yaml of 3 configmaps in namespace shop" | 3 whole objects | `request.limit` |
+| "the 3 newest configmaps in namespace shop", "the oldest 5 pods" | those by creation time | `query.sort` and `query.limit`, or the read's `request.limit` and `request.sortBy` |
 | "show the last 100 lines of the log of pod web-1 in namespace shop", "the first 20 lines ...", "... from the last 10 minutes" | that part of the log | `request.tailLines`, `request.headLines`, `request.sinceSeconds` |
 | "top 5 pods by memory in namespace shop" | the 5 highest | `request.limit` |
 | "describe pod web-1 in namespace shop with its last 5 events" | the object with its 5 newest events | `request.maxEvents` |
@@ -930,7 +969,15 @@ result has `applied` and `verification` for one write; a sealed one's has `opera
   resume, a CronJob suspend, resume or run, a cordon, uncordon or drain, a Flux reconcile, suspend or resume are
   proposed only when the request's own words ask for that action (decided in code; a quoted finding such as
   "restarted 5 times" does not). Otherwise the refusal carries `asked_for` with the action the model picked.
-- **A namespace the request names is the one used**; otherwise `options.namespace`.
+- **A namespace the request names is the one used**; `options.namespace` applies only when the request names none
+  ([section 4.2](#42-find_workload) says how one is named). This holds for the actions planned from the request too
+  (delete, the generators, `run`, node `debug`, named objects), even when the model did not read it. Refused when the
+  request names several namespaces and which one is meant is not clear, or when the model read another namespace than
+  the one written. A request about every namespace ("in every namespace", "cluster-wide", `-A`) goes the generic way,
+  never to the default namespace.
+- **An object is left alone when the request says so** ("except x", "keep x", "do not delete x"). A name that is both
+  asked for and excluded is refused. Reasons, reports and background in the request do not change the plan.
+- **A value may be written in one pair of quotes** (`greeting="hello world"`).
 - **A time to start is a total**, stated as a duration ("10 minutes", "600s", also restated in another unit, "2
   minutes (120 seconds)"); a relative amount ("10 more minutes", "add 5 minutes", "by 5 minutes") is refused, asking
   for the total.
@@ -939,9 +986,17 @@ result has `applied` and `verification` for one write; a sealed one's has `opera
   cluster's value when the proposal is made, so an approval never adds twice: `requested` holds the words and
   `requested.computed` the sum ("3 + 2 = 5"), and a note repeats both. When it is not clear whether a number is the total or
   the amount ("increase the limit 2Gi"), the change is refused, asking for the final value. Zero to ten may be written as
-  words. 512 MB is written as `512M`, not `512Mi` (a note says so).
-- **A request for more than one change to a workload** ("set the memory limit to 3Gi and the image to ...") is planned
-  whole as one `kube_operations` proposal, so no part is left out.
+  words. 512 MB is written as `512M`, not `512Mi` (a note says so). The direction must be stated: "scale up checkout in
+  shop by 2" adds two, "scale checkout in shop by 2" says neither up nor down and is refused, asking for the final count.
+- **A request for more than one change** ("set the memory limit to 3Gi and the image to ...", "restart checkout and set
+  its ConfigMap key mode to b"): a scale, restart, image change or any other typed workload action asked beside another
+  change is written out with it as one `kube_operations` proposal, so no part is left out.
+- **With several containers, name the container.** `set_image`, `set_resources`, `resize_pod` and `set_startup_probe`
+  change one container; when the workload has several and the request names none, the refusal lists them in
+  `containers`. "The main (primary, app) container" is the container of that name, else the one of the
+  `kubectl.kubernetes.io/default-container` annotation, else the only one named main, primary or app; when that is not
+  clear, name it. A container the request excludes ("not on the proxy container") is never the one changed. A change to an init container or a native sidecar is written out as `kube_operations` (an in-place one as
+  a resize of the pod).
 - **A typed action that cannot hold what the request asks hands it to the generic path**; a change is refused only when
   that cannot write it out either. When every read made for a generic request finds nothing, the refusal says what was
   looked for ("Found none: pods in namespace shop matching status.phase=Succeeded."). "The model's answer could not be
@@ -1013,7 +1068,8 @@ new pod.
 
 **`resize_pod`** (one running pod of a Deployment): CPU/memory of one container in place through `pods/resize`: no rollout,
 same pod. An in-place change of a StatefulSet's or DaemonSet's pod takes the generic path, and is refused when the
-operations written for it would change the pod template. Chosen only when the request asks for an in-place change (naming a pod is not enough). Proposed only when the
+operations written for it would change the pod template. Chosen only when the request asks for an in-place change (naming a pod is not enough; "not in place",
+"rather than in place" and "in place of 2Gi" do not ask for one). Proposed only when the
 cluster can do it ([section 9](#9-kubernetes-version-support)): the API server serves `pods/resize` and
 InPlacePodVerticalScaling is on, on the API server and on the kubelet of the pod's node. Fields: `pod`, `container`,
 `resources` (the values the write sets); `target.kind` is `Pod` and `deployment` names the owning Deployment;
@@ -1082,6 +1138,9 @@ someone else's).
 no pod; nothing resumes it (`medium`). A resume rolls out whatever template change waited; a resume proposed as
 replacing no pod is refused at approval when the template changed meanwhile. Tier `medium`. Verified by the value
 holding, or as a rollout when a resume replaces pods.
+
+**A change that is in place when the wait ends** before it has been watched for 45 seconds is `succeeded`, and
+`verification.note` says for how long it was watched and to check again later.
 
 **Statuses of these actions** (all also `verification_unavailable`, [section 7.4](#74-status-values)):
 
@@ -1166,7 +1225,8 @@ Other CronJob changes (schedule, concurrencyPolicy, ...) are `kube_operations` p
   `categories` `["create:Pod/eviction", "patch:Node"]`, `reversible` false. Tier `high`; `critical` for a workload with no ready pod
   on another node and for a pod no controller owns; `high` for emptyDir data lost and for a budget that allows no
   disruption (a budget's whole selector counts: `matchLabels`, `matchExpressions`, and an empty selector that selects every
-  pod of the namespace). A drain that evicts the agent's own worker pod sets `touches_agent_itself` (that pod goes last); its own pod is
+  pod of the namespace). A drain that evicts the agent's own worker pod sets `touches_agent_itself` (that pod is evicted only after every other
+  pod is evicted or the eviction time has passed); its own pod is
   the one named as the worker's hostname, or one the configured identity names (`K8S_AGENT_SELF_NAMESPACE` /
   `K8S_AGENT_SELF_NAMES`: in that namespace, named `<name>` or `<name>-...`). A failure
   before it starts is not retried. `applied` lists `evicted`, `gone`, `blocked`, `failed`. Statuses: `succeeded` (no evictable pod
@@ -1311,7 +1371,7 @@ What each decides, and what its check after the write reads:
   `kubectl.kubernetes.io/last-applied-configuration` (`high`); other `kubernetes.io/`, `k8s.io/` or `fluxcd.io/` keys (`medium`).
   Drift at approval as `label` ("the annotations this change sets ...").
 - **`taint`**: `key=value:Effect` or `key:Effect` adds or changes, `key-` / `key:Effect-` removes; the effect must be written
-  (NoSchedule, PreferNoSchedule, NoExecute). A removal needs `key-` / `key:Effect-`, or a removal word right before the
+  (NoSchedule, PreferNoSchedule, NoExecute). A removal needs `key-`, `key:Effect-` or `key=value:Effect-`, or a removal word right before the
   key in the same clause ("remove taint dedicated"); a key the node does not carry is refused ("has no taint dedicated to
   remove"). NoSchedule `medium`; NoExecute names every pod on the node that does not tolerate it, and every pod whose
   toleration has `tolerationSeconds` (the pod is evicted when they pass; the risk gives the shortest, `check.evicts` holds
@@ -1358,15 +1418,18 @@ What each decides, and what its check after the write reads:
   autoscaler of ...: 'cpu 80%' is about another field."). Check: the HPA's `AbleToScale` and `ScalingActive` conditions
   (`verification.check.conditions`); `succeeded` when both are True, `applied_unverified` otherwise.
 - **`expose`**: the selector is the workload's `matchLabels` (refused with `matchExpressions`), a pod's labels or a Service's
-  selector; ports from the request, else every container port. Type ClusterIP unless written (ClusterIP need not be
+  selector; ports from the request (`53/UDP` included), else every container port; a request that states a port which was not read
+  goes the generic way. Type ClusterIP unless written (ClusterIP need not be
   written; LoadBalancer and NodePort must be); LoadBalancer and NodePort `high`. A node port number, session affinity,
   traffic policy, annotations or another selector go the generic way. Refused: a Service of that name exists, no port, ports that are not a list of objects, a port the request gives as the target port or the reverse
   ("The request gives 8080 as the target port, not the Service's port."). Check: a ready endpoint, as `set_selector`.
 - **`run`**: labelled `run=<name>`, restart policy `Always` unless written. A bare pod is `medium`; an image without a fixed tag
   is noted. `reversible` false (the pod runs its command; deleting it does not undo what it did). Refused: a pod of that
   name exists, an image, name, command word or label not written, no namespace, ports, labels or env that are not lists
-  of the documented shape. Check: the pod Running or Succeeded (`verification.check.phase`).
-- **`debug`**: `ephemeral` adds `debugger-<5 characters>` to a running pod (`high`, `reversible` false; with `container`, or in a
+  of the documented shape. Limits, volumes, a ServiceAccount, a node, any other pod field the action does not hold, a
+  label, variable, port or restart policy that was not read, and "in every namespace" send the request the generic way. Check: the pod Running or Succeeded (`verification.check.phase`).
+- **`debug`**: `ephemeral` adds `debugger-<5 characters>` to a running pod, targeting the container the request names
+  (`--target=app`, "targeting container app") (`high`, `reversible` false; with `container`, or in a
   pod whose `spec.shareProcessNamespace` is true, it can read other containers' processes, `touches_secrets`); `node` creates
   `node-debugger-<node>-<5>` with the host's PID, IPC and network namespaces and its root filesystem at `/host` (`critical`,
   `touches_secrets`, `reversible` false); `copy` creates `copy_name` (default `<pod>-debug`) from the pod's spec without its
@@ -1466,6 +1529,10 @@ Examples (names and values are checked against the request's words):
   it" means the object the rest of the request names when it asks for no other change. A request that narrows the objects
   by anything but a label selector and a namespace ("all failed pods", "all except app-config", "older than 2 days") goes
   the generic way, as a `deletecollection` with a `fieldSelector` or one delete per name; it is never read as every object.
+  So do names in several namespaces and a namespaced kind "in every namespace". An object the request excludes ("x but
+  not y") is never among the targets. A delete with `--dry-run` is refused ("The request asks for a dry run (--dry-run),
+  which deletes nothing, so nothing was proposed. Every proposal is dry-run before it is shown; ask for the delete without
+  the flag to have one."); "do a dry run first" is a normal delete.
   An `apiVersion` is used only when the request writes it. Up to 20 objects, one delete each with the object's uid as a precondition; more than 20 under a selector (or
   "all"), one delete-collection of the selector (named objects are never widened to a collection), which runs as the
   generic deletecollection does: one uid-bound delete per matched object up to 500 ([section 5.10](#510-generic-operations-kube_operations)). `propagationPolicy`
@@ -1492,11 +1559,18 @@ Examples (names and values are checked against the request's words):
   (`expirationSeconds` from the duration, `audiences`); a duration under 600 seconds is refused ("The API server issues no
   token that lives less than 600 seconds ..."), as a token request cannot be dry-run. A request that names one kind is
   offered only that kind's generator: "create a cron job" is not `create_job`, "create a role binding" is not
-  `create_role`, "create a cluster role" is not `create_role`, "create a service account" is not `create_service`. What these
+  `create_role`, "create a cluster role" is not `create_role`, "create a service account" is not `create_service`. "Two replicas" and
+  "valid for 24 hours" are understood; a schedule in words and a PodDisruptionBudget "for" a named workload go the
+  generic way. ConfigMap and Secret keys may be given in words ("with username bob and password ..."); quote a value that
+  contains spaces. A key the request states and that was not read sends it the generic way, never an object silently
+  missing that key; so do labels, annotations, `immutable`, a Secret type other than generic, tls or docker-registry, and
+  a listed verb, resource, limit, key or port that was not read. What these
   fields do not hold (env, limits, probes, volumes, annotations, session affinity, UDP, ...) goes the generic way. A
   replace needs a verb about the object ("replace the existing one"); a value, an argument after `--` or a bare `--force` is
   not one. A quota may be said as "4 CPUs" or "cpu requests to 4".
-- `certificate_approve` / `certificate_deny`: a merge patch of the `approval` subresource adding the condition `Approved` /
+- `create_token` is titled "Issue a token for ServiceAccount `<namespace>`/`<name>`".
+- `certificate_approve` / `certificate_deny` (a request that approves one certificate request and denies another goes
+  the generic way): a merge patch of the `approval` subresource adding the condition `Approved` /
   `Denied` (reason `AriK8sAgentApproved` / `AriK8sAgentDenied`, the request's reason in the message), bound to the request's
   uid.
 
@@ -1557,8 +1631,7 @@ certificate. Risks:
 clear which objects; a kind not served or not deletable; a namespaced kind with no namespace and no default; the object
 does not exist or nothing matches; more than 20 objects named (name fewer, or use a label selector); more than 5,000
 objects matching a selector; already being deleted (with the finalizers holding it); an object of the same name exists
-(ask to replace it: "... and replace the existing one"); a ServiceAccount that does not exist (`create_token`); a Secret
-type other than generic, tls, docker-registry; a tls Secret without both tls.crt and tls.key; a docker-registry Secret
+(ask to replace it: "... and replace the existing one"); a ServiceAccount that does not exist (`create_token`); a tls Secret without both tls.crt and tls.key; a docker-registry Secret
 without server, username and password (a password read from another Secret cannot be composed into
 `.dockerconfigjson`); a value holding a mask marker; a role without verbs and resources, or a verb that is not an RBAC
 verb; a binding without one role and a subject; a certificate request already approved or denied; no sealing key
@@ -1571,7 +1644,7 @@ verb; a binding without one role and a subject; a certificate request already ap
 | `delete` | `succeeded` (every target gone: its approved uid no longer there; for a delete-collection, the objects it was approved for, so new ones a controller makes under the selector are not left over); `in_progress` (deleted but still Terminating when the wait ended; `verification.check.left` names each with its `finalizers`, a namespace's `namespace_finalizers` and true `conditions`); `partially_applied` (some targets were not deleted); `applied_unverified` (none was) |
 | generators except `create_token` and `create_deployment` | `succeeded` (the object exists as created), `applied_unverified` (not found afterwards) |
 | `create_deployment` | as other generators, plus the Deployment's rollout: `in_progress`, `new_pods_failing`, `rollout_failed`, `unschedulable` (`verification.rollouts`) |
-| `create_token` | always `applied_unverified` (a token leaves nothing to read back); `operations[0].result.token` is `[MASKED ...]` |
+| `create_token` | always `applied_unverified` (a token leaves nothing to read back); `operations[0].result.token` is `[MASKED ...]` and `operations[0].result.expirationTimestamp` says when the token ends |
 | `certificate_*` | `succeeded` (the condition is on every request; for an approval `verification.check.certificate_issued` says per request whether the signer issued the certificate yet, waited for up to 30 s), `applied_unverified` (the condition is missing) |
 | any of them | `partially_applied` when an operation failed or broke off ([section 7.3](#73-sealed-result-fields)) |
 
@@ -1617,13 +1690,19 @@ written anyway. The worker needs its sealing key; without it a generic proposal 
 | `create`, `update` | `fieldManager` | any kind and subresource (`scale`, `status`, `eviction`, `binding`, `token`, `approval`, ...) |
 | `patch` | `fieldManager`, `force` (apply only) | `patch_type` `merge`, `strategic`, `json` (JSON patch), `apply` (server-side apply) |
 | `delete` | `gracePeriodSeconds`, `propagationPolicy` (Foreground, Background, Orphan), `preconditions` (`uid`, `resourceVersion`) | sent in the DeleteOptions body, the dry run included |
-| `deletecollection` | `gracePeriodSeconds`, `propagationPolicy`, `labelSelector`, `fieldSelector` | no selector: every object of the kind in the namespace (or cluster) |
+| `deletecollection` | `gracePeriodSeconds`, `propagationPolicy`, `labelSelector`, `fieldSelector` | takes no `name` (one object is deleted with `delete`); no selector: every object of the kind in the namespace (or cluster) |
 | `exec` | `timeoutSeconds` (default 30, at most 120), `maxOutputBytes` (default and at most 4,000,000) | `command` is an argv list (no shell unless the command names one); `stdin` at most 16,000 characters |
 | `attach` | as `exec` | ends by its time limit, which is not a failure |
-| `proxy` | `maxBytes` (default and at most 4,000,000) | one HTTP request to a Pod, Service or Node through the API server's proxy: `method` (GET, HEAD, POST, PUT, PATCH, DELETE), `path`, `query`, `body`, `port`, `scheme`. The answer is read as it arrives, up to `maxBytes` and for at most 60 s (then `truncated: true`). To a Node, a kubelet path that serves one pod's output, and the kubelet's `/pods`, are scrubbed of those pods' Secrets ([section 8.2](#82-what-is-scrubbed)) |
+| `proxy` | `maxBytes` (default and at most 4,000,000) | one HTTP request to a Pod, Service or Node through the API server's proxy: `method` (GET, HEAD, POST, PUT, PATCH, DELETE), `path`, `query`, `body`, `port`, `scheme`. The answer is read as it arrives, up to `maxBytes` and for at most 60 s (then `truncated: true`). A redirect is never followed. A string `body` is sent as written: as `application/json` when it parses as JSON, as `application/x-www-form-urlencoded` when it has the form `k=v&k=v`, else as `text/plain`. A trailing `/` of `path` is kept; booleans in `query` are sent as `true`/`false`. To a Node, a kubelet path that serves one pod's output, and the kubelet's `/pods`, are scrubbed of those pods' Secrets ([section 8.2](#82-what-is-scrubbed)) |
 | `portforward` | `timeoutSeconds` (default 10, at most 120), `maxBytes` (default and at most 4,000,000) | one raw TCP exchange with a Pod's `port` (1-65535; named ports are not resolved): `payload` is sent, the answer read until the connection closes, goes idle (2 s), reaches `maxBytes` or the time limit |
 | `cp` | `timeoutSeconds` (as exec) | `direction` `from` or `to`, `path` (one absolute line, at most 4,096 characters), `content` (to only, text, at most 16,000 characters), `container?`. Shown and run as the exec it is: `["cat", "--", path]` (from) or `["sh", "-c", "printf %s \"$2\" > \"$1\"", "sh", path, content]` (to), with `copy: {direction, path, chars?}` beside it. Copying in needs `sh` and `printf` in the image. |
 | `get` | `maxBytes` (default and at most 4,000,000) | a non-resource path that `raw` does not serve (`/logs/...`, `/debug/...`, `/flagz`, `/statusz`, ...): `path`, `query?` only; the display has `kind: "NonResourceURL"`. The answer is read as it arrives, up to `maxBytes` and for at most 60 s |
+
+No write and no proxied request is sent twice: one whose answer was lost is `unknown`. A `create` of an object that an
+earlier operation of the proposal deleted waits until the old one is gone, for 60 s plus the delete's
+`gracePeriodSeconds`, at most 120 s; after that it is `failed` and not sent ("the `<Kind>` `<name>` deleted before it was
+still there after N seconds (it is terminating, or a finalizer keeps it), so it could not be created again; nothing was
+sent for this operation").
 
 The review kinds (SubjectAccessReview, LocalSubjectAccessReview, SelfSubjectAccessReview, SelfSubjectRulesReview,
 SelfSubjectReview, TokenReview) are created without a name (`{"verb": "create", "kind": <review kind>, "body": {"spec":
@@ -1713,13 +1792,21 @@ any operation is not; a generic proposal starts at `medium`):
 | proxy | `medium` for GET and HEAD to a Pod or Service, and to a Node only on the kubelet paths `/healthz`, `/stats/summary`, `/metrics`, `/metrics/resource`, `/metrics/cadvisor` and `/metrics/probes`; `high` otherwise (any other kubelet path serves node log files, its configuration or every pod spec on the node) | no |
 | patch or update of a Pod's `ephemeralcontainers` | `high`, like exec: the container runs a command inside the running pod and cannot be removed; `touches_secrets` when it sets `targetContainerName` or the pod has `shareProcessNamespace` (it can read the other containers' environment and mounted Secrets) | no |
 | non-resource get | `high` | yes |
-| a create/update/patch of the `eviction`, `binding`, `token` or `approval` subresource | `high`; an `approval` write that sets an `Approved` condition is also rated by the rules of `certificate_approve` ([section 5.9](#59-request-level-actions-sealed)): `critical` for a `kubernetes.io/kube-apiserver-client` request whose common name is bound to cluster-admin or is a `system:` identity, whose organization is a privileged group, whose subject cannot be read, or for a request that cannot be read. A token request and a certificate approval set `touches_secrets`. A JSON patch of the `approval` subresource counts as an approval when any step's value holds an `Approved` condition, and when any step that is not a well-formed pointer outside `/status` (its `path` or `from` is under `/status`, is the whole document, or is malformed) does more than add or replace whole `Denied` or `Failed` conditions (a `move`, `copy` or `remove` there counts, as does any op JSON patch does not define) | no |
+| a create/update/patch of the `eviction`, `binding`, `token` or `approval` subresource | `high`; an `approval` write that sets an `Approved` condition is also rated by the rules of `certificate_approve` ([section 5.9](#59-request-level-actions-sealed)): `critical` for a `kubernetes.io/kube-apiserver-client` request whose common name is bound to cluster-admin or is a `system:` identity, whose organization is a privileged group, whose subject cannot be read, or for a request that cannot be read. A token request and a certificate approval set `touches_secrets`. Which JSON patches of `approval` count as an approval is listed under the table | no |
 | create, update, patch | `critical` on a ClusterRole, ClusterRoleBinding, APIService or admission webhook/policy, and on any RBAC object whose body binds cluster-admin, binds a subject that stands for everyone (`system:anonymous`, `system:authenticated`, `system:unauthenticated`, `system:serviceaccounts`), or grants a wildcard or escalate, bind or impersonate (rated on the object the write leaves: the body of a create or update, or the current object with the patch applied, a JSON patch step by step and any other patch type as a merge; each reason is a separate risk "<operation>: <reason>", and the operation's `risk_tier` in `operations_display` rises with it; a server-side apply of an object that does not exist yet creates it and is rated on its body; when the current object cannot be read, a `high` risk says the result is not rated beyond its kind); `high` on another sensitive kind (Role, RoleBinding, Secret, ServiceAccount, Namespace, Node, CustomResourceDefinition, PersistentVolume(Claim), StorageClass, CertificateSigningRequest, PriorityClass, NetworkPolicy); `medium` otherwise | a create is; an update or patch of a Secret, PersistentVolume(Claim) or CustomResourceDefinition is not |
 | a write that takes finalizers off its object, the namespace `finalize` subresource included | `high`, naming them, and saying when the object is already being deleted | no |
 | review kinds | `medium`; `high` and not reversible when a `$secretRef` supplies a value | yes |
 
+A JSON patch of the `approval` subresource may use `add`, `replace`, `remove` and `test`; `move` and `copy` are refused
+before anything is proposed. It counts as an approval when it has either of these steps:
+
+- a step whose value holds an `Approved` condition, wherever the step points;
+- a step other than `test` whose `path` is under `/status`, is the whole document or is not a JSON pointer, and that
+  removes something, or adds or replaces anything but whole `Denied` or `Failed` conditions.
+
 Raised further: a write to a pod template (a Pod, or any kind that carries one, custom resources included) that runs a
-privileged container, uses hostPath, hostNetwork, hostPID or hostIPC, sets the ServiceAccount, or mounts or reads a
+privileged container, adds a Linux capability outside the baseline Pod Security Standard, uses hostPath, hostNetwork,
+hostPID or hostIPC, sets the ServiceAccount (`serviceAccountName` or `serviceAccount`), or mounts or reads a
 Secret is at least `high` (a JSON patch that projects a Secret sets `touches_secrets` too); a write a controller overwrites is `high`; an operation that lands on the agent itself is
 `critical`. A delete of a Flux Kustomization or HelmRelease adds what Flux deletes with it, and `touches_agent_itself`
 when that includes the agent, and a delete of a StatefulSet its claims, as the typed `delete` does ([section 5.9](#59-request-level-actions-sealed)). `risks` carries one message per operation that has reasons, for example "portforward Pod
@@ -1737,7 +1824,10 @@ for a deletecollection the matched objects (up to 500), their `count` and a dige
 **Applying.** The sealed operations are opened and compared with what was shown (`targets`, `created_at`). Each target is
 read again: another uid, another `metadata.generation` (a status-only change is not drift), other content for a kind
 without a generation, an object that appeared or disappeared, or another set of objects under a deletecollection's
-selector refuses the approval. The operations then run in order, each bound to the approved uid where the API can
+selector refuses the approval. An update, or a patch that replaces the labels, annotations, owner references or
+finalizers whole or names a finalizer or owner by position, is also refused when those changed since the proposal, and so
+is a JSON patch that names a status item by position when another item is there now. An annotation changed by someone else
+refuses no other change. The operations then run in order, each bound to the approved uid where the API can
 check it, and stop at the first that does not succeed. Nothing is retried once the first was sent. A retried attempt
 of the step (the worker was lost) goes on only when every operation leaves a mark on its target and every target still
 looks exactly as proposed; otherwise it returns `partially_applied` with every operation `unknown` and sends nothing. A
@@ -1759,19 +1849,29 @@ moment between that comparison and the delete is deleted with the rest.
 
 | Operation | `outcome` | `result` | `verification` |
 |---|---|---|---|
-| create, update, patch, delete, deletecollection | `done`; `failed` (the API refused it; that one changed nothing); `unknown` (the call broke off: it may have been applied) | the identity of the object written (`kind`, `namespace`, `name`, `uid`); a deletecollection: `deleted` and `skipped` | `{ok, state: "present" \| "gone" \| "terminating" \| "still present" \| "not found", differs?}`: `differs` lists the fields of a create, update, merge patch or apply whose live value is not the one written; a quantity the API server wrote another way (`0.5` CPU as `500m`) counts as the same in the fields that hold quantities (resource requests and limits, storage, a quota's `hard` and `used`, `capacity` and `allocatable`, a LimitRange item, a pod's overhead, an emptyDir's `sizeLimit`, a metric target), while every other field, labels, annotations and ConfigMap data included, is compared as written, and metadata the API server sets itself (`creationTimestamp`, `generation`, `uid`, `resourceVersion`, ...) is not compared. `{ok: true, checked: false, superseded_by: <index>}` when a later operation of the proposal wrote the same object |
-| exec, attach | `done`; `failed` on a non-zero exit or an exec timeout | `exit_code`, `stdout`, `stderr`, `truncated`, `timed_out` (output scrubbed, fenced; whole up to `maxOutputBytes`, and only shortened, with a line that says so, when it is larger than one result can carry) | `{ok: true, checked: false}` |
+| create, update, patch, delete, deletecollection | `done`; `failed` (the API refused it; that one changed nothing); `unknown` (the call broke off: it may have been applied) | the identity of the object written (`kind`, `namespace`, `name`, `uid`); a deletecollection: `deleted` and `skipped` | `{ok, state: "present" \| "gone" \| "terminating" \| "still present" \| "not found", differs?}` (`differs` is described under the table). `{ok: true, checked: false, superseded_by: <index>}` when a later operation of the proposal wrote the same object |
+| exec, attach | `done`; `failed` on a non-zero exit, an exec timeout, or a stream the API server ends with an error instead of an exit code (for example the command is not in the image; `error`: "the exec ended without an exit code: ..."); `unknown` when the connection ended before any status arrived (`error` says so). The last two, like the others, stop the list | `exit_code`, `stdout`, `stderr`, `truncated`, `timed_out` (output scrubbed, fenced; whole up to `maxOutputBytes`, and only shortened, with a line that says so, when it is larger than one result can carry) | `{ok: true, checked: false}` |
 | cp | as exec | as exec; from: `stdout` is the file's text, `null` with `binary: true` for a binary file | `{ok: true, checked: false}` |
-| proxy | `done`; `failed` on any HTTP error, which counts as sent (`sent: true`) because the backend may have acted | `body` (scrubbed, fenced), `truncated` | `{ok: true, checked: false}` |
+| proxy | `done`; `failed` on any HTTP error, which counts as sent (`sent: true`) because the backend may have acted; `unknown` when the answer was lost | `body` (scrubbed, fenced), `truncated`; for a redirect, which is not followed and is `done`, also `http_status` and `location` | `{ok: true, checked: false}` |
 | portforward | `done`; `failed` when the kubelet answered an error (nothing listening, the pod gone); `unknown` when the connection broke off | `{output, binary, bytes_sent, bytes_received, truncated, ended: "closed" \| "idle" \| "limit" \| "time", error?, timeout_seconds}`; a binary answer has `output: null` | `{ok: true, checked: false}` |
 | non-resource get | `done`; `failed` when refused (403, 404); `unknown` on a 5xx or a broken-off call | `{text, truncated}` or `{json, truncated}` (at most `maxBytes`) or `{binary: true, bytes, truncated}` (`bytes` read, at most `maxBytes`) | `{ok: true, checked: false}` |
 | review kinds | `done`; `failed` when the API refused it | `{status: {...}}`: `allowed`, `denied`, `reason`, or `authenticated`, `user` (credential id masked) | `{ok: true, checked: false}` |
 
+`differs` lists the fields of a create, update, merge patch or apply whose live value is not the one written:
+
+- In the fields that hold quantities (resource requests and limits, storage, a quota's `hard` and `used`, `capacity`
+  and `allocatable`, a LimitRange item, a pod's overhead, an emptyDir's `sizeLimit`, a metric target), a quantity the
+  API server wrote another way (`0.5` CPU as `500m`) counts as the same.
+- Every other field, labels, annotations and ConfigMap data included, is compared as written.
+- Metadata the API server sets itself (`creationTimestamp`, `generation`, `uid`, `resourceVersion`, ...) is not
+  compared.
+
 Before an exec, attach or cp runs in a pod, the values of every Secret the pod references and of the other Secrets in its
 namespace (values up to 4,096 characters) are read into a scrub list, with every `$secretRef` value resolved so far, and
-replaced in the output in plain, base64 and escaped form (values under 4 characters are not). When the pod or a Secret
-it references cannot be read, nothing is sent (`outcome: failed`, `sent: false`). A proxied request to a Service is scrubbed
-of its namespace's Secrets (best effort).
+replaced in the output in plain, base64 and escaped form (values under 4 characters are not). When that list cannot be
+complete (the pod, a Secret it references or a Secret of the namespace cannot be read, or there are more than one answer
+is scrubbed of, [section 8.2](#82-what-is-scrubbed)), nothing is sent (`outcome: failed`, `sent: false`). A proxied
+request to a Service is scrubbed of its namespace's Secrets (best effort).
 
 **Permissions.** The agent's ServiceAccount needs `create` on `pods/portforward`, `pods/exec` (exec and cp), `pods/attach` and
 the review kinds, the proxy subresources, and `get` on the non-resource URLs to reach; the reference ClusterRole grants
@@ -1884,16 +1984,20 @@ are listed first, so they are never the ones left out.
   that takes finalizers off, `expand_pvc`, `delete_pod`, `create_job_from_cronjob`, `create_job`, `run`, a node or copy `debug` pod, `drain`, a NoExecute taint, an
   ephemeral debug container, a token, a replace, a certificate approval or denial, and a Flux reconcile that prunes or
   forces. Any other create is reversible (deleting the object undoes it).
-- **`touches_agent_itself`** is true when the change lands on the agent's own namespace as a whole, or on an object in it
-  (or a cluster-scoped object) named like one of the agent's own objects, their pods and ReplicaSets included; or when a
-  drain evicts the agent's worker pod, or a `$secretRef` reads a Secret in the agent's namespace, or a deletecollection of a
-  cluster-scoped kind matches the agent's namespace or an object named like its own (also when it matches more objects
-  than the snapshot lists by name). The agent's namespace and
-  object names are deployment settings (`K8S_AGENT_SELF_NAMESPACE`, default the worker pod's namespace;
-  `K8S_AGENT_SELF_NAMES`). With no names configured, everything in the agent's namespace counts. Such an operation is
-  `critical`, except on a directly applied typed action with no names configured, where the flag is set and the risk is
-  `high`. When the agent's namespace is unknown, a note says so and the
-  flag is false.
+- **`touches_agent_itself`** is true when the change reaches the agent:
+  - it is on the agent's own Namespace object, or is a deletecollection inside the agent's namespace;
+  - it is on an object in that namespace, or a cluster-scoped object, named like one of the agent's own objects (their
+    pods and ReplicaSets included);
+  - a drain evicts the agent's worker pod;
+  - a `$secretRef` reads a Secret in the agent's namespace;
+  - a deletecollection of a cluster-scoped kind matches the agent's namespace or an object named like the agent's own.
+    It is also true when the selector matches more objects than the snapshot lists by name, because the others cannot
+    be checked.
+
+  The agent's namespace and object names are deployment settings (`K8S_AGENT_SELF_NAMESPACE`, default the worker pod's
+  namespace; `K8S_AGENT_SELF_NAMES`). With no names configured, everything in the agent's namespace counts. Such an
+  operation is `critical`, except on a directly applied typed action with no names configured, where the flag is set and
+  the risk is `high`. When the agent's namespace is unknown, a note says so and the flag is false.
 
 ### 6.5 categories
 
@@ -1936,7 +2040,9 @@ was proposed and the cluster is unchanged. Other fields only when they apply:
 | `asked_for` | the action the request was read as, when its own words do not ask for it, or the typed action that refused |
 | `rejected_operation` | which generic operation (1-based) could not be proposed or was rejected by the dry run |
 | `sealing_key_missing` | `true`: the worker has no sealing key, so sealed proposals cannot be made |
-| `candidates` | objects that could be meant (`"namespace/name"`, or `"namespace/name (Kind)"` for Flux objects) |
+| `candidates` | objects that could be meant (`"namespace/name"`, or `"namespace/name (Kind)"` for a Flux object or a workload that is no Deployment) |
+| `revisions` | the earlier revision numbers still kept (a `rollout_undo` whose revision cannot be settled) |
+| `clamped` | always empty (a `set_resources` that would leave a request above its limit) |
 | `autoscaler` | `{kind, name, min, max}` of the autoscaler that scales the object (a `scale` refused under it: a Deployment, a StatefulSet, or any other kind with a scale subresource) |
 | `current` | the Deployment's replicas and containers' CPU/memory now |
 | `controller` | `{kind, name}` of the object that controls the target and would put its own value back |
@@ -1957,13 +2063,13 @@ was proposed and the cluster is unchanged. Other fields only when they apply:
 | `applied` | What the write returned ([7.2](#72-directly-applied-result-fields), [7.3](#73-sealed-result-fields)), or the retry markers of [section 7.7](#77-retries-and-done-by-someone-else). |
 | `status` | The verified outcome ([section 7.4](#74-status-values)). |
 | `verification` | `{"status", ...}`: the same status and what it was read from (`detail`, `note`, counts, `check`, `rollouts`, ...). Text the cluster wrote in it is fenced. |
-| `drift_notice`, `persistence` | How long the change lasts and where it lives in Git ([section 7.6](#76-drift_notice-and-persistence)); on sealed results only when the proposal had them. |
+| `drift_notice`, `persistence` | How long the change lasts and where it lives in Git ([section 7.6](#76-drift_notice-and-persistence)); on sealed results only when the proposal had them; a retried `delete_pod` or `rollout_undo` that reports its one operation `unknown` ([section 7.7](#77-retries-and-done-by-someone-else)) has neither. |
 | `executed_at` | ISO 8601 UTC. |
 
 ### 7.2 Directly applied result fields
 
 `applied` is the write's answer, names only (for example `{"resource": "Deployment.Scale", "name": "checkout", "generation":
-null, "replicas": 5, "dry_run": false}`); per action it can add fields (`drain`: `evicted`, `gone`, `blocked`, `failed`; a Flux
+null, "replicas": 5, "dry_run": false}`); per action it can add fields (`drain`: `evicted`, `gone`, `blocked`, `failed`; `delete_pod`: `uid`, `deletion_requested`; a Flux
 chain: `operations`, `stopped_at`). Also `requested` and `clamped` (always empty) as in the proposal. `verification` carries
 the counts the status was read from, for example `replicas: {desired, updated, ready, available}`, `waited_seconds`,
 `stable_for_seconds`, `failing` (pods and why), `scheduling` (with `cause`: `node_provisioning_failed` when Cluster Autoscaler
@@ -2028,10 +2134,11 @@ The apply step refuses, the task ends FAILED and nothing is changed, when:
 - the proposal is older than `options.proposal_max_age_hours`, or its `created_at` cannot be read;
 - the cluster changed after the proposal: the object deleted and made again (new uid), the value changed by someone
   else (replicas, a container's resources, for a scale-up any container's CPU/memory, a probe), an autoscaler added,
-  removed or changed, a rollout since a proposed restart, a pod no longer ready beside the one to delete, a pod no longer
+  removed, changed or created again (for a StatefulSet's scale too), a rollout since a proposed restart, a pod no longer ready beside the one to delete, a pod no longer
   owned by the workload the approver saw, a PVC's size, StorageClass expansion or Bound phase, a Flux object's
-  generation, suspension or source revision; for sealed proposals another uid, generation or content, or another set of
-  objects under a selector;
+  generation, suspension or source revision; for sealed proposals another uid, generation or content, another set of
+  objects under a selector, or changed metadata or status items that the change replaces or names by position
+  ([section 5.10](#510-generic-operations-kube_operations));
 - the target already holds what was approved on the first attempt ("it already holds what was approved, done by someone
   else, not this agent");
 - the seal is broken, another proposal's, or does not match the shown `targets` or `created_at`; for a directly applied
@@ -2112,12 +2219,12 @@ A masked or redacted value is never the real one. Writing it back is refused ([s
 ### 8.2 What is scrubbed
 
 On every step result and every free text a read returns: private keys (whole, or cut by a log tail),
-`Authorization`/`Bearer`/`Basic` values, URL userinfo and secret query parameters, Slack and Discord webhook paths, known
+`Bearer` tokens and `Authorization` credentials (`Basic`, `Token`, `Negotiate`, `NTLM`, `ApiKey`), URL userinfo and secret query parameters, Slack and Discord webhook paths, known
 token formats (GitHub, GitLab, Slack, AWS key ids, Google, OpenAI and Anthropic, Stripe, npm, PyPI, Vault, SendGrid,
 Twilio, Docker Hub, JWTs, base64 Docker configs), the value of any key whose name holds a secret word (`password`, `token`,
 `secret`, `api_key`, `passphrase`, `dsn`, `ConnectionString`, `client-key-data`, `AccountKey`, `.dockerconfigjson`, ...; the whole words `pass` and `pw`, a
 last word `auth`, and a `key` that is a secret one: `DB_PASS`, `REDIS_AUTH`, `ENCRYPTION_KEY`, `signing-key`), an AWS secret key near its name, and a random-looking run of 16+ characters close after a secret
-word on the same line. Image digests, uids, Git SHAs and object names stay readable. An unbroken run of more than 1,024
+word on the same line. In free text, a value of 8 or more characters written after such a name (`password=`, `token:`, `secret :=`) is masked unless it is clearly something else: a number, a status word (`required`, `CrashLoopBackOff`), a call or a field in source code, a test id, or an object name, path or URL after a name such as `secretName`, `token_file` or `token_url` (what follows `?` or `#` in it stays masked). Image digests, uids, Git SHAs and object names stay readable. An unbroken run of more than 1,024
 characters (an encoded blob) is masked whole. The `kubectl.kubernetes.io/last-applied-configuration` annotation and
 `managedFields` are removed from every object read. A name/value pair whose name names a secret (a container's env
 entry `{"name": "DB_PASSWORD", "value": ...}`, `key` in place of `name` too) and the argument after a flag that names one
@@ -2134,10 +2241,11 @@ Secrets, and of every `$secretRef` value the run resolved, in plain, base64 and 
 is scrubbed of its namespace's Secrets (best effort). A request through a Node's proxy to a kubelet path that serves one
 pod's output (`containerLogs|run|exec|attach|portForward/<namespace>/<pod>/...`, `logs/pods/<namespace>_<pod>_<uid>/...`,
 `logs/containers/<pod>_<namespace>_<container>-<id>.log`) is scrubbed like an exec into that pod, and not sent when its
-Secrets cannot all be read. The kubelet's `/pods` (every pod on the node in full) is cleaned as a list of Pods and scrubbed
+Secrets cannot all be read (the limits are below). The kubelet's `/pods` (every pod on the node in full) is cleaned as a list of Pods and scrubbed
 of the Secret values of every pod on the node, and not sent when those cannot all be read or the node runs more than 2,000 pods
-(the step fails with "the Secrets of the pods on this node could not all be read (or the node runs more pods than one
-answer scrubs), so the kubelet's answer could not be scrubbed of their values; nothing was sent to the node"). Its answer is
+(the operation is `failed`: "the Secrets of the pods on this node could not all be read (or the node runs more pods, or they
+hold more values, than one answer is scrubbed of), so the kubelet's answer could not be scrubbed of their values; nothing
+was sent to the node"). Its answer is
 read whole (up to 32 MB), cleaned as Pods, and only then bounded to `maxBytes` (`truncated: true` when cut); an answer
 that cannot be read whole or parsed comes back as "[withheld: the kubelet's pod list could not be read whole and parsed as
 Pods, so it could not be cleaned as them]".
@@ -2150,9 +2258,13 @@ cut where a log tail starts. A log larger than one read returns loses its oldest
 Secrets the pod references and of the other Secrets of its namespace): a container's log (`logs`, check_health's
 `previous_log_tail`), a container's termination and waiting messages (in every Pod returned by `get`, `list`, `watch`,
 `describe`, `wait`, check_health and query_resources), and the message of every event about a Pod (`describe`, a list
-or watch of Events, check_health's events, an Event table). When those Secrets cannot all be read, the text is
-withheld, not shown unscrubbed: a log is not read at all (`{"log": null, "withheld": ...}`), and a message reads
-"[withheld: the Secrets this pod can read could not all be read, so this text could not be scrubbed of their values]".
+or watch of Events, check_health's events, an Event table). The text is withheld, not shown unscrubbed, when a Secret
+the pod references or any Secret of its namespace could not be read, or when the pod references more than 200 Secrets,
+the namespace has more than 5,000 (Helm release Secrets not counted) or they hold more than 10,000 values: a log is then
+not read at all (`{"log": null, "withheld": ...}`), and a message reads
+"[withheld: the Secrets this pod can read could not all be read, or hold more values than one answer is scrubbed of, so
+this text could not be scrubbed of their values]". The same limits hold for exec, attach, cp and port-forward: the
+operation is then not sent.
 Details:
 
 - A pod that no longer exists could have read any Secret of its namespace: its events are scrubbed of the
@@ -2467,7 +2579,8 @@ What the agent does not do, and why (every kubectl command is mapped in [K8S_CAP
   deletecollection or delete by selector over at most 5,000 objects; at most 20,000 objects per table (every
   matching row is returned), per list read and per kind in a health check; at most 20 reads per request, 8,000,000 characters
   together; a watch of at most 60 s, 10,000 events and 16 MB; a wait of at most 300 s; exec and
-  port-forward of at most 120 s and 4,000,000 bytes of output; text in what runs at most 16,000 characters; one sealed
+  port-forward of at most 120 s and 4,000,000 bytes of output; output and logs are scrubbed of at most 200 Secrets a pod
+  references, 5,000 Secrets of a namespace and 10,000 values, past which they are withheld ([section 8.2](#82-what-is-scrubbed)); text in what runs at most 16,000 characters; one sealed
   proposal at most 256 KiB of operations; what a proposal shows of its operations at most 262,144 JSON
   characters (256 KiB) in all, past which it is refused, never cut (a larger ConfigMap or CustomResourceDefinition is
   proposed in smaller steps or applied another way; [section 6.3](#63-operations_display) says where the figure comes
@@ -2501,6 +2614,20 @@ was built against and refuse to run, or warn, on a version it does not know. Thi
 | `Pod` tables have six usage columns, and `Pod` and `Container` tables have a default order, shown in `query.sort` (an addition; `k8s.query_result/v1` is unchanged). Tables return every matching row instead of at most 200, and `query.limit` is `null` when the request states no limit (it was 200). | [4.4](#44-query_resources-tables) |
 | Health reports, reads and operation outputs are whole; the shapes are unchanged. A health report has every finding, pod, event group and crash log tail (was 40, 50, 15 and 5). A read returns the whole list or log (was 50 items, 200 lines, 60,000 characters) and a request makes up to 20 reads (was 5). A command's or a proxied answer is up to 4,000,000 bytes (was 64,000). A table cell is up to 4,096 characters (was 500). Results are therefore much larger than before. | [4.3](#43-check_health-pod-health), [4.4](#44-query_resources-tables), [4.5](#45-read_resources-full-reads), [5.10](#510-generic-operations-kube_operations) |
 | A request can state how much it wants, for every capability that returns several things. New: `limits` on a health report, `headLines` on `logs`, `maxEvents` on `describe`, `limit` on `rollout-history`, `api-resources` and a text `raw` answer, `revisions_total`. Events are newest first in tables and in a limited list. A proposal's `diff` is whole unless the proposal would be too large. | [4.8](#48-asking-for-a-limited-quantity), [6.3](#63-operations_display) |
+
+**2026-12-23** (the version stays 0.2.0). A caller adapts to:
+
+- A `refusal` where there used to be a proposal: several containers and none named; a workload that is in another
+  namespace than the one the request names; a workload of another kind than the one the request names
+  ([4.2](#42-find_workload), [5.2](#52-rules-every-typed-action-follows)).
+- A proxied request answered with a redirect is `done`, with `http_status` and `location`; the redirect is not followed.
+  An exec or attach that ends without an exit code is `failed`, and one whose end was lost is `unknown`, not `done`
+  ([5.10](#510-generic-operations-kube_operations)).
+- A write or proxied request whose answer was lost is `unknown`; it is not sent again.
+- An `unresolved` health report has every field of a report, with null counts in `summary`
+  ([4.3](#43-check_health-pod-health)).
+- New fields of reads: `request.sortBy` `newest` / `oldest` and `of` on a list, `part: "first"` on a log read with
+  `headLines` ([4.5](#45-read_resources-full-reads)).
 
 **Reading a status a caller does not know.** Every `action_result.status`, known or not, means the change was or may
 have been sent to the API server, wholly or in part ([section 7.4](#74-status-values)); a confirmed change refused before

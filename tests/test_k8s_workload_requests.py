@@ -133,6 +133,36 @@ def test_an_amount_without_by_or_to_after_a_change_verb_is_asked_back():
     assert asked is None and "State the final value" in problem
 
 
+@pytest.mark.parametrize("prompt,quote,value,total", [
+    # "in" says down only where it belongs to "scale", not before the place, wherever that stands.
+    ("scale up checkout in shop by 2", "by 2", 2, 5),
+    ("scale checkout up in shop by 2", "by 2", 2, 5),
+    ("scale out checkout in shop by 2", "by 2", 2, 5),
+    ("scale the checkout deployment in shop out by 2", "by 2", 2, 5),
+    ("scaling up checkout in the shop cluster by 2", "by 2", 2, 5),
+    ("scale up in shop checkout by 2", "by 2", 2, 5),
+    ("In shop, scale up checkout by 2", "by 2", 2, 5),
+    ("scale up checkout in shop 2x", "2x", 2, 6),
+    ("scale down checkout in shop by 1", "by 1", 1, 2),
+    ("scale in checkout in shop by 1", "by 1", 1, 2),
+    ("scale in the checkout deployment by 1", "by 1", 1, 2),
+    ("scale checkout in by 1", "by 1", 1, 2),
+    ("scale the checkout deployment in shop in by 1", "by 1", 1, 2),
+    # What the request says of the workload is not what it asks for.
+    ("scale up checkout, which is down, by 2", "by 2", 2, 5),
+    ("scale down checkout, traffic went up, by 1", "by 1", 1, 2),
+])
+def test_a_place_or_a_state_is_not_a_direction(prompt, quote, value, total):
+    got, why = amounts.asked(prompt, quote, value, 3, None, "the replica count")
+    assert why is None and got.units == total
+
+
+def test_an_amount_beside_a_place_only_is_asked_back():
+    for prompt in ("scale checkout in shop by 2", "scale checkout in the shop namespace by 2"):
+        got, why = amounts.asked(prompt, "by 2", 2, 3, None, "the replica count")
+        assert got is None and "can be read as" in why
+
+
 def test_a_long_request_is_read_without_failing():
     assert amounts.asked("9" * 5000 + " scale checkout to 4", "to 4", 4, 3, None, "the replica count")[0].units == 4
     assert policy.requested_storage("9" * 5000 + "Gi, expand it to 20Gi")[0]["value"] == "20Gi"
@@ -158,6 +188,12 @@ async def test_added_replicas_are_proposed_as_the_total_with_the_sum_shown(clust
     assert any("3 + 2 = 5" in n for n in pa["notes"])
     absolute = (await _propose("scale checkout to 5", _change(action="scale", replicas=5, replicas_quote="to 5")))["pending_action"]
     assert absolute["requested"] is None and absolute["notes"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_scale_up_in_a_place_is_never_a_scale_down(cluster):
+    pa = (await _propose("scale up checkout in shop by 2", _change(action="scale", replicas=2, replicas_quote="by 2")))["pending_action"]
+    assert pa["before"]["replicas"] == 3 and pa["replicas"] == 5
 
 
 @pytest.mark.asyncio
@@ -246,8 +282,24 @@ _ASKED = {
     "asks_replicas": ["scale checkout up by 2 replicas", "add another replica", "double the replicas of checkout", "scale checkout down to zero"],
     "asks_disk_size_change": ["give pvc data-db-0 10Gi more", "add another 10Gi to pvc data-db-0", "double pvc data-db-0"],
 }
+# A negation is about the state it stands beside, not about the change after it.
+_ASKED["asks_restart"] = [
+    *_ASKED.get("asks_restart", []),
+    "checkout is not ready restart it", "if not healthy restart checkout", "it's not up so restart checkout", "checkout can't start so restart it",
+    "checkout is not responding restart it", "we are ready to restart checkout", "checkout is not healthy, I want to restart it", "checkout isn't up and we need to restart it",
+    "don't forget to restart checkout", "please do not hesitate to restart checkout", "checkout never became ready; restart checkout", "Isn't it time to restart checkout? please do",
+    "no pods are ready, so go ahead and restart checkout", "checkout can't connect to db restart it",
+]
 _NOT_ASKED = {
     "asks_restart": [
+        "please don't restart checkout", "never restart checkout", "no need to restart checkout", "checkout is not ready, but do not restart it",
+        "cannot restart checkout", "don't just restart it",
+        "We are not ready to restart checkout yet. What would it affect?", "It is not ok to restart checkout right now, tell me what is wrong first",
+        "we are not yet ready to restart checkout", "checkout isn't ready for a restart yet", "It's not a good idea to restart checkout now", "It would be unsafe to restart checkout",
+        "we are not allowed to restart checkout", "nobody is ready to restart checkout", "we are not ready to go ahead with the restart of checkout", "it is too early to restart checkout",
+        "we no longer need to restart checkout",
+        "it's not safe to restart checkout", "it is not fine to restart checkout", "do not then restart checkout", "don't live restart checkout",
+        "please do not up and restart checkout",
         "the restart of checkout failed", "after restarting it works", "should I restart checkout?", "what happens if I restart checkout?",
         "does checkout need to be restarted?", "checkout does not need to be restarted", "we had to restart it twice", "it was fixed by restarting it",
         "do not go ahead with the restart of checkout", "the container should be restarted by the kubelet", "someone triggered a restart", "the restart failed for deployment checkout",
@@ -606,3 +658,173 @@ def test_a_new_pod_takes_its_native_sidecars_requests_too():
     node = {"name": "n", "allocatable": {"cpu": "4", "memory": "8Gi"}, "labels": {}, "taints": [], "ready": True}
     cap = capacity.resource_cap([node], [], template, 0.0, container="app", wanted={"cpu": 1000})
     assert cap["cpu"]["other_containers_requests"] == "500m"
+
+
+# ---------------------------------------------------------------- several changes, and the container a change is of
+
+
+@pytest.mark.parametrize("action,prompt,change,left", [
+    ("set_env", "set env LOG_LEVEL=debug on checkout and scale it to 5 replicas", {"env": [{"name": "LOG_LEVEL", "value": "debug"}]}, ["replicas"]),
+    ("label", "label deployment checkout team=a and restart it", {"labels": [{"key": "team", "value": "a"}]}, ["restart"]),
+    ("expose", "expose checkout on port 80 and scale it to 5 replicas", {}, ["replicas"]),
+    ("set_service_account", "set the service account of checkout to robot and scale it to 5 replicas", {}, ["replicas"]),
+    # What the change brings with it, and what is only its data, is no second change.
+    ("set_env", "set env LOG_LEVEL=debug on checkout and restart it", {"env": [{"name": "LOG_LEVEL", "value": "debug"}]}, []),
+    ("set_env", "set env REPLICAS=3 on checkout", {"env": [{"name": "REPLICAS", "value": "3"}]}, []),
+    ("set_env", "set env REPLICAS to 3 on checkout and scale it to 3 replicas", {"env": [{"name": "REPLICAS", "value": "3"}]}, ["replicas"]),
+    ("label", "add the label restart=true to checkout", {"labels": [{"key": "restart", "value": "true"}]}, []),
+    ("annotate", 'annotate deployment checkout kubernetes.io/change-cause="set image to 1.4"',
+     {"annotations": [{"key": "kubernetes.io/change-cause", "value": "set image to 1.4"}]}, []),
+    ("autoscale", "autoscale checkout between 2 and 5 replicas at 70% cpu", {}, []),
+])
+def test_what_an_action_leaves_out_of_a_request(action, prompt, change, left):
+    assert propose_change._left_out(action, prompt, change) == left
+
+
+@pytest.mark.parametrize("prompt,change", [
+    ("set env LOG_LEVEL=debug on checkout and scale it to 5 replicas", {"action": "set_env", "env": [{"name": "LOG_LEVEL", "value": "debug"}]}),
+    ("label deployment checkout team=a and scale it to 5 replicas", {"action": "label", "labels": [{"key": "team", "value": "a"}]}),
+])
+@pytest.mark.asyncio
+async def test_a_scale_beside_a_change_that_states_its_values_is_not_dropped(cluster, prompt, change):
+    op = {"verb": "patch", "kind": "Deployment", "namespace": "shop", "name": "checkout", "body": {"spec": {"replicas": 5}, "metadata": {"labels": {"team": "a"}}}}
+    llm = ScriptedLLM(_change(**change), _operations(op))
+    result = await propose_change.run(_ctx("propose_change", prompt, results=_resolved("checkout"), llm=llm))
+    assert len(llm.prompts) == 2 and "OPERATIONS_JSON" in llm.prompts[1]
+    assert "pending_action" not in result or result["pending_action"]["action"] == "kube_operations"
+
+
+def _containers(cluster, *names, init=()):
+    spec = _obj(cluster, "Deployment", "checkout")["spec"]["template"]["spec"]
+    first = spec["containers"][0]
+    spec["containers"] = [{**first, "name": name} for name in names]
+    if init:
+        spec["initContainers"] = [{"name": name, "image": "registry.example/tool:1", "resources": {"limits": {"memory": "128Mi"}}} for name in init]
+
+
+@pytest.mark.parametrize("change,words", [
+    ({"action": "set_resources", "resources": {"limits": {"memory": {"value": "3Gi", "quote": "memory limit to 3Gi"}}}}, "set the memory limit to 3Gi on {}checkout"),
+    ({"action": "set_startup_probe", "startup_seconds": 1200, "startup_seconds_quote": "20 minutes", "startup_time": {"value": "20m", "quote": "20 minutes"}},
+     "give {}checkout 20 minutes to start, add a startup probe"),
+])
+@pytest.mark.asyncio
+async def test_one_of_several_containers_is_the_one_the_request_names(cluster, change, words):
+    _containers(cluster, "app", "proxy")
+    asked = _change(**change, container="proxy")
+    refused = (await _propose(words.format(""), asked))["refusal"]
+    assert refused["containers"] == ["app", "proxy"] and "name one of: app, proxy" in refused["reason"]
+    named = await _propose(words.format("container proxy of "), asked)
+    assert "name one of" not in (named.get("refusal") or {}).get("reason", "")
+
+
+def _default_container(cluster, name):
+    _obj(cluster, "Deployment", "checkout")["spec"]["template"]["metadata"]["annotations"] = {"kubectl.kubernetes.io/default-container": name}
+
+
+_MEMORY = {"action": "set_resources", "resources": {"limits": {"memory": {"value": "3Gi", "quote": "to 3Gi"}}}}
+
+
+@pytest.mark.parametrize("names,default,said,chosen,container", [
+    # The annotation, whatever word the model reported; a container of that very name comes first.
+    (("server", "proxy"), "server", "main container", "server", "server"), (("server", "proxy"), "server", "primary container", None, "server"),
+    (("server", "proxy"), "server", "app container", "app", "server"), (("main", "server"), "server", "main container", "main", "main"),
+    (("app", "server"), "server", "app container", "app", "app"),
+    # No annotation: the only one called so.
+    (("app", "proxy"), None, "main container", "app", "app"),
+    # Not clear, or not what the model chose.
+    (("server", "proxy"), None, "main container", "server", None), (("app", "main", "proxy"), None, "primary container", "app", None),
+    (("server", "proxy"), "gone", "main container", "server", None), (("server", "proxy"), "server", "main container", "proxy", None),
+])
+@pytest.mark.asyncio
+async def test_the_main_container_is_the_one_the_workload_says(cluster, names, default, said, chosen, container):
+    _containers(cluster, *names)
+    if default:
+        _default_container(cluster, default)
+    result = await _propose(f"set the memory limit of checkout's {said} to 3Gi", _change(**_MEMORY, container=chosen))
+    if container:
+        assert result["pending_action"]["container"] == container
+    else:
+        assert "Which container to change is not clear" in result["refusal"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_main_container_left_alone_is_not_the_one_changed(cluster):
+    _containers(cluster, "server", "proxy")
+    _default_container(cluster, "server")
+    result = await _propose("set the memory limit of checkout to 3Gi but leave the main container as it is", _change(**_MEMORY))
+    assert "Which container to change is not clear" in result["refusal"]["reason"]
+
+
+@pytest.mark.parametrize("change,prompt", [
+    ({"action": "set_image", "tag": "1.5"}, "set the image of checkout's main container to tag 1.5"),
+    ({"action": "set_env", "env": [{"name": "LOG_LEVEL", "value": "debug"}]}, "set env LOG_LEVEL=debug on the main container of deployment checkout"),
+    ({"action": "set_startup_probe", "startup_time_quote": "20 minutes to start"}, "give checkout's main container 20 minutes to start, add a startup probe"),
+])
+@pytest.mark.parametrize("chosen", ["server", "main", None])
+@pytest.mark.asyncio
+async def test_the_main_container_is_read_alike_for_every_change_of_one_container(cluster, change, prompt, chosen):
+    _containers(cluster, "server", "proxy")
+    _default_container(cluster, "server")
+    pa = (await _propose(prompt, _change(**change, container=chosen)))["pending_action"]
+    assert "server" in json.dumps(pa["after"]) + str(pa.get("container")) and "proxy" not in json.dumps(pa["after"])
+
+
+@pytest.mark.parametrize("prompt,container", [
+    ("set the memory limit of init container migrate in deployment checkout to 256Mi", "migrate"),
+    ("set the memory limit of the migrate container in deployment checkout to 256Mi", None),
+    ("set the memory limit of the init container of deployment checkout to 256Mi", None),
+])
+@pytest.mark.asyncio
+async def test_an_init_containers_change_is_written_out(cluster, prompt, container):
+    _containers(cluster, "app", init=("migrate",))
+    body = {"spec": {"template": {"spec": {"initContainers": [{"name": "migrate", "resources": {"limits": {"memory": "256Mi"}}}]}}}}
+    op = {"verb": "patch", "kind": "Deployment", "namespace": "shop", "name": "checkout", "patch_type": "strategic", "body": body}
+    change = _change(action="set_resources", container=container, resources={"limits": {"memory": {"value": "256Mi", "quote": "256Mi"}}})
+    llm = ScriptedLLM(change, _operations(op))
+    pa = (await propose_change.run(_ctx("propose_change", prompt, results=_resolved("checkout"), llm=llm)))["pending_action"]
+    assert pa["action"] == "kube_operations" and "initContainers" in json.dumps(pa["dry_run"])
+
+
+@pytest.mark.parametrize("prompt", [
+    "set the memory limit of container app in deployment checkout to 3Gi",
+    "the init container of checkout is fine; set the memory limit of checkout to 3Gi",
+])
+@pytest.mark.asyncio
+async def test_a_regular_container_beside_an_init_container_stays_a_typed_change(cluster, prompt):
+    _containers(cluster, "app", init=("migrate",))
+    change = _change(action="set_resources", container="app" if "container app" in prompt else None, resources={"limits": {"memory": {"value": "3Gi", "quote": "to 3Gi"}}})
+    pa = (await _propose(prompt, change))["pending_action"]
+    assert (pa["action"], pa["container"]) == ("set_resources", "app")
+
+
+@pytest.mark.parametrize("prompt,chosen,container", [
+    # Left alone: never the one, and with one other that one is meant.
+    ("Set the memory limit to 3Gi on checkout, not on the proxy container", "proxy", "app"), ("Set the memory limit to 3Gi on checkout, not on the proxy container", None, "app"),
+    ("Set the memory limit of checkout to 3Gi but leave the proxy as it is", "proxy", "app"), ("Set the memory limit of checkout to 3Gi, except for proxy", None, "app"),
+    ("Set the memory limit of checkout to 3Gi. The proxy must not be changed.", "proxy", "app"), ("Set the memory limit to 3Gi for proxy in checkout, not for app", "app", "proxy"),
+    # Asked for, whatever else stands beside its name.
+    ("Set the memory limit to 3Gi for the proxy container of checkout, not for app", "proxy", "proxy"), ("When proxy in checkout runs out of memory it can't start, set its memory limit to 3Gi", "proxy", "proxy"),
+    # Said to be fine, or not said at all: not clear.
+    ("Set the memory limit of checkout to 3Gi. Its proxy container is healthy.", "proxy", None), ("Set the memory limit of checkout to 3Gi", "proxy", None),
+    ("Set the memory limit of checkout to 3Gi, not on app and not on proxy", "proxy", None),
+])
+@pytest.mark.asyncio
+async def test_a_container_the_request_leaves_alone_is_not_the_one_changed(cluster, prompt, chosen, container):
+    _containers(cluster, "app", "proxy")
+    result = await _propose(prompt, _change(**_MEMORY, container=chosen))
+    if container:
+        assert result["pending_action"]["container"] == container
+    else:
+        assert "Which container to change is not clear" in result["refusal"]["reason"]
+
+
+@pytest.mark.parametrize("change,prompt", [
+    ({"action": "set_image", "tag": "1.5"}, "set the image of checkout to tag 1.5, not on the proxy container"),
+    ({"action": "set_env", "env": [{"name": "LOG_LEVEL", "value": "debug"}]}, "set env LOG_LEVEL=debug on deployment checkout, not on the proxy container"),
+])
+@pytest.mark.parametrize("chosen", ["proxy", None])
+@pytest.mark.asyncio
+async def test_a_container_left_alone_is_read_alike_for_every_change(cluster, change, prompt, chosen):
+    _containers(cluster, "app", "proxy")
+    after = json.dumps((await _propose(prompt, _change(**change, container=chosen)))["pending_action"]["after"])
+    assert "app" in after and "proxy" not in after
