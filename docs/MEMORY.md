@@ -8373,10 +8373,28 @@ percentages of the pods agree with their containers'. Two findings:
 
 Verified (the fix): unit suite on Python 3.12, 6264 passed, 114 skipped. The query capability with claude-haiku-5-5
 over a fake cluster, 8 requests four times each: columns right 32 of 32; in 3 of them the model had narrowed and the code put the
-columns back. The live scenario `count_pods_usage` now checks the columns, and `query_only_columns` is new; neither has been run on
-test with the fix yet.
+columns back. The live scenario `count_pods_usage` now checks the columns, and `query_only_columns` is new.
 
-Not verified: no run through ARI chat, none on a cluster without metrics-server (unit test only), the memory for several of the largest results at once was not measured in
+Verified (the fix, deployed on test, images `2612240330-test`): nine listing scenarios of the live script passed, those two among them.
+The requests above and two that ask for only some columns, 14 in all, four times each: 54 of 56 came back as tables, all with the right
+columns, rows and order (the code put the columns back in 4 of them); the other two were "sorted by memory usage" answered by `top`.
+
+Verified (through mcp-service on test, 2026-12-24): its image `2612231945-test` has its side of this ticket (stg and main do not yet).
+17 read-only messages to its `/api/v1/message` with claude-haiku-4-5, not typed in the ARI chat page: 15 reached the agent, and all 15
+answers were complete tables (up to 276 pods): the four % columns, most restarts first, and only the stated order when there is one;
+"only name and restarts" shows just those, and images and owner when asked for next. The other two ("list the pods of system TST", "all
+pods in the cluster of system TST") ended in a question back from its coordinator, before the agent was called; with "Kubernetes cluster
+of system TST" they worked. K8S_AGENT_INTERFACE.md 4.4 and 10.1 now list the columns, give an example and say that a listing
+by CPU or memory use can be a `top` read.
+
+Verified (ARI chat page on test, signed in, System set to TST, 2026-12-24): with the system named in the message, or given when the chat
+asks for it, every listing came back as a table in the page with the right columns and order: a namespace (112 pods), the whole
+cluster (274), usage, by age (oldest first), by memory (highest first), per container (122), and only name and restarts. Seen on
+the chat's side, not the agent's: the system chosen in the page's System list does not reach mcp-service (its handshake log
+has no `system_name`), so a message that does not name one is answered with "which system?", and so is "list the pods of system
+TST"; asked to also show images and owner, it wrote its own 93-row copy of the table above the complete one (112), and took 88 s.
+
+Not verified: no run on a cluster without metrics-server (unit test only), the memory for several of the largest results at once was not measured in
 the container, and a large command output was tested only with fakes.
 
 ## 2026-12-23 - Second full review of the k8s agent, and the fixes (II-25901)
