@@ -8407,7 +8407,8 @@ requests without a place, "web can't reach the api in namespace staging" expects
 were readable are masked, and the test of a request whose answer is lost uses a proxied GET, since plain reads are asked again.
 
 Memory: the API holds a result several times while publishing it. A table of 20,000 rows brought it to about 450 MB, three at
-once to about 590 MB (on a laptop). test runs it with 512Mi; 1Gi is the safer value, to be set in the fluxcd repos.
+once to about 590 MB (on a laptop). test ran it with 512Mi and has 1Gi since the same day (test-fluxcd); the other environments
+need the same in their fluxcd repos.
 
 Verified: unit suite on Python 3.12, 6216 passed, 114 skipped. `tests/integration/fullstack`: 45 passed. `tests/integration/kind` on a
 local 3-node cluster: 66 passed. Both integration runs were before the last fix below, which only touches `table_filters.py`.
@@ -8423,10 +8424,24 @@ An earlier, stopped run had one failure, `late_pvc_terminating` with an HTTP 500
 `kubectl proxy` had logged a reset connection at that moment; it passed in the full run and in the last one.
 
 After that run: a redirect's `Location` is shown only when it is written as a URL, since a pod writes it, and Secret values are
-masked in their percent-encoded forms too (`client._shown_location`, `scrub_forms`). Unit tests only, not run live.
+masked in their percent-encoded forms too (`client._shown_location`, `scrub_forms`). Unit tests: the full suite on this branch, 6227
+passed, 114 skipped. The full live run below is on images that have this change, and its `proxy_redirect` passed: a pod's redirect
+comes back with its location and is not followed. A location that is not a URL, and the percent-encoded forms, have unit tests only.
+The two integration suites were not run again after it.
 
-Left on test: the fixtures in `ari-k8s-e2e`. The hand-set images were replaced by `2612231157-test` the same day, which does not have
-these fixes yet.
+Verified (live on test, the images Jenkins built from the `test` branch after the merge, API memory limit now 1Gi in test-fluxcd): the same
+command, all 240 scenarios, none skipped: 238 passed, 2 failed, and both passed when run again right after. Neither failure reached the
+agent:
+
+- `late_autoscaler_changed_hpa`, HTTP 503: a push to `test` made Flux replace the API pod at that moment (the API has one replica
+  and the Recreate strategy). The run started on `2612231303-test` and went on with `2612231348-test`, which differs only in the
+  CVE agent.
+- `node_label`, HTTP 500: the local `kubectl proxy` logged a reset connection to the API server, and the API logged no such request.
+
+Hold pushes to `test` during a live run, about three and a half hours: each one replaces the pods.
+
+Left on test: the fixtures in `ari-k8s-e2e` and the StorageClass `ari-k8s-e2e-expand`, with no drift from the manifests. No node is
+cordoned or holds a test label or taint, and the writes switch is on.
 
 Not verified: a websocket through an HTTP proxy, a cluster that speaks only the older websocket protocol (v4), and the API's memory in the
 container with several of the largest results at once.
