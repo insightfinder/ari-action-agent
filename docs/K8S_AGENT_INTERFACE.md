@@ -694,6 +694,16 @@ Any kind the API server serves can be listed. Named as the request names it: a k
 container of every pod not Succeeded or Failed, with CPU/memory request, limit, usage, and usage as % of request and
 limit.
 
+**Columns of a pod or container listing**, in this order (any of them may be `null`):
+
+| Kind | Columns (type) |
+|---|---|
+| `Pod` | `namespace`, `name`, `status`, `phase`, `ready` (string, "1/2"), `restarts` (integer, summed over its containers), `node`, `owner_kind`, `owner`, `images` (one string, comma-separated), `created_at` (timestamp), `cpu_usage` (cpu), `cpu_usage_pct_of_request`, `cpu_usage_pct_of_limit` (percent), `memory_usage` (memory), `memory_usage_pct_of_request`, `memory_usage_pct_of_limit` (percent) |
+| `Container` | `namespace`, `pod`, `container`, `owner_kind`, `owner`, `node`, `ready` (boolean), `restarts` (integer), then for `cpu` and for `memory`: `<r>_request`, `<r>_limit`, `<r>_usage`, `<r>_usage_pct_of_request`, `<r>_usage_pct_of_limit` |
+
+"List the pods ... with their CPU and memory usage" is kind `Pod`. `Container` is for a request per container ("each container's
+CPU and memory") and for the configured requests and limits. There is no `age` column: "sorted by age" is a sort by `created_at`.
+
 **Usage on a Pod row.** A `Pod` table has six usage columns, named and typed as the `Container` table's: `cpu_usage` and
 `memory_usage` are the sum over the pod's containers; `cpu_usage_pct_of_request`, `cpu_usage_pct_of_limit`,
 `memory_usage_pct_of_request` and `memory_usage_pct_of_limit` are the **highest** value among its containers (a container
@@ -708,12 +718,20 @@ and `gaps` has a line starting "usage columns are empty:". The configured reques
 `memory_usage_pct_of_limit`, `cpu_usage_pct_of_limit`, `memory_usage_pct_of_request`, `cpu_usage_pct_of_request`, all
 descending, `null` last. It is applied before any cut, also to a limit the request states ("list 10 pods" gives
 the 10 with the most restarts), and `query.sort` shows it like a stated sort. A stated order replaces it whole. `Event`
-tables are sorted by `last_seen`, newest first. Other kinds have no default order (`query.sort` is empty).
+tables are sorted by `last_seen`, newest first. Other kinds have no default order (`query.sort` is empty). A stated sort by a
+column the table does not have is listed in `ignored`, and the default order applies.
 
 **Every column comes back.** Mentioning a column hides no other: "list the pods in namespace shop with their CPU and memory
 usage" has every column of the kind. A table has fewer only when the request asks for only some: "only the name and status",
 "names only", "the columns name, node and restarts", "... and nothing else". The columns that name the object (`namespace`,
-`name`, `pod`, `container`) are always there.
+`name`, `pod`, `container`) are always there. A caller that shows fewer columns picks them from the whole table, and does not
+write its choice into the request.
+
+**A listing by CPU or memory use can come back as another artifact.** "List the pods in namespace shop sorted by memory usage"
+is planned either as this table (`query_result`, sorted by `memory_usage`) or as a `top` read (`resources`,
+[section 4.5](#45-read_resources-full-reads)); the same text can give either. "Top 5 pods by memory" is always the `top` read. Handle
+both: a `top` row has only `namespace`, `name`, `cpu` and `memory` (and both as numbers), without status, restarts or, for pods,
+percentages.
 
 "The latest", "the last" or "the oldest N `<kind>`" returns the N newest or oldest by creation time (events: by last
 seen). For a kind whose table has no time column, the rows are put in that order and `notes` says so. A ranking by a column
@@ -727,11 +745,11 @@ other than CPU or memory use ("top 5 pods by restarts") is a table sorted by tha
 | `kind`, `api_version` | The kind listed and its apiVersion (`null` for `Container`). |
 | `source` | `catalog` (the agent's own columns for a common kind), `server_table` (the columns the API server prints for the kind, as `kubectl get -o wide`, a custom resource's `additionalPrinterColumns` included), or `fields` (the server prints no table: name, namespace, age and the object's top-level scalar fields, `spec.<key>` and `status.<key>`). |
 | `query` | As applied: `namespace`, `all_namespaces`, `label_selector`, `filters: [{column, op, value, value_is_column?}]`, `sort: [{column, desc}]`, `limit` (`null` when the request states none). `op` is one of `=`, `!=`, `>`, `>=`, `<`, `<=`, `contains`, `not_contains`. `value` is as applied: `1GB` becomes `1G`, a duration on a time column becomes the moment it means (said in `notes`), `null` means not set; `value_is_column: true` compares with another column of the same row (`ready` `<` `replicas`). |
-| `ignored` | A list of strings. Parts of the model's query that were not applied, each with why. A namespace, label selector, filter value or limit is applied only when the request states it in its own words (a limit: as how many to return); `options.namespace` is applied as the caller's default, with a note, except when the request asks for every namespace ("all namespaces", `-A`, `--all-namespaces`, "every namespace", "across the cluster", "cluster-wide"): then `all_namespaces` is true and `notes` says the default was not applied. Null, true/false, 0 and another column's name need not be stated. A filter that cannot be compared with its column is listed here with the reason, never applied as matching nothing. A column that does not exist is listed here with the real column names. Columns the model picked though the request does not ask for only those are listed here too, and every column is returned. |
+| `ignored` | A list of strings. Parts of the model's query that were not applied, each with why. A namespace, label selector, filter value or limit is applied only when the request states it in its own words (a limit: as how many to return); `options.namespace` is applied as the caller's default, with a note, except when the request asks for every namespace ("all namespaces", `-A`, `--all-namespaces`, "every namespace", "across the cluster", "cluster-wide"): then `all_namespaces` is true and `notes` says the default was not applied. Null, true/false, 0 and another column's name need not be stated. A filter that cannot be compared with its column is listed here with the reason, never applied as matching nothing. A column that does not exist is listed here with the real column names. Columns the model picked though the request does not ask for only those are listed here too, and every column is returned. An entry is information about how the request was read, not an error. |
 | `columns` | Column names, once: every column of the kind, unless the request asks for only some. `namespace` (namespaced kinds), `name`, the server's columns by header (lower case, other characters as `_`, at most 60 characters, at most 40 columns), `created_at`. |
 | `column_types` | One type per column, same order (table below). |
 | `rows` | Lists in column order; `null` for a missing value, never NaN. A cell is at most 4,096 characters. |
-| `matched`, `returned`, `truncated` | Rows that matched, rows returned, whether rows were cut. Every matching row is returned unless the request states a limit; there is no fixed cap, so expect thousands of rows on a large cluster. The one other cut is a table too large for one result (past roughly 20,000 pods): `truncated` is true and `notes` says "the table is larger than one result can carry". |
+| `matched`, `returned`, `truncated` | Rows that matched, rows returned, whether rows were cut. Every matching row is returned unless the request states a limit; there is no fixed cap (it was 200 rows), so expect thousands of rows on a large cluster. The one other cut is a table too large for one result (past roughly 20,000 pods): `truncated` is true and `notes` says "the table is larger than one result can carry". |
 | `gaps` | A list of strings. A kind the agent may not list (403), the cluster serves in no version (404; a common kind served only in another version is listed as `server_table`, with a note), metrics unavailable, or more objects than one listing reads (20,000; then `truncated` is true and `matched` counts only those read). Never an empty table in place of an error. |
 | `notes` | Plain notes (for example "nothing of this kind matched in namespace shop"). |
 
@@ -2413,6 +2431,28 @@ Response: `{"task": {"id": "9c0e...", "contextId": "41aa...", "status": {"state"
 }
 ```
 
+A pod listing, request text "list the pods in namespace shop with their CPU and memory usage": the task completes with one
+`query_result`. Every column is there and, since the request states no order, `query.sort` holds the default one. The second pod has no
+memory limit; the third has no metrics.
+
+```json
+{"schema": "k8s.query_result/v1", "kind": "Pod", "api_version": "v1", "source": "catalog",
+ "query": {"namespace": "shop", "all_namespaces": false, "label_selector": null, "filters": [], "limit": null,
+           "sort": [{"column": "restarts", "desc": true}, {"column": "memory_usage_pct_of_limit", "desc": true},
+                    {"column": "cpu_usage_pct_of_limit", "desc": true}, {"column": "memory_usage_pct_of_request", "desc": true},
+                    {"column": "cpu_usage_pct_of_request", "desc": true}]},
+ "columns": ["namespace", "name", "status", "phase", "ready", "restarts", "node", "owner_kind", "owner", "images", "created_at",
+             "cpu_usage", "cpu_usage_pct_of_request", "cpu_usage_pct_of_limit",
+             "memory_usage", "memory_usage_pct_of_request", "memory_usage_pct_of_limit"],
+ "column_types": ["string", "string", "string", "string", "string", "integer", "string", "string", "string", "string", "timestamp",
+                  "cpu", "percent", "percent", "memory", "percent", "percent"],
+ "rows": [
+   ["shop", "checkout-1", "Running", "Running", "2/2", 4.0, "node-a", "ReplicaSet", "checkout-5c69", "shop/checkout:1.4, shop/proxy:2.0", "2026-12-23T17:49:26Z", "200m", 40.0, 20.0, "960Mi", 185.5, 92.8],
+   ["shop", "cart-1", "Running", "Running", "1/1", 0.0, "node-b", "ReplicaSet", "cart-7f6d", "shop/cart:2.1", "2026-12-17T09:22:27Z", "94m", 94.0, 23.5, "300Mi", 58.6, null],
+   ["shop", "report-x2x", "Completed", "Succeeded", "0/1", 0.0, "node-b", "Job", "report", "shop/report:1.0", "2026-12-24T01:00:00Z", null, null, null, null, null, null]],
+ "matched": 3.0, "returned": 3.0, "truncated": false, "ignored": [], "gaps": [], "notes": []}
+```
+
 ### 10.2 A typed change: proposal, confirmation, result
 
 Request text "scale checkout in namespace shop to 5 replicas". The task ends paused:
@@ -2634,8 +2674,14 @@ was built against and refuse to run, or warn, on a version it does not know. Thi
 - New fields of reads: `request.sortBy` `newest` / `oldest` and `of` on a list, `part: "first"` on a log read with
   `headLines` ([4.5](#45-read_resources-full-reads)).
 
-**2026-12-24** (the version stays 0.2.0). A table has every column unless the request asks for only some; before, a request that
-mentioned usage sometimes got only the usage columns ([4.4](#44-query_resources-tables)).
+**2026-12-24** (the version stays 0.2.0). For listings, all in [4.4](#44-query_resources-tables):
+
+- A table has every column unless the request asks for only some; before, a request that mentioned usage sometimes got only
+  the usage columns. A choice the model made on its own is named in `ignored`.
+- Now written down, not new: the columns of a pod and a container listing, that a listing by CPU or memory use can come back
+  as a `top` read, and an example of a pod listing ([10.1](#101-a-read)).
+- A caller built before the usage columns: pod listings have six more columns, are sorted by the agent (`query.sort` is not
+  empty), and are no longer cut at 200 rows; `Event` tables are newest first.
 
 **Reading a status a caller does not know.** Every `action_result.status`, known or not, means the change was or may
 have been sent to the API server, wholly or in part ([section 7.4](#74-status-values)); a confirmed change refused before
