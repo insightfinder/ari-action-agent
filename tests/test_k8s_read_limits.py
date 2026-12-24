@@ -177,6 +177,166 @@ def test_a_proxied_answer_that_never_ends_is_cut_at_its_deadline(serve, monkeypa
     assert time.monotonic() - started < 4 and out["truncated"] is True and 0 < len(out["body"]) < 20
 
 
+def _numbered(count):
+    def log(query, stop):
+        for start in range(0, count, 1000):
+            yield "".join(f"line {i} of the log\n" for i in range(start, min(start + 1000, count))).encode()
+
+    return log
+
+
+@pytest.mark.asyncio
+async def test_a_log_is_read_whole(serve):
+    server = serve({"/api/v1/namespaces/shop/pods/p/log": _numbered(20_000)})
+    log = await server.kube.pod_logs("shop", "p")
+    assert log.cut is False and "line 0 of" in log and "line 19999 of" in log and log.count(" of the log") == 20_000
+    assert server.requests[-1]["query"] == {}  # no tailLines, no limitBytes
+    await server.kube.pod_logs("shop", "p", container="app", previous=True, tail_lines=5000, since_seconds=60, timestamps=True)
+    assert server.requests[-1]["query"] == {"container": ["app"], "previous": ["true"], "tailLines": ["5000"], "sinceSeconds": ["60"], "timestamps": ["true"]}
+
+
+@pytest.mark.asyncio
+async def test_a_log_larger_than_is_kept_loses_its_oldest_lines(serve):
+    server = serve({"/api/v1/namespaces/shop/pods/p/log": _numbered(20_000)})
+    log = await server.kube.pod_logs("shop", "p", max_bytes=100_000)
+    lines = log.split("\n")[1:-2]
+    assert log.cut is True and lines[-1] == "line 19999 of the log" and len("\n".join(lines)) <= 100_000
+    # It starts at a line: a value cut in the middle of one could not be scrubbed.
+    first = int(lines[0].split()[1])
+    assert lines == [f"line {i} of the log" for i in range(first, 20_000)] and first > 10_000
+
+
+@pytest.mark.asyncio
+async def test_the_first_lines_of_a_log_are_read_from_its_start(serve):
+    server = serve({"/api/v1/namespaces/shop/pods/p/log": _numbered(200_000)})
+    log = await server.kube.pod_logs("shop", "p", max_bytes=100_000, head_lines=2)
+    assert log.cut is False and log.split("\n")[1:-1] == ["line 0 of the log", "line 1 of the log"]
+    # More of them than are kept: whole lines, from the first.
+    log = await server.kube.pod_logs("shop", "p", max_bytes=100_000, head_lines=150_000)
+    lines = log.split("\n")[1:-1]
+    assert log.cut is True and lines == [f"line {i} of the log" for i in range(len(lines))] and 90_000 < len("\n".join(lines)) <= 100_000
+    short = serve({"/api/v1/namespaces/shop/pods/p/log": _numbered(3)})
+    log = await short.kube.pod_logs("shop", "p", head_lines=10)
+    assert log.cut is False and log.count(" of the log") == 3
+
+
+@pytest.mark.asyncio
+async def test_a_read_of_the_first_lines_loses_its_last_ones_when_it_is_too_large(cluster):
+    cluster.logs["checkout-1"] = "".join(f"line {i}\n" for i in range(5000))
+    out = await kube_read.kube_read({"verb": "logs", "namespace": "shop", "name": "checkout-1", "headLines": 4000}, 5_000)
+    lines = out["log"].split("\n")
+    assert cluster.log_calls[-1]["head_lines"] == 4000 and out["truncated"] is True and out["part"] == "first" and len(json.dumps(out)) <= 5_000
+    assert lines[1:4] == ["line 0", "line 1", "line 2"] and "later characters left out" in lines[-2] and lines[-1].startswith("<<<END")
+
+
+def _dated(count, page=500, kind="Event", size=0):
+    """A list served in pages by name, each object newer than the one before."""
+    def pages(query, stop):
+        at = int(query.get("continue", ["0"])[0])
+        items = [{"kind": kind, "metadata": {"name": f"o-{i:06d}", "namespace": "shop", "creationTimestamp": f"2026-05-{1 + i // 86400:02d}T{i // 3600 % 24:02d}:{i // 60 % 60:02d}:{i % 60:02d}Z"},
+                  "message": "words " * (size // 6)} for i in range(at, min(at + page, count))]
+        yield json.dumps({"items": items, "metadata": {"continue": str(at + page)} if at + page < count else {}}).encode()
+
+    return pages
+
+
+EVENTS = catalog.custom("", "v1", "events", "Event", True, ("get", "list", "watch"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [EVENTS, CONFIGMAPS])
+async def test_the_newest_objects_are_found_on_every_page(serve, kind, monkeypatch):
+    server = serve({f"/api/v1/namespaces/shop/{kind.plural}": _dated(3000, kind=kind.name, size=600)})
+    # Far fewer characters than the list has: what is kept is bounded, not what is looked at.
+    out = await kube_read._first_by_time(server.kube, kind, "shop", (None, None), {"limit": 3}, 20_000, "newest")
+    assert [i["metadata"]["name"] for i in out["items"]] == ["o-002999", "o-002998", "o-002997"]
+    assert out["of"] == 3000 and out["incomplete"] is False and "note" not in out and "truncated" not in out
+    out = await kube_read._first_by_time(server.kube, kind, "shop", (None, None), {"limit": 1000}, 20_000, "newest")
+    assert out["items"][0]["metadata"]["name"] == "o-002999" and out["truncated"] is True and 10 < out["returned"] == len(out["items"]) < 40
+    monkeypatch.setattr(kube_read.read, "MAX_LISTED", 1000)
+    out = await kube_read._first_by_time(server.kube, kind, "shop", (None, None), {"limit": 3}, 20_000, "newest")
+    assert out["items"][0]["metadata"]["name"] == "o-000999" and out["incomplete"] is True and "may be newer" in out["note"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order, times", [("newest", [9, 8, 7, 6, 5]), ("oldest", [1, 2, 3, 4, 5])])
+async def test_an_object_left_out_for_its_size_is_not_replaced_by_one_that_comes_after_it(monkeypatch, order, times):
+    def item(name, hour, size):
+        return {"metadata": {"name": name, "creationTimestamp": f"2026-01-01T0{hour}:00:00Z"}, "data": {"x": "x" * size}}
+
+    large = [item(f"large-{n}", hour, 3000) for n, hour in enumerate(times[:4])]
+
+    async def paged(_page, start):
+        take = start()
+        for page in (large, [item("small", times[4], 10)]):
+            await take(page)
+        return False
+
+    monkeypatch.setattr(kube_read.read, "paged", paged)
+    out = await kube_read._first_by_time(None, CONFIGMAPS, "shop", (None, None), {"limit": 4}, 7000, order)
+    assert [i["metadata"]["name"] for i in out["items"]] == ["large-0", "large-1"]
+    assert out["truncated"] is True and out["returned"] == 2 and out["of"] == 5
+
+
+@pytest.mark.asyncio
+async def test_a_list_whose_continue_token_expired_starts_over_once(serve, monkeypatch):
+    server = serve({"/api/v1/namespaces/shop/configmaps": _dated(1200, kind="ConfigMap"), "/apis/apps/v1/namespaces/shop/deployments": _dated(1200, kind="Deployment")})
+    monkeypatch.setattr(kube_read.read, "get_client", lambda: server.kube)
+    monkeypatch.setattr(kube_read, "get_client", lambda: server.kube)
+
+    async def configmaps(*_args):
+        return CONFIGMAPS
+
+    monkeypatch.setattr(kube_read.discovery, "resolve", configmaps)
+    real, expired = server.kube._request, []
+
+    def expiring(times):
+        left = [times]
+
+        def request(method, path, query=None, *args, **kwargs):
+            if dict(query or []).get("continue") == "1000" and left[0]:
+                left[0] -= 1
+                expired.append(path)
+                raise ApiException(status=410, reason="Gone")
+            return real(method, path, query, *args, **kwargs)
+
+        server.kube._request = request
+
+    listing = {"verb": "list", "kind": "ConfigMap", "namespace": "shop"}
+    expiring(1)
+    views = await kube_read.read.list_views("Deployment", "shop")
+    assert len(views) == len({v["name"] for v in views}) == 1200 and views.incomplete is False
+    expiring(1)
+    assert (await kube_read.kube_read(listing))["count"] == 1200
+    expiring(1)
+    newest = await kube_read.kube_read({**listing, "limit": 2, "sortBy": "newest"})
+    assert [i["metadata"]["name"] for i in newest["items"]] == ["o-001199", "o-001198"] and newest["of"] == 1200
+    assert len(expired) == 3
+    expiring(99)
+    assert "410" in (await kube_read.kube_read(listing))["error"] and len(expired) == 5
+
+
+@pytest.mark.asyncio
+async def test_the_kept_part_of_a_log_without_a_line_end_is_not_shown(serve):
+    server = serve({"/api/v1/namespaces/shop/pods/p/log": lambda q, s: iter([b"a b " * 50_000])})
+    log = await server.kube.pod_logs("shop", "p", max_bytes=1000)
+    assert log.cut is True and "a b" not in log
+
+
+@pytest.mark.asyncio
+async def test_a_list_is_read_page_by_page_until_its_size_limit(serve):
+    def pages(query, stop):
+        at = int(query.get("continue", ["0"])[0])
+        items = [{"metadata": {"name": f"cm-{at + i}", "managedFields": [{"manager": "x" * 500}]}, "data": {"k": "v v " * 100}} for i in range(10)]
+        yield json.dumps({"items": items, "metadata": {"continue": str(at + 10)} if at < 90 else {}}).encode()
+
+    server = serve({"/api/v1/namespaces/shop/configmaps": pages})
+    whole = await server.kube.list_clean(CONFIGMAPS, "shop", max_items=20_000, max_chars=10**6)
+    assert len(whole) == 100 and whole.incomplete is False and "managedFields" not in json.dumps(whole)
+    some = await server.kube.list_clean(CONFIGMAPS, "shop", max_items=20_000, max_chars=10_000)
+    assert 10 < len(some) < 100 and some.incomplete is True
+
+
 @pytest.mark.asyncio
 async def test_a_non_resource_answer_is_read_up_to_its_cap(serve):
     def logs(query, stop):
@@ -243,7 +403,8 @@ class _Secrets(client.Kube):
         raise AssertionError(path)
 
 
-def test_a_gone_pod_whose_namespace_holds_more_values_than_the_cap_is_not_complete():
+def test_a_gone_pod_whose_namespace_holds_more_values_than_the_cap_is_not_complete(monkeypatch):
+    monkeypatch.setattr(client, "MAX_SCRUBBED_VALUES", 3000)
     values, complete = _Secrets(pages=4, keys=4)._pod_secret_values_sync("shop", "gone")
     assert len(values) == client.MAX_SCRUBBED_VALUES and complete is False
     values, complete = _Secrets(pages=2, keys=4)._pod_secret_values_sync("shop", "gone")
@@ -461,7 +622,9 @@ async def test_the_kubelets_pods_above_the_answer_cap_are_still_cleaned_as_pods(
     body = json.dumps({"kind": "PodList", "apiVersion": "v1", "metadata": {}, "items": [secret_pod] + filler}).encode()
     assert len(body) > client.MAX_TEXT_BYTES
     server = serve({"/api/v1/nodes/node-a/proxy/pods": lambda q, s: iter([body])})
-    out = await server.kube.proxy(NODES, "node-a", None, "/pods")
+    whole = await server.kube.proxy(NODES, "node-a", None, "/pods")
+    assert whole["truncated"] is False and "opensesame-plain" not in whole["body"] and '"p79"' in whole["body"]
+    out = await server.kube.proxy(NODES, "node-a", None, "/pods", max_bytes=client.MAX_TEXT_BYTES)
     assert out["truncated"] is True and "opensesame-plain" not in out["body"] and "DB_PASSWORD" in out["body"]
     assert len(out["body"]) < client.MAX_TEXT_BYTES + 500
 

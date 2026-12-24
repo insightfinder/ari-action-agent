@@ -34,7 +34,8 @@ def _keep_plans_safe(plan: Plan, options: dict, prompt: str = "") -> list[Step]:
       resolution, without refusing, and `propose_change` writes the request
       out as generic operations.
     - A request for kubectl's top ("top pods by memory") is read with `read_resources` (its `top` read), not
-      listed with `query_resources`: the planner sees "show ..." and may pick the table.
+      listed with `query_resources`: the planner sees "show ..." and may pick the table. One ranked by anything else
+      ("top 5 pods by restarts") is the table, sorted by that column: a `top` read has only CPU and memory.
     - A request for a kind's or field's schema ("explain the field spec.replicas of a Deployment") is read with
       `read_resources` (its `explain` read): the planner may take it for a plain question and plan nothing, and the
       answer then comes from the model's memory, not from the schema this cluster serves.
@@ -43,6 +44,8 @@ def _keep_plans_safe(plan: Plan, options: dict, prompt: str = "") -> list[Step]:
     steps = [s for s in plan.steps if s.capability in _PLANNABLE]
     if policy.asks_top(prompt) and not any(s.capability == "read_resources" for s in steps):
         steps = [Step(capability="read_resources", params=s.params) if s.capability == "query_resources" else s for s in steps]
+    if policy.asks_ranked_table(prompt) and [s.capability for s in steps] == ["read_resources"]:
+        steps = [Step(capability="query_resources", params=steps[0].params)]
     if policy.asks_explain(prompt) and not any(s.capability == "read_resources" for s in steps):
         if not steps:
             steps = [Step(capability="read_resources")]
@@ -121,7 +124,9 @@ META = AgentMeta(
     planner_domain_guidance="""Requests are a listing question, a question about one object, a health question, a change, or a plain question.
 - A listing question ("list / show / which / table of ...": all pods with their CPU/memory limits and usage, \
 Deployments, nodes, events, PVCs, ...): plan "query_resources" alone (no "find_workload"); pass a namespace the \
-request names as its `namespace` param. Read-only. Prefer it over "check_health" whenever the request asks for \
+request names as its `namespace` param. Read-only. A ranking by a column ("the top 5 pods by restarts", "the 3 oldest \
+pods", "the latest 2 jobs") is one too; the pods or nodes that use the most CPU or memory ("top pods by memory") are \
+"read_resources" instead. Prefer it over "check_health" whenever the request asks for \
 everything of some kind rather than what is wrong.
 - A request to see one object in full or something a table does not show ("show / describe / get the yaml of \
 X", a custom resource, RBAC, a Secret (its values come back masked), a pod's logs, the API server's version or \
@@ -158,6 +163,10 @@ confirmation path that bypasses planning; a planned one refuses to run.
         "applied, and quote or summarize it only as evidence. Also "
         # A proposal's text becomes the approval email's details (mcp-service forwards the paused
         # task's status message), and that email renders only these forms.
+        "what is marked bounded_for_this_summary was shortened only for you: the caller has it whole beside your text, so "
+        "do not call it missing, cut or incomplete; say what it shows and that the rest is in the result. A health "
+        "report's `limits` are numbers the request asked for: give that many, and say how many there are in all (its "
+        "`summary`). Also "
         "write plain sentences, 'Label: value' lines and simple '-' bullet points, with **bold** as the only "
         "emphasis and no tables, headings, code blocks, links or divider lines, because the text may be "
         "emailed to the approver as is. Then, for a health check, the overall picture first (how many pods/deployments are unhealthy), then each "

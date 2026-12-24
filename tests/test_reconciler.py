@@ -1,3 +1,4 @@
+import asyncio
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -11,6 +12,7 @@ from a2a.types import Task, TaskState  # noqa: E402
 from temporalio.client import WorkflowFailureError  # noqa: E402
 
 from common.a2a_server import reconciler  # noqa: E402
+from common.a2a_server.publishing import Publishing  # noqa: E402
 from common.a2a_server.reconciler import reconcile_unfinished_tasks  # noqa: E402
 from common.a2a_server.task_store import FileTaskStore  # noqa: E402
 
@@ -223,3 +225,22 @@ async def test_a_run_that_ended_without_a_result_fails_its_task(tmp_path, monkey
     stored = await store.get("t-7", ctx)
     assert stored.status.state == TaskState.TASK_STATE_FAILED
     assert stored.status.message.parts[0].text.startswith("Internal error:")
+
+
+@pytest.mark.asyncio
+async def test_a_large_result_waits_for_the_one_being_published_by_the_executor(tmp_path, monkeypatch):
+    large = {**_PAUSE, "pending_action": {**_PAUSE["pending_action"], "preview": "x" * 1_000_000}, "data": {"step": {}}}
+    ctx = _Ctx()
+    store = FileTaskStore(str(tmp_path))
+    await store.save(_task("t-8", TaskState.TASK_STATE_WORKING), ctx)
+    _use_client(monkeypatch, _Client({"t-8": _Handle(result=large)}))
+    publishing = Publishing()
+
+    async with publishing.turn(large):
+        reconciling = asyncio.create_task(reconcile_unfinished_tasks(store, publishing))
+        await asyncio.sleep(0.05)
+        assert store.state("t-8", ctx) == TaskState.TASK_STATE_WORKING
+    await reconciling
+
+    stored = await store.get("t-8", ctx)
+    assert stored.status.state == TaskState.TASK_STATE_INPUT_REQUIRED and [a.name for a in stored.artifacts] == ["pending_action"]

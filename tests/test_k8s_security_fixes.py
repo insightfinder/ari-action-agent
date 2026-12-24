@@ -155,6 +155,17 @@ async def test_an_image_that_is_not_a_reference_is_refused_not_shown_altered(clu
     assert "image" in str(refused.value) and "abcdefghijklmnop" not in str(refused.value)
 
 
+@pytest.mark.asyncio
+async def test_a_proposals_diff_is_whole_unless_the_proposal_would_be_too_large(cluster, monkeypatch):
+    body = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "many", "namespace": "shop"}, "data": {f"k{i:03d}": "word " * 100 for i in range(150)}}
+    raw = [{"verb": "create", "kind": "ConfigMap", "namespace": "shop", "body": body}]
+    whole = (await write.dry_run_operations(raw))["dry_run"][0]["diff"]
+    assert whole["more"] == 0 and sum(c.get("after") == "word " * 100 for c in whole["changes"]) == 150
+    monkeypatch.setattr(operations, "MAX_SHOWN_CHARS", 130_000)
+    short = (await write.dry_run_operations(raw))["dry_run"][0]["diff"]
+    assert len(short["changes"]) == 60 and short["more"] == len(whole["changes"]) - 60
+
+
 def test_a_diff_lists_what_runs_before_it_cuts(cluster):
     before = {"metadata": {"name": "web", "annotations": {}}, "spec": {"template": {"spec": {"containers": [{"name": "web", "image": "a:1"}]}}}}
     after = json.loads(json.dumps(before))
@@ -368,7 +379,7 @@ async def test_without_a_sealing_key_a_value_redaction_would_alter_is_not_propos
 
 # ---------------------------------------------------------------- text a pod produced, in reads nobody approves
 
-from k8s_agent.tools import client as kclient, table_read  # noqa: E402
+from k8s_agent.tools import client as kclient  # noqa: E402
 
 # Nothing a scrubbing pattern recognises: only the pod's own Secret values, replaced literally, keep it out.
 PRINTED = "Zq7vLm2xWk"
@@ -478,7 +489,7 @@ async def test_only_so_many_pods_secrets_are_read_for_one_answer(printing):
         return await original(namespace, pod, **kwargs)
 
     printing.pod_secret_values = counted
-    answer = await _read(verb="list", kind="Pod", namespace="shop", limit=200)
+    answer = await _read(verb="list", kind="Pod", namespace="shop")
     assert len(set(reads)) == kclient.MAX_SCRUBBED_PODS and PRINTED not in json.dumps(answer) and kclient.POD_TEXT_WITHHELD in json.dumps(answer)
 
 
@@ -754,7 +765,8 @@ async def test_the_response_step_itself_sends_a_bounded_prompt_for_a_large_propo
 
 
 @pytest.mark.asyncio
-async def test_a_diff_read_of_a_large_operation_is_refused_not_cut(cluster):
+async def test_a_diff_read_of_a_large_operation_is_refused_not_cut(cluster, monkeypatch):
+    monkeypatch.setattr(kube_read, "MAX_RESULT_CHARS", 60_000)
     op = {"verb": "create", "kind": "ConfigMap", "namespace": "shop", "name": "big", "body": {"data": {"app.conf": "setting = value\n" * 4000}}}
     answer = await kube_read.kube_read({"verb": "diff", "operation": op})
     assert "more than a read returns of one operation (30000)" in answer["error"] and "truncated" not in answer and _dry_runs(cluster) == []

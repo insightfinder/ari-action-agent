@@ -458,7 +458,7 @@ def classify_pending(pending_pods: list[dict], events: list[dict], ca: dict) -> 
     ca_acted = bool(reasons & {"TriggeredScaleUp", "NotTriggerScaleUp"})
 
     def _messages(wanted: set[str], pool: list[dict]) -> list[str]:
-        return [cluster_message(e.get("message")) for e in pool if e.get("reason") in wanted and e.get("message")][:5]
+        return [cluster_message(m) for m in dict.fromkeys(e["message"] for e in pool if e.get("reason") in wanted and e.get("message"))]
 
     if own_failure or (ca_acted and (backoff or group_failure)):
         return {

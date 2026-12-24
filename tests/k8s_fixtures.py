@@ -577,6 +577,19 @@ class FakeClient:
             out.append(copy.deepcopy(obj))
         return out[:max_items]
 
+    async def list_page(self, kind, namespace=None, label_selector=None, token=None, field_selector=None):
+        """Pages of `page_size` objects (all of them in one when it is not set)."""
+        items = await self.list(kind, namespace, label_selector, field_selector, max_items=10**6)
+        size, at = getattr(self, "page_size", None) or len(items) or 1, int(token or 0)
+        return items[at : at + size], str(at + size) if at + size < len(items) else None
+
+    async def list_page_clean(self, kind, namespace=None, label_selector=None, token=None, field_selector=None):
+        from k8s_agent.tools import client
+
+        name = _kind_name(kind)
+        items, following = await self.list_page(name, namespace, label_selector, token, field_selector)
+        return client.clean(name, items), following
+
     async def patch(self, kind, name, namespace, body, content_type, dry_run, subresource=None, field_manager="ari-k8s-agent"):
         """As the API server: `field_manager` (the agent's own unless a test writes as someone else) takes over
         each field this patch changes in `metadata.managedFields`; a field it leaves as it was keeps its owner."""
@@ -661,8 +674,8 @@ class FakeClient:
             raise self.discovery_error
         return ["pods", "pods/log", "pods/eviction", "nodes"] + (["pods/resize"] if self.resize_supported else [])
 
-    async def pod_log(self, namespace, pod, container=None, previous=True, tail_lines=40, limit_bytes=8000, since_seconds=None):
-        self.log_calls.append({"pod": pod, "container": container, "previous": previous})
+    async def pod_log(self, namespace, pod, container=None, previous=True, tail_lines=None, max_bytes=None, since_seconds=None):
+        self.log_calls.append({"pod": pod, "container": container, "previous": previous, "tail_lines": tail_lines})
         entry = self.logs.get(pod, "")
         if isinstance(entry, dict):  # {"previous": ..., "current": ...}
             return entry.get("previous" if previous else "current", "")
@@ -698,7 +711,7 @@ class FakeClient:
             raise _not_found(kind, name)
         return client.clean(kind, copy.deepcopy(obj), scrub)
 
-    async def list_clean(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=500, scrub=()):
+    async def list_clean(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=500, scrub=(), max_chars=None):
         from k8s_agent.tools import client
 
         name = _kind_name(kind)
@@ -707,10 +720,10 @@ class FakeClient:
         out.incomplete = len(items) > max_items
         return client.clean(name, out, scrub)
 
-    async def watch(self, kind, namespace=None, name=None, label_selector=None, field_selector=None, resource_version=None, timeout_seconds=10, max_events=50):
+    async def watch(self, kind, namespace=None, name=None, label_selector=None, field_selector=None, resource_version=None, timeout_seconds=10, max_events=None):
         items = await self.list_clean(kind, namespace, label_selector, field_selector)
         events = [{"type": "ADDED", "object": o} for o in items if not name or o["metadata"]["name"] == name]
-        return {"events": events[: max_events or 50], "truncated": False, "timeout_seconds": timeout_seconds or 10}
+        return {"events": events[: max_events or 10_000], "truncated": False, "timeout_seconds": timeout_seconds or 10}
 
     async def create(self, kind, namespace, body, dry_run, subresource=None, name=None, field_manager=None, scrub=()):
         from k8s_agent.tools import client
@@ -890,14 +903,14 @@ class FakeClient:
                 self.objects[kind].remove(o)
         return client.clean(kind, {"kind": f"{kind}List", "metadata": {}, "items": copy.deepcopy(matched)}, scrub)
 
-    async def pod_logs(self, namespace, pod, container=None, previous=False, tail_lines=200, limit_bytes=64000, since_seconds=None, timestamps=False, scrub=()):
+    async def pod_logs(self, namespace, pod, container=None, previous=False, tail_lines=None, max_bytes=None, since_seconds=None, timestamps=False, scrub=(), head_lines=None):
         from k8s_agent.tools import client
 
-        self.log_calls.append({"pod": pod, "container": container, "previous": previous, "tail_lines": tail_lines, "since_seconds": since_seconds})
+        self.log_calls.append({"pod": pod, "container": container, "previous": previous, "tail_lines": tail_lines, "since_seconds": since_seconds, **({"head_lines": head_lines} if head_lines else {})})
         entry = self.logs.get(pod, "")
         if isinstance(entry, dict):
             entry = entry.get("previous" if previous else "current", "")
-        return client.clean_text(entry, scrub)
+        return client.LogText(client.clean_text(entry, scrub, None))
 
     async def exec(self, namespace, pod, command, container=None, stdin=None, timeout_seconds=30, max_output_bytes=64000, scrub=()):
         from k8s_agent.tools import client
@@ -908,7 +921,8 @@ class FakeClient:
             raise _not_found("Pod", pod)
         raw = self.exec_results.pop(0) if self.exec_results else {"stdout": "", "stderr": "", "exit_code": 0}
         return {"exit_code": raw.get("exit_code", 0), "truncated": False, "timed_out": bool(raw.get("timed_out")), "timeout_seconds": timeout_seconds or 30,
-                "stdout": client.clean_text(raw.get("stdout", ""), scrub), "stderr": client.clean_text(raw.get("stderr", ""), scrub)}
+                "stdout": client.clean_text(raw.get("stdout", ""), scrub), "stderr": client.clean_text(raw.get("stderr", ""), scrub),
+                **({"error": client.forward_error(raw["error"], scrub)} if raw.get("error") else {})}
 
     async def attach(self, namespace, pod, container=None, stdin=None, timeout_seconds=30, max_output_bytes=64000, scrub=()):
         out = await self.exec(namespace, pod, ["<attach>"], container, stdin, timeout_seconds, max_output_bytes, scrub)
@@ -929,7 +943,7 @@ class FakeClient:
             return {"json": await self.server_version(), "truncated": False}
         return {"text": client.clean_text(f"# metrics\napiserver_requests 1\ntoken={CANARY}\n", log=False), "truncated": False}
 
-    async def pod_secret_values(self, namespace, pod, namespace_secrets=None, spec=None):
+    async def pod_secret_values(self, namespace, pod, namespace_secrets=None, spec=None, secrets=None):
         from k8s_agent.tools import client
 
         obj = self._find("Pod", pod, namespace)
@@ -940,11 +954,10 @@ class FakeClient:
                 continue
             secret = self._find("Secret", name, namespace)
             values += client.secret_texts((secret or {}).get("data") or {}, keys)
-        if obj is None:
-            # A pod that is gone could have read any Secret of its namespace: all of them must be readable.
-            complete = not any(s["metadata"].get("namespace") == namespace and s["metadata"]["name"] in self.unreadable_secrets for s in self.objects.get("Secret", []))
-        others = list(namespace_secrets[0]) if namespace_secrets is not None else await self.namespace_secret_values(namespace)
-        return list(dict.fromkeys(values + others)), complete
+        # The pod's own Secrets and the others of its namespace: all of them must be readable.
+        readable = not any(s["metadata"].get("namespace") == namespace and s["metadata"]["name"] in self.unreadable_secrets for s in self.objects.get("Secret", []))
+        others, all_read = namespace_secrets if namespace_secrets is not None else (await self.namespace_secret_values(namespace), readable)
+        return list(dict.fromkeys(values + list(others))), complete and all_read
 
     async def node_pod_secret_values(self, node):
         values, complete = [], True

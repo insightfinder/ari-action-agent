@@ -164,11 +164,13 @@ async def test_sort_descending_puts_missing_values_last(shop):
     assert pods[:2] == ["checkout-1", "checkout-2"] and set(pods[2:]) == {"checkout-3", "ds-a", "ds-b", "worker-1"}
 
 
-async def test_rows_are_capped_and_the_count_says_so(shop):
+async def test_every_row_is_returned_whatever_page_it_came_in(shop):
+    shop.page_size = 100
     shop.objects["Pod"] = [fx.pod(f"bulk-{i}", app="bulk") for i in range(250)]
     result = await _run("list pods in shop", {"kind": "Pod", "namespace": "shop"})
     t = result["table"]
-    assert t["matched"] == 250 and t["returned"] == table.MAX_ROWS and t["truncated"] is True
+    assert t["matched"] == 250 and t["returned"] == 250 and t["truncated"] is False and t["query"]["limit"] is None
+    assert len({r["name"] for r in _rows(result)}) == 250
 
 
 async def test_a_limit_the_request_states_is_applied(shop):
@@ -177,8 +179,61 @@ async def test_a_limit_the_request_states_is_applied(shop):
 
 
 async def test_selected_columns_keep_the_identity_columns(shop):
-    result = await _run("memory limits in shop", {"kind": "Container", "namespace": "shop", "columns": ["memory_limit"]})
-    assert result["table"]["columns"] == ["namespace", "pod", "container", "memory_limit"]
+    result = await _run("containers in shop, only the memory limit", {"kind": "Container", "namespace": "shop", "columns": ["memory_limit"]})
+    assert result["table"]["columns"] == ["namespace", "pod", "container", "memory_limit"] and result["table"]["ignored"] == []
+
+
+@pytest.mark.parametrize("kind, prompt, columns", [
+    ("Pod", "list the pods in namespace shop with their CPU and memory usage", ["cpu_usage", "memory_usage"]),
+    ("Pod", "show pods in shop with memory usage as a percentage of limit", ["memory_usage_pct_of_limit"]),
+    ("Container", "list each container's CPU and memory in shop", ["cpu_usage", "memory_usage"]),
+    ("Container", "list container requests and limits in shop", ["cpu_request", "cpu_limit", "memory_request", "memory_limit"]),
+    ("Deployment", "list deployments in shop with their replicas", ["replicas"]),
+])
+async def test_mentioning_a_column_hides_no_other(shop, kind, prompt, columns):
+    t = (await _run(prompt, {"kind": kind, "namespace": "shop", "columns": columns}))["table"]
+    assert t["columns"] == table.columns(kind) and all(len(r) == len(t["columns"]) for r in t["rows"])
+    assert t["ignored"] == [f"columns {', '.join(columns)} (the request does not ask for only these; every column is returned)"]
+
+
+@pytest.mark.parametrize("prompt, columns", [
+    ("list pods in shop, only name and status", ["name", "status"]),
+    ("only show me the name and node of the pods in shop", ["name", "node"]),
+    ("show only the pods' names in shop", ["name"]),
+    ("show just the CPU and memory usage of the pods in shop", ["cpu_usage", "memory_usage"]),
+    ("list pods in shop with only their restart counts", ["restarts"]),
+    ("list pods in shop with the columns name, node and restarts", ["name", "node", "restarts"]),
+    ("list pods in shop, status and restarts columns", ["status", "restarts"]),
+    ("list the pods in shop, columns: name, age", ["name", "created_at"]),
+    ("list pods in shop sorted by age, columns name and node", ["name", "node"]),
+    ("list pods in all namespaces with the columns name and node, shop included", ["name", "node"]),
+    ("list the pods in shop, names only", ["name"]),
+    ("list pods in shop with their memory usage and nothing else", ["memory_usage"]),
+    ("only the memory usage percentages of the pods in shop", ["memory_usage_pct_of_limit", "memory_usage_pct_of_request"]),
+])
+async def test_a_request_for_only_some_columns_gets_those(shop, prompt, columns):
+    assert table_filters.columns_stated(columns, prompt, "Pod")
+    t = (await _run(prompt, {"kind": "Pod", "namespace": "shop", "columns": columns}))["table"]
+    assert set(t["columns"]) == {"namespace", "name", *columns} and t["ignored"] == []
+
+
+@pytest.mark.parametrize("prompt, columns", [
+    ("list only the running pods in shop with their memory usage", ["memory_usage"]),
+    ("show only ready pods in shop", ["ready"]),
+    ("only list pods in shop with memory usage above 80% of limit", ["memory_usage_pct_of_limit"]),
+    ("just list the pods in shop with their CPU and memory usage", ["cpu_usage", "memory_usage"]),
+    ("just show the CPU usage of the pods in shop", ["cpu_usage"]),
+    ("list pods in shop sorted by the restarts column", ["restarts"]),
+    ("list pods in shop with all columns", ["name", "status"]),
+    ("list pods in shop including the usage columns", ["cpu_usage", "memory_usage"]),
+    ("list pods in shop without the images column", ["name", "status"]),
+    ("list pods and their status, only for namespace shop", ["status"]),
+    ("list pods in shop with their status only if they are not ready", ["status"]),
+    ("list the pods in shop", ["name"]),
+    ("", ["name"]),
+])
+async def test_only_said_of_something_else_hides_no_column(prompt, columns):
+    assert not table_filters.columns_stated(columns, prompt, "Pod")
 
 
 @pytest.mark.parametrize("kind", catalog.queryable())
@@ -217,7 +272,8 @@ async def test_a_filter_value_must_stand_on_its_own_in_the_request(shop):
 
 async def test_a_limit_must_stand_on_its_own_in_the_request(shop):
     result = await _run("show the top 50 pods", {"kind": "Pod", "limit": 5})
-    assert result["table"]["query"]["limit"] == 200 and any("limit 5" in i for i in result["table"]["ignored"])
+    # The model's 5 is only part of the request's 50: it is dropped, and the number the request states is used.
+    assert result["table"]["query"]["limit"] == 50 and any("limit 5" in i for i in result["table"]["ignored"])
 
 
 
@@ -236,7 +292,49 @@ async def test_a_listing_the_api_cut_short_is_a_gap_not_a_complete_table(shop, m
     assert t["truncated"] is True and any("more Pod objects than one listing reads" in g for g in t["gaps"])
 
 
+async def test_a_limit_the_model_left_out_is_taken_from_the_request(shop):
+    limited, whole = (await _run("list 2 pods", {"kind": "Pod"}))["table"], (await _run("list pods", {"kind": "Pod"}))["table"]
+    assert limited["returned"] == limited["query"]["limit"] == 2 and whole["query"]["limit"] is None and whole["returned"] == whole["matched"] > 2
 
+
+async def test_a_number_that_describes_the_cluster_does_not_cut_the_table(shop):
+    for asked in ({}, {"limit": 2}):
+        t = (await _run("Only 2 pods are running in shop. List all pods in shop.", {"kind": "Pod", "namespace": "shop", **asked}))["table"]
+        assert t["query"]["limit"] is None and t["returned"] == t["matched"] == 6 and t["truncated"] is False
+    assert any("limit 2" in i for i in t["ignored"])
+
+
+@pytest.mark.parametrize("limit", [{"limit": 2}, {}])
+async def test_the_last_objects_of_a_kind_are_the_newest(shop, limit):
+    """The API lists by name, here oldest first."""
+    shop.objects["Job"] = [{"metadata": {"name": f"backup-{i}", "namespace": "shop", "creationTimestamp": fx.iso(1000 - 100 * i)}, "spec": {}, "status": {}} for i in range(6)]
+    shop.objects["HorizontalPodAutoscaler"] = [fx.hpa(f"hpa-{i}", "web") for i in range(4)]
+    for i, hpa in enumerate(shop.objects["HorizontalPodAutoscaler"]):
+        hpa["metadata"]["creationTimestamp"] = fx.iso(1000 - 100 * i)
+
+    async def names(prompt, kind):
+        result = await _run(prompt, {"kind": kind, "namespace": "shop", **limit})
+        return [r["name"] for r in _rows(result)], result["table"]
+
+    newest, t = await names("show the last 2 jobs in shop", "Job")
+    assert newest == ["backup-5", "backup-4"] and t["query"]["sort"] == [{"column": "created_at", "desc": True}]
+    assert (await names("show the 2 oldest jobs in shop", "Job"))[0] == ["backup-0", "backup-1"]
+    assert (await names("show 2 jobs in shop", "Job"))[0] == ["backup-0", "backup-1"]
+    # An HPA's table has no time column to sort by.
+    newest, t = await names("the latest 2 hpas in shop", "HorizontalPodAutoscaler")
+    assert newest == ["hpa-3", "hpa-2"] and any("newest first" in n for n in t["notes"])
+
+
+async def test_events_are_listed_newest_first(shop):
+    shop.objects["Event"] = [fx.event("BackOff", f"p{i}", f"m{i}", minutes_ago=m) for i, m in enumerate((30, 5, 50, 1))]
+    whole = (await _run("list all events", {"kind": "Event"}))["table"]
+    some = (await _run("show the last two events", {"kind": "Event", "limit": 2}))["table"]
+    at = whole["columns"].index("object")
+    assert [r[at] for r in whole["rows"]] == ["Pod/p3", "Pod/p1", "Pod/p0", "Pod/p2"] and [r[at] for r in some["rows"]] == ["Pod/p3", "Pod/p1"]
+    assert some["matched"] == 4 and some["truncated"] is True and some["query"]["limit"] == 2
+
+
+@pytest.mark.asyncio
 async def test_an_event_message_column_is_cluster_text(shop):
     shop.objects["Event"] = [fx.event("BackOff", "checkout-1", "Back-off restarting failed container")]
     t = (await _run("list all events", {"kind": "Event"}))["table"]
@@ -408,7 +506,131 @@ async def test_status_questions_find_their_pods(shop):
     assert (await _matched("which pods in shop are crash looping", "Pod", ("status", "=", "CrashLoopBackOff")))[1] == ["checkout-3", "worker-1"]
     result, names = await _matched("list pending pods in shop", "Pod", ("status", "=", "pending"))
     assert names == ["worker-1"] and result["query"]["filters"] == [{"column": "phase", "op": "=", "value": "Pending"}]
-    assert (await _matched("which pods in shop are not ready", "Pod", ("status", "=", "NotReady")))[1] == ["checkout-1", "checkout-3", "worker-1"]
+    assert (await _matched("which pods in shop are not ready", "Pod", ("status", "=", "NotReady")))[1] == ["checkout-3", "checkout-1", "worker-1"]  # most restarts first
+
+
+# ---------------------------------------------------------------- pods: usage and the order they come in
+
+_SHARES = [f"{r}_usage_pct_of_{of}" for r in ("cpu", "memory") for of in ("request", "limit")]
+_DEFAULT_SORT = [{"column": c, "desc": True} for c in (
+    "restarts", "memory_usage_pct_of_limit", "cpu_usage_pct_of_limit", "memory_usage_pct_of_request", "cpu_usage_pct_of_request")]
+
+
+def _pods(shop, *specs):
+    """The cluster's pods: `(name, restarts, {container: (memory used, memory limit)})`, a None is not reported or not set."""
+    shop.objects["Pod"], shop.objects["PodMetrics"] = [], []
+    for name, restarts, containers in specs:
+        raw = fx.pod(name)
+        raw["spec"]["containers"] = [
+            {"name": c, "resources": {"requests": {}, "limits": {"memory": limit} if limit else {}}} for c, (_used, limit) in containers.items()
+        ]
+        raw["status"]["containerStatuses"] = [
+            {"name": c, "ready": True, "restartCount": restarts if i == 0 else 0, "state": {"running": {}}} for i, c in enumerate(containers)
+        ]
+        shop.objects["Pod"].append(raw)
+        used = [{"name": c, "usage": {"cpu": "100m", "memory": u}} for c, (u, _limit) in containers.items() if u]
+        if used:
+            shop.objects["PodMetrics"].append({"metadata": {"name": name, "namespace": "shop"}, "containers": used})
+
+
+async def test_a_pod_shows_its_total_usage_and_its_fullest_container(shop):
+    _pods(
+        shop,
+        ("two", 0, {"app": ("950Mi", "1Gi"), "sidecar": ("10Mi", "1Gi")}),
+        ("one-limit", 0, {"app": ("300Mi", None), "sidecar": ("256Mi", "512Mi")}),
+        ("no-limit", 0, {"app": ("300Mi", None)}),
+        ("no-metrics", 0, {"app": (None, "1Gi")}),
+    )
+    t = (await _run("list pods in shop", {"kind": "Pod", "namespace": "shop"}))["table"]
+    rows = {r["name"]: r for r in (dict(zip(t["columns"], r)) for r in t["rows"])}
+    types = dict(zip(t["columns"], t["column_types"]))
+    assert types["cpu_usage"] == "cpu" and types["memory_usage"] == "memory" and all(types[c] == "percent" for c in _SHARES)
+    assert (rows["two"]["memory_usage"], rows["two"]["memory_usage_pct_of_limit"], rows["two"]["cpu_usage"]) == ("960Mi", 92.8, "200m")
+    assert (rows["one-limit"]["memory_usage"], rows["one-limit"]["memory_usage_pct_of_limit"]) == ("556Mi", 50.0)
+    assert (rows["no-limit"]["memory_usage"], rows["no-limit"]["memory_usage_pct_of_limit"]) == ("300Mi", None)
+    assert all(rows["no-metrics"][c] is None for c in table.POD_USAGE_COLUMNS)
+    # The same numbers as the pod's rows in a Container table.
+    for name, row in rows.items():
+        containers = [c for c in _rows(await _run("containers in shop", {"kind": "Container", "namespace": "shop"})) if c["pod"] == name]
+        for share in _SHARES:
+            assert row[share] == max((c[share] for c in containers if c[share] is not None), default=None)
+
+
+async def test_a_native_sidecars_usage_counts_and_an_init_containers_does_not(shop):
+    raw = fx.pod("mesh")
+    raw["spec"]["containers"][0]["resources"] = {"limits": {"memory": "1Gi"}}
+    raw["spec"]["initContainers"] = [
+        {"name": "migrate", "resources": {"limits": {"memory": "10Mi"}}},
+        {"name": "proxy", "restartPolicy": "Always", "resources": {"limits": {"memory": "100Mi"}}},
+    ]
+    raw["status"]["initContainerStatuses"] = [_container("migrate", terminated={"exitCode": 0}), {**_container("proxy", ready=True, **RUNNING), "restartCount": 2}]
+    shop.objects["Pod"] = [raw]
+    used = {"app": ("10m", "100Mi"), "proxy": ("500m", "98Mi"), "migrate": ("1m", "9Mi")}
+    shop.objects["PodMetrics"] = [{"metadata": {"name": "mesh", "namespace": "shop"}, "containers": [{"name": n, "usage": {"cpu": c, "memory": m}} for n, (c, m) in used.items()]}]
+    [pod] = _rows(await _run("list pods in shop", {"kind": "Pod", "namespace": "shop"}))
+    assert (pod["cpu_usage"], pod["memory_usage"], pod["memory_usage_pct_of_limit"]) == ("510m", "198Mi", 98.0)
+    containers = {c["container"]: c for c in _rows(await _run("containers in shop", {"kind": "Container", "namespace": "shop"}))}
+    assert set(containers) == {"app", "proxy"}
+    assert (containers["proxy"]["memory_limit"], containers["proxy"]["restarts"], containers["proxy"]["ready"]) == ("100Mi", 2, True)
+
+
+async def test_a_finished_pod_keeps_its_row_without_usage(shop):
+    next(p for p in shop.objects["Pod"] if p["metadata"]["name"] == "checkout-1")["status"]["phase"] = "Succeeded"
+    row = next(r for r in _rows(await _run("list pods in shop", {"kind": "Pod", "namespace": "shop"})) if r["name"] == "checkout-1")
+    assert all(row[c] is None for c in table.POD_USAGE_COLUMNS)
+
+
+async def test_pods_without_metrics_are_listed_in_order_with_a_gap(shop):
+    shop.forbidden.add("PodMetrics")
+    result = await _run("list pods in shop", {"kind": "Pod", "namespace": "shop"})
+    assert any("usage columns are empty" in g for g in result["table"]["gaps"])
+    rows = _rows(result)
+    assert len(rows) == 6 and rows[0]["name"] == "checkout-3" and all(r[c] is None for r in rows for c in table.POD_USAGE_COLUMNS)
+    shop.objects["Pod"] = []
+    empty = (await _run("list pods in shop", {"kind": "Pod", "namespace": "shop"}))["table"]
+    assert empty["gaps"] == [] and any("nothing of this kind matched" in n for n in empty["notes"])
+
+
+@pytest.mark.parametrize("kind, name", [("Pod", "name"), ("Container", "pod")])
+async def test_with_no_order_stated_most_restarts_come_first_then_the_fullest(shop, kind, name):
+    _pods(
+        shop,
+        ("unknown", 0, {"app": (None, "1Gi")}),
+        ("half", 0, {"app": ("512Mi", "1Gi")}),
+        ("full", 0, {"app": ("1000Mi", "1Gi")}),
+        ("restarted", 7, {"app": (None, None)}),
+    )
+    result = await _run("list them in shop", {"kind": kind, "namespace": "shop"})
+    assert [r[name] for r in _rows(result)] == ["restarted", "full", "half", "unknown"]
+    assert result["table"]["query"]["sort"] == _DEFAULT_SORT
+
+
+async def test_a_stated_limit_keeps_the_pods_that_restarted_most(shop):
+    _pods(shop, *((f"p-{i:03}", i, {"app": ("1Mi", "1Gi")}) for i in range(250)))
+    result = await _run("list 10 pods in shop", {"kind": "Pod", "namespace": "shop", "limit": 10})
+    assert result["table"]["matched"] == 250 and [r["restarts"] for r in _rows(result)] == list(range(249, 239, -1))
+
+
+async def test_a_listing_past_what_one_reads_says_so(shop, monkeypatch):
+    from k8s_agent.tools import read
+
+    monkeypatch.setattr(read, "MAX_LISTED", 150)
+    shop.page_size = 100
+    shop.objects["Pod"] = [fx.pod(f"bulk-{i}") for i in range(250)]
+    t = (await _run("list pods in shop", {"kind": "Pod", "namespace": "shop"}))["table"]
+    assert t["returned"] == 150 and t["truncated"] is True and any("one listing reads (150)" in g for g in t["gaps"])
+
+
+async def test_a_stated_order_replaces_the_default(shop):
+    stated = [{"column": "name", "desc": True}]
+    result = await _run("list pods in shop by name, descending", {"kind": "Pod", "namespace": "shop", "sort": stated})
+    names = [r["name"] for r in _rows(result)]
+    assert result["table"]["query"]["sort"] == stated and names == sorted(names, reverse=True)
+
+
+async def test_other_kinds_have_no_default_order_and_no_usage(shop):
+    t = (await _run("list deployments in shop", {"kind": "Deployment", "namespace": "shop"}))["table"]
+    assert t["query"]["sort"] == [] and not set(table.POD_USAGE_COLUMNS) & set(t["columns"])
 
 
 # ---------------------------------------------------------------- a kind served in another version

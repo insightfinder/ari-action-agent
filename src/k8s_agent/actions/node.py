@@ -24,7 +24,7 @@ import asyncio
 import os
 import time
 
-from ..stepkit import refusal
+from ..stepkit import name_list, refusal
 from ..tools import capacity, governance, operations, policy
 from ..tools.client import api_status, safe_error
 from .base import ActionSpec, Operation, with_uid
@@ -285,7 +285,7 @@ class Drain(_NodeAction):
         workloads = sorted({key for p in evict if (key := governance.workload_key(p))})
         facts = self._facts(
             node,
-            {"unschedulable": bool(node.get("unschedulable")), "pods_to_evict": sorted(f"{p['namespace']}/{p['name']}" for p in evict)[:60]},
+            {"unschedulable": bool(node.get("unschedulable")), "pods_to_evict": sorted(f"{p['namespace']}/{p['name']}" for p in evict)},
             {"unschedulable": True, "pods_on_node": "only DaemonSet and mirror pods"},
         )
         risks, notes = facts["risks"], facts["notes"]
@@ -306,7 +306,7 @@ class Drain(_NodeAction):
                 {
                     "level": "critical",
                     "message": "No controller owns these pods, so nothing recreates them: the eviction deletes them for "
-                    "good: " + ", ".join(bare[:20]),
+                    "good: " + name_list(bare),
                 }
             )
         if drain["empty_dir"]:
@@ -314,7 +314,7 @@ class Drain(_NodeAction):
                 {
                     "level": "high",
                     "message": "Data in emptyDir volumes is lost with these pods: "
-                    + ", ".join(sorted(f"{p['namespace']}/{p['name']} ({', '.join(p['empty_dir'])})" for p in drain["empty_dir"])[:20]),
+                    + name_list(sorted(f"{p['namespace']}/{p['name']} ({', '.join(p['empty_dir'])})" for p in drain["empty_dir"])),
                 }
             )
         # Disruption budgets, per evicted pod.
@@ -355,7 +355,7 @@ class Drain(_NodeAction):
                 {
                     "level": "critical",
                     "message": "No ready pod of these runs on another node, so each serves nothing until its replacement "
-                    "is ready elsewhere: " + ", ".join(alone[:20]) + (f" and {len(alone) - 20} more" if len(alone) > 20 else ""),
+                    "is ready elsewhere: " + name_list(alone),
                 }
             )
         # Room elsewhere (an estimate: requests against free allocatable, first fit).
@@ -378,7 +378,7 @@ class Drain(_NodeAction):
                 {
                     "level": "medium",
                     "message": f"Estimate: {len(unplaced)} of {len(evict)} evicted pod(s) do not fit on the other nodes "
-                    "now; they stay Pending until Cluster Autoscaler adds a node (if it can): " + ", ".join(unplaced[:15]),
+                    "now; they stay Pending until Cluster Autoscaler adds a node (if it can): " + name_list(unplaced),
                 }
             )
         if any(_is_own(p) for p in evict):
@@ -451,10 +451,13 @@ class Drain(_NodeAction):
             await run_operation(kube, cordon, dry_run)  # before any eviction; an error here leaves the node as it was
         summary["cordoned"] = True
 
-        pending = sorted(evict, key=lambda p: (_is_own(p), p.get("namespace") or "", p["name"]))
+        evict = sorted(evict, key=lambda p: (p.get("namespace") or "", p["name"]))
+        # The agent's own pod goes once every other one is evicted or given up on: its eviction ends this process.
+        pending, own = [p for p in evict if not _is_own(p)], [p for p in evict if _is_own(p)]
+        given_up = []
         seconds = action.get("eviction_seconds")
         deadline = time.monotonic() + float(EVICTION_SECONDS if seconds is None else seconds)
-        while pending:
+        while pending or own:
             held = []
             for pod in pending:
                 ref = f"{pod['namespace']}/{pod['name']}"
@@ -480,10 +483,15 @@ class Drain(_NodeAction):
                         if status is None or status == 403:
                             summary["unsent"].append(summary["failed"][-1])
             pending = held
-            if not pending or dry_run or time.monotonic() >= deadline:
+            ended = dry_run or time.monotonic() >= deadline
+            if own and (ended or not pending):
+                given_up += pending
+                pending, own = own, []
+                continue
+            if ended or not pending:
                 break
             await asyncio.sleep(min(_EVICTION_RETRY_SECONDS, max(1.0, deadline - time.monotonic())))
-        summary["blocked"] = sorted(f"{p['namespace']}/{p['name']}" for p in pending)
+        summary["blocked"] = sorted(f"{p['namespace']}/{p['name']}" for p in [*given_up, *pending])
         if dry_run and summary["unsent"]:
             # An eviction that could not even be asked for (the request was not built, or the ServiceAccount may not
             # evict: 403) means the drain cannot run: nothing is proposed. Any other answer of the API (a pod under

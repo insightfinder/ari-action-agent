@@ -42,12 +42,58 @@ _URL_USERINFO_TO_LAST_AT = re.compile(r"(?i)(?<![a-z0-9+.\-])([0-9+.\-]*+[a-z][a
 _WEBHOOK_PATH = re.compile(r"(?i)(\bhooks\.slack\.com/(?:services|workflows|triggers)/)[A-Za-z0-9/_-]++")
 _PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 _PEM_END = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
-# `password=X`, `"client_secret": "X"`, `DB_TOKEN: X` where X is at least 8 characters and not only digits, so
-# `max_tokens=4096` stays readable in a failure reason.
+# The credentials after an HTTP authentication scheme other than bearer. A digit, "=" or, right after the header's name, a
+# capital inside a word tells them from prose ("basic authentication failed").
+_AUTH_CREDENTIALS = re.compile(
+    r"((?i:\bauthorization[\"']?\s*+[:=]\s*+[\"']?(?:basic|token|negotiate|ntlm|apikey)\s++))"
+    r"(?=[A-Za-z0-9._~+/\-]*?(?:[0-9=]|[a-z][A-Z]))[A-Za-z0-9._~+/=\-]{8,}+"
+    r"|((?i:\bbasic\s++))(?=[A-Za-z+/]*+[0-9=])[A-Za-z0-9+/=]{8,}+"
+)
+# `password=X`, `"client_secret": "X"`, `DB_TOKEN: X`, `token := X` where X is at least 8 characters. Masked, but for what
+# `_readable` knows to be something else.
 _SECRET_WORD = r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization)"
 _KEY_VALUE = re.compile(
-    rf"(?i)((?<![\w.-])[\"']?(?=[\w.-]*?{_SECRET_WORD})[\w.-]++[\"']?\s*+[:=]\s*+[\"']?+)(?!\[REDACTED\])([^\s\"',;&}}\]]{{8,}}+)"
+    rf"(?i)(?P<head>(?<![\w.-])[\"']?(?P<name>(?=[\w.-]*?{_SECRET_WORD})[\w.-]++)[\"']?\s*+"
+    r"(?::=(?=\s)|=>(?=\s)|[:=])\s*+(?P<quote>[\"']?+))"
+    r"(?!\[REDACTED\])(?P<value>[^\s\"',;&}\]]{8,}+)"
 )
+# `secretName`, `secretKeyRef`, `token_file`, `TOKEN_URL`: the value says where a credential is. It is shown when it is written
+# as such: an object name, a path or a URL in lower case. What follows "?" or "#" stays masked.
+_REFERENCE_NAME = re.compile(
+    rf"(?i).*{_SECRET_WORD}[_-]?(?:key[_-]?)?(?:(?P<object>name|ref)|(?P<path>file|path)|(?P<url>url|uri|endpoint))"
+)
+_PATH = r"(?:/[a-z0-9._-]+)+/?"
+_REFERENCE_VALUE = {
+    "object": re.compile(r"(?P<shown>(?:[a-z]+|[a-z0-9]+(?:[.-][a-z0-9]+)+)[.:)]?)(?P<rest>)"),
+    "path": re.compile(rf"(?P<shown>[.~]?{_PATH}[:)]?)(?P<rest>[?#].*)?"),
+    "url": re.compile(rf"(?P<shown>https?://[a-z0-9.-]+(?::\d+)?(?:{_PATH}|/)?[:)]?)(?P<rest>[?#].*)?"),
+}
+# Letters and digits mixed at this length are a key or an id, also inside a path.
+_RANDOM = re.compile(r"(?=[a-z]*\d)(?=\d*[a-z])[a-z0-9]{12,}")
+# `tests/test_token.py::TestRefresh::test_expired[param]`, without the parameter.
+_TEST_FILE = re.compile(r"(?:test_[\w-]*|[\w-]*_test)\.py")
+_TEST_ID = re.compile(r"(?P<shown>:[Tt]est\w*(?:::[Tt]est\w*)*[.:)]?)(?P<rest>\[.*)?")
+# Source code: `getToken(request.headers)`, `base64.b64encode(raw)`, `os.environ[`, `settings.db_password`, `Optional[str`.
+# Only with a function, an object or a type that code has and a password does not, and never with a digit in what is passed.
+_CODE_OBJECT = r"(?:self|this|config|settings|request|req|ctx|os|process\.env|base64|jwt|json|hashlib|crypto)"
+_CODE = re.compile(
+    rf"(?:(?:get|read|load|fetch|create|generate|parse|decode|encode|decrypt)[A-Za-z_]*(?i:{_SECRET_WORD})[A-Za-z_]*"
+    rf"|{_CODE_OBJECT}\.[a-z][A-Za-z0-9_]*)\([A-Za-z_.()]*:?"
+    r"|os\.environ(?:\[|\.get\()"
+    r"|process\.env\.[A-Z_]+[.:)]?"
+    rf"|{_CODE_OBJECT}\.[A-Za-z_]*(?i:{_SECRET_WORD})[A-Za-z_]*[.:)]?"
+    r"|(?:Optional\[|Option<|Vec<)(?:str|bytes|String|SecretStr)[\[<>]*"
+)
+# What is said about an object, a field or a test in place of a value: `db-token: CrashLoopBackOff`, `password: required`.
+_STATUS = frozenset(
+    "crashloopbackoff imagepullbackoff errimagepull errimageneverpull invalidimagename createcontainerconfigerror"
+    " createcontainererror runcontainererror containercreating podinitializing containersnotready oomkilled completed succeeded"
+    " terminating terminated unschedulable failedscheduling failedmount unhealthy evicted progressing progressdeadlineexceeded"
+    " deadlineexceeded backofflimitexceeded minimumreplicasunavailable newreplicasetavailable"
+    " required missing expired invalid incorrect undefined expected unexpected disabled enabled forbidden unauthorized"
+    " unavailable not_found assertionerror keyerror valueerror typeerror attributeerror".split()
+)
+_LONGEST_READABLE = 200
 _REDACTED = "[REDACTED]"
 
 
@@ -55,8 +101,34 @@ def _key_echo(m: re.Match) -> str:
     return f"{m.group(1)}{_REDACTED}" if any(c.isdigit() or c == "*" for c in m.group(2)) else m.group(0)
 
 
+def _readable(name: str, value: str, quoted: bool) -> str | None:
+    """What to show of a value written after a name that holds a secret word, or None when it may be a credential: a value
+    that could be either is masked."""
+    if value.isdigit():  # `max_tokens=16000000`
+        return value
+    if len(value) > _LONGEST_READABLE:
+        return None
+    if value.lower().removesuffix(".").removesuffix(":").removesuffix(")") in _STATUS:
+        return value
+    if not quoted and _CODE.fullmatch(value):
+        return value
+    written = None
+    if _TEST_FILE.fullmatch(name):
+        written = _TEST_ID.fullmatch(value)
+    elif reference := _REFERENCE_NAME.fullmatch(name):
+        written = _REFERENCE_VALUE[reference.lastgroup].fullmatch(value)
+        if written and _RANDOM.search(written["shown"]):
+            return None
+    if written is None:
+        return None
+    rest = written["rest"] or ""
+    # A rest that is masked already keeps its mask.
+    return written["shown"] + (rest if rest[1:].startswith(_REDACTED[:-1]) or not rest else rest[0] + _REDACTED)
+
+
 def _key_value(m: re.Match) -> str:
-    return m.group(0) if m.group(2).isdigit() else f"{m.group(1)}{_REDACTED}"
+    shown = _readable(m["name"], m["value"], bool(m["quote"]))
+    return f"{m['head']}{_REDACTED if shown is None else shown}"
 
 
 def _scrub_pem(text: str) -> str:
@@ -77,5 +149,6 @@ def redact_secrets(text: str) -> str:
     text = _WEBHOOK_PATH.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)
     text = _KEY_ECHO_LONG.sub(_key_echo, _KEY_ECHO.sub(lambda m: f"{m.group(1)}{_REDACTED}", text))
     text = _KEY_LIKE.sub(_REDACTED, text)
+    text = _AUTH_CREDENTIALS.sub(lambda m: f"{m.group(1) or m.group(2)}{_REDACTED}", text)
     text = _URL_USERINFO_TO_LAST_AT.sub(lambda m: f"{m.group(1)}{_REDACTED}@", text)
     return _KEY_VALUE.sub(_key_value, text)

@@ -2,7 +2,8 @@
 
 The name, namespace, image, command, arguments, environment, labels, port and restart policy come from the request,
 each as written; the environment takes the same forms as `set_env` (a literal, a Secret or ConfigMap key reference,
-or a Secret's value copied in when it runs). The pod is labelled `run=<name>` as kubectl labels it. A pod of that
+or a Secret's value copied in when it runs). What else a request states for the pod (limits, a ServiceAccount, a volume,
+a node) is not dropped: it goes the generic way, as does one of these fields the model did not read. The pod is labelled `run=<name>` as kubectl labels it. A pod of that
 name that exists already is a refusal. Nothing recreates a bare pod, which is said as a risk. The check after the
 write waits for the pod to run (or complete) and names the reason when it cannot start.
 """
@@ -12,7 +13,8 @@ import re
 from ..tools import policy
 from . import planned
 from .base import extracted_int
-from .planned import PlannedAction, Refuse, stated, stated_word
+from .generators import _RESTART_POLICY, POD_FIELDS, _beyond, states_beyond
+from .planned import NotCovered, PlannedAction, Refuse, stated, stated_word
 from .set_template import parse_env
 
 RESTART_POLICIES = ("Always", "OnFailure", "Never")
@@ -23,6 +25,16 @@ _RUN_WORDS = (
     ),
     re.compile(r"(?P<verb>(?:运行|启动|创建)(?:一个)?(?:临时的?)?(?:pod|容器组))(?=[^\n]*(?:镜像|image))"),
 )
+
+
+_UNHELD = _beyond(POD_FIELDS)
+# The words of each field that is read, for one the request states and the model left out.
+_READ_FIELDS = {
+    "labels": _beyond(r"labels?|labell?ed"),
+    "env": _beyond(r"env|environment\s+var(?:iable)?s?"),
+    "port": _beyond(r"ports?\s*[=:]?\s*\d+"),
+    "restart": _RESTART_POLICY,
+}
 
 
 class Run(PlannedAction):
@@ -49,12 +61,15 @@ class Run(PlannedAction):
             raise Refuse(f"The request does not name the pod {name!r} as written (a lower-case DNS label).")
         if not isinstance(image, str) or not policy.states_image(prompt, image):
             raise Refuse(f"The request does not state the image {image!r} as written.")
-        namespace = params.get("namespace")
-        if namespace and not stated(prompt, namespace):
-            raise Refuse(f"The request does not name the namespace {namespace!r} as written.")
-        namespace = namespace or target.get("namespace") or planned.default_namespace(ctx)
+        commands = [" ".join(w for w in params.get(f) or [] if isinstance(w, str)) for f in ("command", "args") if isinstance(params.get(f), list)]
+        if planned.every_namespace(prompt, commands):
+            raise NotCovered("a pod in every namespace")
+        namespace = await planned.request_namespace(ctx, params.get("namespace"), target.get("namespace"), names=[name], without=commands)
         if not namespace:
             raise Refuse(f"The request does not say which namespace pod {name} goes in.")
+        beyond = states_beyond(prompt, _UNHELD, params) or next((w for f, words in _READ_FIELDS.items() if not params.get(f) and (w := states_beyond(prompt, words, params))), None)
+        if beyond:
+            raise NotCovered(beyond)
         container = {"name": name, "image": image}
         for field in ("command", "args"):
             words = params.get(field)

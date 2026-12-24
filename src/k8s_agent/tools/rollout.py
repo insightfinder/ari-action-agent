@@ -253,7 +253,7 @@ def assess(dep: dict, target: dict, pods: list[dict], sched_events: list[dict], 
     new_pods = _new_pods(pods, applied_at)
     failing = _failing(new_pods)
     if failing:
-        return {"done": True, "status": "new_pods_failing", "failing": failing[:10], "replicas": counts}
+        return {"done": True, "status": "new_pods_failing", "failing": failing, "replicas": counts}
 
     pending = _pending(new_pods)
     scheduling = None
@@ -291,6 +291,15 @@ def assess(dep: dict, target: dict, pods: list[dict], sched_events: list[dict], 
             return {"done": True, "status": "succeeded", "replicas": counts}
 
     return {"done": False, "status": "in_progress", "scheduling": scheduling, "replicas": counts}
+
+
+def _held(observed: float, watched: str, since: str, what: str) -> dict:
+    """The outcome of a change that is in place and was watched for `observed` seconds: succeeded, with a note when the
+    wait window ended before STABILITY_SECONDS were over."""
+    out = {"done": True, "status": "succeeded", "stable_for_seconds": round(observed)}
+    if observed < STABILITY_SECONDS:
+        out["note"] = f"{watched} watched for only {round(observed)}s after {since} (the wait window ended); check the {what} again later."
+    return out
 
 
 async def wait_rollout(
@@ -336,7 +345,7 @@ async def wait_rollout(
                 return {
                     "done": True,
                     "status": "new_pods_failing",
-                    "failing": restarted[:10],
+                    "failing": restarted,
                     "detail": f"new pods restarted within {round(time.monotonic() - stable_since)}s of becoming ready",
                     "replicas": verdict.get("replicas"),
                     "waited_seconds": elapsed,
@@ -346,14 +355,7 @@ async def wait_rollout(
                 stable_since, baseline = time.monotonic(), _restart_counts(new_pods)
             observed = time.monotonic() - stable_since
             if observed >= STABILITY_SECONDS or elapsed >= max_wait_seconds:
-                verdict["waited_seconds"] = elapsed
-                verdict["stable_for_seconds"] = round(observed)
-                if observed < STABILITY_SECONDS:
-                    verdict["note"] = (
-                        f"Pods were watched for only {round(observed)}s after becoming ready (the wait window ended); "
-                        "check the Deployment again later."
-                    )
-                return verdict
+                return {**verdict, "waited_seconds": elapsed, **_held(observed, "Pods were", "becoming ready", "Deployment")}
             await asyncio.sleep(min(poll_seconds, max(1.0, STABILITY_SECONDS - observed)))
             continue
         stable_since = None
@@ -483,8 +485,8 @@ async def wait_resize(
                     ).strip(),
                 }
             observed = time.monotonic() - stable_since
-            if observed >= STABILITY_SECONDS:
-                return {**base, "done": True, "status": "succeeded", "stable_for_seconds": round(observed), "node": view.get("node_name")}
+            if observed >= STABILITY_SECONDS or elapsed >= max_wait_seconds:
+                return {**base, **_held(observed, "The container was", "the resize was applied", "pod"), "node": view.get("node_name")}
         else:
             stable_since = None
         if elapsed >= max_wait_seconds:
@@ -571,7 +573,7 @@ async def wait_pod_replaced(
         base = {"pod": pod, "replacement": sorted(p.get("name") for p in new), "waited_seconds": elapsed}
         failing = _failing(new)
         if failing:
-            return {**base, "done": True, "status": "new_pods_failing", "failing": failing[:10]}
+            return {**base, "done": True, "status": "new_pods_failing", "failing": failing}
         scheduling = await _scheduling(namespace, _pending(new))
         if scheduling and scheduling.get("stop_waiting"):
             return {**base, "done": True, "status": "unschedulable", "scheduling": scheduling}
@@ -584,15 +586,15 @@ async def wait_pod_replaced(
                     **base,
                     "done": True,
                     "status": "new_pods_failing",
-                    "failing": restarted[:10],
+                    "failing": restarted,
                     "detail": f"the replacement restarted within {round(time.monotonic() - stable_since)}s of becoming ready",
                 }
         if old_gone and any(pod_ready(p) for p in new):
             if stable_since is None:
                 stable_since, baseline = time.monotonic(), _restart_counts(new)
             observed = time.monotonic() - stable_since
-            if observed >= STABILITY_SECONDS:
-                return {**base, "done": True, "status": "succeeded", "ready": ready, "desired": desired, "stable_for_seconds": round(observed)}
+            if observed >= STABILITY_SECONDS or elapsed >= max_wait_seconds:
+                return {**base, **_held(observed, "The replacement was", "becoming ready", "pod's workload"), "ready": ready, "desired": desired}
         else:
             stable_since = None
         if elapsed >= max_wait_seconds:
@@ -772,7 +774,7 @@ async def wait_workload_rollout(
         base = {"replicas": counts, "waited_seconds": elapsed}
         failing = _failing(new)
         if failing:
-            return {**base, "done": True, "status": "new_pods_failing", "failing": failing[:10]}
+            return {**base, "done": True, "status": "new_pods_failing", "failing": failing}
         scheduling = await _scheduling(namespace, _pending(new))
         if scheduling and scheduling.get("stop_waiting"):
             return {**base, "done": True, "status": "unschedulable", "scheduling": scheduling}
@@ -783,7 +785,7 @@ async def wait_workload_rollout(
                     **base,
                     "done": True,
                     "status": "new_pods_failing",
-                    "failing": restarted[:10],
+                    "failing": restarted,
                     "detail": f"new pods restarted within {round(time.monotonic() - stable_since)}s of becoming ready",
                 }
         scaled = (target or {}).get("kind") == "replicas"
@@ -794,8 +796,8 @@ async def wait_workload_rollout(
             if stable_since is None:
                 stable_since, baseline = time.monotonic(), _restart_counts(new)
             observed = time.monotonic() - stable_since
-            if observed >= STABILITY_SECONDS:
-                return {**base, "done": True, "status": "succeeded", "stable_for_seconds": round(observed)}
+            if observed >= STABILITY_SECONDS or elapsed >= max_wait_seconds:
+                return {**base, **_held(observed, "Pods were", "becoming ready", kind)}
         else:
             stable_since = None
         if elapsed >= max_wait_seconds:
@@ -964,7 +966,7 @@ async def wait_job(
         pods = await read.list_pods(namespace, selector=f"job-name={name}")
         failing = _failing(pods)
         if failing:
-            return {**base, "done": True, "status": "new_pods_failing", "failing": failing[:10]}
+            return {**base, "done": True, "status": "new_pods_failing", "failing": failing}
         scheduling = await _scheduling(namespace, _pending(pods))
         if scheduling and scheduling.get("stop_waiting"):
             return {**base, "done": True, "status": "unschedulable", "scheduling": scheduling}
@@ -1042,7 +1044,7 @@ async def wait_drain(
         on_node = await read.list_node_pods(node)
         left = governance.drain_plan(on_node)["evict"]
         terminating = [p for p in on_node if p.get("deleting") and p.get("owner_kind") != "DaemonSet"]
-        base = {"node": node, "waited_seconds": elapsed, "remaining": sorted(f"{p['namespace']}/{p['name']}" for p in left)[:30],
+        base = {"node": node, "waited_seconds": elapsed, "remaining": sorted(f"{p['namespace']}/{p['name']}" for p in left),
                 "terminating": len(terminating)}
         if left:
             return {

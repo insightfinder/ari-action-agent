@@ -882,3 +882,31 @@ async def test_delete_of_a_lone_pod_that_is_not_ready_is_not_critical(cluster):
     assert not [r for r in pa["risks"] if r["level"] == "critical"], pa["risks"]
     assert pa["risk_tier"] == "medium"
 
+
+@pytest.mark.asyncio
+async def test_autoscaler_bounds_are_written_to_the_autoscaler_that_was_read(cluster):
+    """An HPA has no generation: one made again under the same name with the same bounds shows only in its uid."""
+    hpa = fx.hpa("web", "checkout", min_=2, max_=10)
+    hpa["metadata"]["uid"] = "uid-hpa-1"
+    cluster.objects["HorizontalPodAutoscaler"], cluster.objects["ScaledObject"] = [hpa], []
+    change = _change(action="set_autoscaler_bounds", max=12, max_quote="HPA max of checkout to 12")
+    pa = await _approved(cluster, "set the HPA max of checkout to 12", change)
+    hpa["metadata"]["uid"] = "uid-hpa-2"
+    with pytest.raises(StepRefused):
+        await _apply(pa)
+    assert not [p for p in cluster.patches if not p["dry_run"]] and hpa["spec"]["maxReplicas"] == 10
+    hpa["metadata"]["uid"] = "uid-hpa-1"
+    assert (await _apply(pa))["status"] == "succeeded"
+    [sent] = [p for p in cluster.patches if not p["dry_run"]]
+    assert sent["body"]["metadata"]["uid"] == "uid-hpa-1"
+
+
+@pytest.mark.asyncio
+async def test_a_change_in_place_when_the_window_ends_is_succeeded_with_a_note(cluster, monkeypatch):
+    monkeypatch.setattr(rollout, "STABILITY_SECONDS", 45)
+    done = await rollout.wait_workload_rollout("StatefulSet", "shop", "db", fx.iso(60), 0)
+    assert done["status"] == "succeeded" and done["stable_for_seconds"] == 0 and "the wait window ended" in done["note"], done
+    replacement = next(p for p in cluster.objects["Pod"] if p["metadata"]["name"] == "db-0")
+    replacement["metadata"].update(uid="uid-new", creationTimestamp=fx.iso(0))
+    done = await rollout.wait_pod_replaced("shop", "db-0", "uid-old", "StatefulSet", "db", fx.iso(1), 0)
+    assert done["status"] == "succeeded" and "the wait window ended" in done["note"], done

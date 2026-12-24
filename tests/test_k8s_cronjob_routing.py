@@ -107,6 +107,15 @@ def test_a_cronjob_owns_its_scheduled_runs_and_the_runs_this_agent_started():
     assert governance.is_cronjob_job("c" * 50 + "-manual-ab12c", long)
 
 
+def test_a_manual_runs_name_is_valid_wherever_a_long_name_is_cut():
+    from k8s_agent.actions import planned
+    from k8s_agent.actions.cronjob import manual_job_name
+
+    for name in ("report", "c" * 60, "c" * 49 + ".daily", "c" * 49 + "-daily", "c" * 48 + ".d.daily"):
+        job = manual_job_name(name)
+        assert planned.dns_subdomain(job) and len(job) <= 63 and governance.is_cronjob_job(job, name), job
+
+
 @pytest.mark.asyncio
 async def test_a_cronjob_suspend_is_typed_and_another_change_goes_generic(cluster, monkeypatch):
     """A suspend is the typed suspend_cronjob; a change no typed action covers (the schedule) is written out by the

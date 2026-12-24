@@ -23,7 +23,7 @@ from ..stepkit import options, refusal
 from ..tools import amounts, governance, policy
 from ..tools.rollout import wanted_replicas
 from . import planned
-from .base import DeploymentAction, Operation, artifact_int, extracted_int as _int, with_uid
+from .base import DeploymentAction, Operation, artifact_int, autoscaler_drift, extracted_int as _int, with_uid
 
 _KINDS = ("Deployment", "StatefulSet")
 # PVC and pod names listed in one risk or note, before "and N more".
@@ -457,10 +457,7 @@ def _statefulset_drift(proposal, state):
         changes.append(f"its controlling object is now {w.get('controller')}")
     if w.get("pvc_retention") != snapshot.get("pvc_retention"):
         changes.append(f"its PVC retention policy is now {w.get('pvc_retention')}")
-    current_fp = governance.autoscaler_fingerprint(state.get("autoscaler"))
-    if (current_fp is None) != (snapshot.get("autoscaler") is None):
-        changes.append("an autoscaler now governs this StatefulSet" if current_fp else "the autoscaler governing it is gone")
-    return changes
+    return changes + autoscaler_drift(snapshot.get("autoscaler"), state.get("autoscaler"), "StatefulSet")
 
 
 def _statefulset_effects(w: dict, current: int, replicas: int, state: dict) -> tuple[list[dict], list[str]]:

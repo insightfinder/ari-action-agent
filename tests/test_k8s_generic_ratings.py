@@ -3,6 +3,7 @@ ephemeral container, a certificate approval, a token request, a proxied request 
 apply that creates an RBAC object, and a cluster-scoped delete by selector that matches the agent itself.
 """
 
+import re
 import sys
 from pathlib import Path
 
@@ -398,3 +399,39 @@ async def test_a_partial_template_of_another_kind_is_rated():
 ])
 async def test_a_json_patch_that_projects_a_secret_touches_secrets(step, secret):
     assert operations.template_facts(_op_of("Deployment", "apps", [step], "json", "patch"))["touches_secrets"] is secret
+
+
+@pytest.mark.parametrize("step, reason", [
+    ({"op": "add", "path": "/spec/template/spec/serviceAccount", "value": "admin"}, "ServiceAccount the pods run as"),
+    ({"op": "add", "path": "/spec/template/spec", "value": {"serviceAccount": "admin", "containers": []}}, "ServiceAccount the pods run as"),
+    ({"op": "add", "path": "/spec/template/spec/containers/0/securityContext/capabilities/add/-", "value": "SYS_ADMIN"}, "capabilities.*SYS_ADMIN"),
+    ({"op": "replace", "path": "/spec/template/spec/containers/0/securityContext", "value": {"capabilities": {"add": ["cap_net_admin"]}}}, "capabilities.*NET_ADMIN"),
+    # A projected ServiceAccount token, a capability any container may have, and one taken away.
+    ({"op": "add", "path": "/spec/template/spec/volumes/-", "value": {"name": "t", "projected": {"sources": [{"serviceAccountToken": {"path": "t"}}]}}}, None),
+    ({"op": "add", "path": "/spec/template/spec/containers/0/securityContext/capabilities/add/-", "value": "NET_BIND_SERVICE"}, None),
+    ({"op": "add", "path": "/spec/template/spec/containers/0/securityContext/capabilities/drop/-", "value": "ALL"}, None),
+])
+async def test_a_json_patch_that_raises_what_a_pod_may_do_is_rated(step, reason):
+    reasons = operations.template_facts(_op_of("Deployment", "apps", [step], "json", "patch"))["reasons"]
+    assert (len(reasons) == 1 and re.search(reason, reasons[0])) if reason else reasons == []
+
+
+@pytest.mark.parametrize("added, strong", [(["SYS_ADMIN", "CHOWN"], "SYS_ADMIN"), (["ALL"], "ALL"), (["CAP_SYS_PTRACE"], "SYS_PTRACE"), (["NET_BIND_SERVICE", "CHOWN"], None), ([], None)])
+async def test_linux_capabilities_beyond_the_baseline_are_rated(added, strong):
+    container = {"name": "app", "securityContext": {"capabilities": {"add": added, "drop": ["ALL"]}}}
+    body = {"spec": {"template": {"spec": {"containers": [container]}}}}
+    reasons = operations.template_facts(_op_of("Deployment", "apps", body, "strategic", "patch"))["reasons"]
+    assert reasons == ([f"it adds Linux capabilities to a container ({strong})"] if strong else [])
+
+
+@pytest.mark.parametrize("meta, gone", [
+    ({"$patch": "replace", "name": "checkout"}, ["example.com/a"]), ({"$retainKeys": ["name", "labels"], "labels": {"a": "b"}}, ["example.com/a"]),
+    ({"$patch": "replace", "name": "checkout", "finalizers": ["example.com/a"]}, []), ({"labels": {"a": "b"}}, []), ({"finalizers": ["example.com/b"]}, []),
+])
+async def test_a_strategic_patch_that_replaces_the_metadata_takes_its_finalizers_off(cluster, meta, gone):
+    op = _op_of("Deployment", "apps", {"metadata": meta}, "strategic", "patch")
+    assert operations.removed_finalizers(op, {"metadata": {"name": "checkout", "finalizers": ["example.com/a"]}}) == gone
+    if gone:
+        next(d for d in cluster.objects["Deployment"] if d["metadata"]["name"] == "checkout")["metadata"]["finalizers"] = ["example.com/a"]
+        pa = await _pa({"verb": "patch", "kind": "Deployment", "apiVersion": "apps/v1", "namespace": P, "name": "checkout", "patch_type": "strategic", "body": {"metadata": meta}})
+        assert pa["risk_tier"] == "high" and pa["reversible"] is False and any("takes off the finalizer(s) example.com/a" in r["message"] for r in pa["risks"])

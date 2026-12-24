@@ -22,6 +22,9 @@ other than patch; they are kept because the capability registry and its
 tests pin which capability holds which.)
 """
 
+import asyncio
+import time
+
 from common.capabilities_base import StepRefused
 
 from .. import actions
@@ -127,6 +130,7 @@ async def dry_run_operations(requested: list) -> dict:
         raise operations.OperationRejected(operations.MAX_OPERATIONS, f"one proposal holds at most {operations.MAX_OPERATIONS} operations")
     me = operations.self_identity()
     exact, shown, runs, states, targets, risks = [], [], [], [], [], []
+    short: dict = {}  # each dry run's diff with its longest parts left out, for a proposal too large to hold it whole
     tier, reversible, touches, secrets = "medium", True, False, False
     for i, raw in enumerate(requested):
         op = await operations.normalize(kube, raw, i, exact)
@@ -186,9 +190,10 @@ async def dry_run_operations(requested: list) -> dict:
         else:
             run.update(status="ok", result=operations.summarize(op, answer))
             if op["verb"] in ("create", "update", "patch") and not op.get("subresource") and isinstance(answer, dict):
-                run["diff"] = operations.settle_diff(operations.diff(before, answer), op)
+                run["diff"] = operations.settle_diff(operations.diff(before, answer, limit=None, chars=None), op)
+                short[i] = operations.settle_diff(operations.diff(before, answer), op)
         if op["verb"] == "deletecollection":
-            run.update(matched=state["matched"][:200], count=state["count"], incomplete=state["incomplete"])
+            run.update(matched=state["matched"], count=state["count"], incomplete=state["incomplete"])
         facts = operations.risk(op)
         copied = operations.ref_facts(op, me)
         if copied["exposes"]:
@@ -221,8 +226,16 @@ async def dry_run_operations(requested: list) -> dict:
     # step's prompt, so it has a size; past it the proposal is refused, never cut.
     # Counted with the operations: what rides beside them in the proposal and grows with them (each dry run's diff,
     # each target's state with the objects a selector matches, the risks).
-    sizes = [operations.shown_size(entry) + operations.shown_size(run) + operations.shown_size(state) for entry, run, state in zip(shown, runs, states)]
-    total = sum(sizes) + operations.shown_size(risks) + operations.shown_size(targets)
+    def measured() -> tuple:
+        each = [operations.shown_size(entry) + operations.shown_size(run) + operations.shown_size(state) for entry, run, state in zip(shown, runs, states)]
+        return each, sum(each) + operations.shown_size(risks) + operations.shown_size(targets)
+
+    sizes, total = measured()
+    if total > operations.MAX_SHOWN_CHARS and short:
+        # The diffs repeat what the operations show whole: they are shortened (and say so) before a proposal is refused.
+        for i, diff in short.items():
+            runs[i]["diff"] = diff
+        sizes, total = measured()
     if total > operations.MAX_SHOWN_CHARS:
         raise operations.OperationRejected(sizes.index(max(sizes)), operations.too_large_to_show(total, max(sizes)))
     notes = []
@@ -244,10 +257,49 @@ async def dry_run_operations(requested: list) -> dict:
     }
 
 
+# How long a create waits for the object of its name that an earlier operation deleted to be gone (a pod ends its
+# containers first): this and the delete's own grace period, and never longer than the second.
+_GONE_SECONDS, _GONE_MAX_SECONDS = 60, 120
+_GONE_POLL_SECONDS = 1.0
+
+
+async def _not_gone(kube, approved: list, states: dict, i: int) -> str | None:
+    """Before a create of an object an earlier operation of this list deleted: waits until that object is gone, and says
+    so when it is not in time (the API would refuse the create)."""
+    op, uid, grace = approved[i], None, 0
+    if op["verb"] != "create" or op.get("subresource") or not op.get("name"):
+        return None
+    for j, earlier in enumerate(approved[:i]):
+        state = states.get(j) or {}
+        if earlier["verb"] == "deletecollection" and operations.same_target({**earlier, "name": op["name"]}, op):
+            gone = next((m.get("uid") for m in state.get("matched") or [] if m.get("name") == op["name"]), None)
+        elif earlier["verb"] == "delete" and operations.same_target(earlier, op):
+            gone = state.get("uid")
+        else:
+            continue
+        if gone:
+            uid, grace = gone, (earlier.get("options") or {}).get("gracePeriodSeconds") or 0
+    if not uid:
+        return None
+    seconds = min(_GONE_SECONDS + grace, _GONE_MAX_SECONDS)
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            now = await kube.get_clean(operations.kind_of(op), op["name"], op.get("namespace"))
+        except Exception:  # noqa: BLE001 — gone, or not readable: the API answers the create
+            return None
+        if (now.get("metadata") or {}).get("uid") != uid:
+            return None
+        if time.monotonic() >= deadline:
+            return (f"the {op['kind']} {op['name']} deleted before it was still there after {seconds} seconds (it is terminating, or a "
+                    "finalizer keeps it), so it could not be created again; nothing was sent for this operation")
+        await asyncio.sleep(_GONE_POLL_SECONDS)
+
+
 async def execute_operations(approved: list, snapshot: dict) -> dict:
     """Run approved operations in order and stop at the first that does not succeed. Nothing is retried here
     and nothing is raised once the list is entered: every operation comes back as `done`, `failed` (the API
-    refused it: that one changed nothing), `unknown` (the call broke off: it may have been applied) or
+    refused it: that one changed nothing), `unknown` (its answer was lost, or a command's end was: it may have been applied) or
     `not_run`, so the caller always learns what changed. Each operation is bound to the uid its target had when
     it was proposed, where the API can check that."""
     kube = get_client()
@@ -287,10 +339,10 @@ async def execute_operations(approved: list, snapshot: dict) -> dict:
             if not complete:
                 entry.update(
                     outcome="failed", sent=False,
-                    error=("the Secrets of the pods on this node could not all be read (or the node runs more pods than one "
-                           "answer scrubs), so the kubelet's answer could not be scrubbed of their values; nothing was sent to the node")
-                    if node_pods else "the Secrets this pod references could not all be read, so what it prints could not be "
-                    "scrubbed of their values; nothing was sent to the pod",
+                    error=("the Secrets of the pods on this node could not all be read (or the node runs more pods, or they hold more "
+                           "values, than one answer is scrubbed of), so the kubelet's answer could not be scrubbed of their values; nothing was sent to the node")
+                    if node_pods else "the Secrets this pod references and those of its namespace could not all be read (or hold more values "
+                    "than one answer is scrubbed of), so what it prints could not be scrubbed of their values; nothing was sent to the pod",
                 )
                 stopped = True
                 continue
@@ -312,6 +364,11 @@ async def execute_operations(approved: list, snapshot: dict) -> dict:
             entry.update(outcome="failed", sent=False, error=str(exc) if isinstance(exc, operations.Replaced) else f"its target could not be read: {safe_error(exc, scrub)}")
             stopped = True
             continue
+        waited = await _not_gone(kube, approved, states, i)
+        if waited:
+            entry.update(outcome="failed", sent=False, error=waited)
+            stopped = True
+            continue
         # A deletecollection whose every match was recorded by name and uid deletes exactly those, one by one.
         matched = state.get("matched") or []
         per_object = (op["verb"] == "deletecollection" and not state.get("incomplete") and state.get("count") == len(matched)
@@ -323,7 +380,8 @@ async def execute_operations(approved: list, snapshot: dict) -> dict:
                 answer = await operations.execute(kube, bound, dry_run=False, scrub=scrub)
         except Exception as exc:  # noqa: BLE001 — reported, never raised: earlier operations may have changed things
             status = api_status(exc)
-            refused = status is not None and 400 <= status < 500 and status != 408
+            # A redirect is not followed: the API server did not carry the request out either.
+            refused = status is not None and 300 <= status < 500 and status != 408
             if op["verb"] == "proxy" and status:
                 # Any HTTP answer to a proxied request may be the backend's own: the request reached it, whatever
                 # it answered, and the answer is the backend's text, not the API server's.
@@ -352,8 +410,19 @@ async def execute_operations(approved: list, snapshot: dict) -> dict:
             ran_badly = (op["verb"] == "exec" and bool(answer.get("timed_out"))) or (op["verb"] in ("exec", "attach") and answer.get("exit_code") not in (0, None))
             # A port-forward the kubelet could not connect (nothing listening on the port) reports it on its error channel.
             forward_failed = op["verb"] == "portforward" and bool(answer.get("error"))
-            entry["outcome"] = "failed" if ran_badly or forward_failed else "done"
-            if forward_failed:
+            command = op["verb"] in ("exec", "attach")
+            # The API server ended the stream with an error in place of an exit code (the command could not be started).
+            broken = answer.get("error") if command else None
+            # The stream ended before it said how the command did.
+            lost = command and not broken and answer.get("exit_code") is None and not (answer.get("timed_out") or answer.get("truncated"))
+            entry["outcome"] = "failed" if ran_badly or forward_failed or broken else ("unknown" if lost else "done")
+            if broken:
+                entry["error"] = f"the {op['verb']} ended without an exit code: {broken}"
+                stopped = True
+            elif lost:
+                entry["error"] = f"the connection of the {op['verb']} ended before the API server said how it ended, so whether the command ran to its end is not known"
+                stopped = True
+            elif forward_failed:
                 entry["error"] = f"the port-forward failed: {answer['error']}"
                 stopped = True
             elif ran_badly:

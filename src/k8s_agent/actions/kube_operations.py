@@ -57,8 +57,8 @@ import structlog
 from common.capabilities_base import StepContext, StepRefused
 from common.llm_json import extract
 
-from ..stepkit import finish, options, refusal, request_text, untrusted_block
-from ..tools import operations, quantities, rollout, sealing
+from ..stepkit import finish, name_list, options, refusal, request_text, untrusted_block
+from ..tools import carry, operations, quantities, rollout, sealing
 from ..tools.client import MASK_PREFIX, clean_value
 from ..tools.redact import REDACTED, bounded
 from .base import ActionSpec
@@ -251,7 +251,7 @@ async def _ask(ctx: StepContext, target: dict, candidates: list) -> tuple[list |
             elif impossible := _impossible(request):
                 result = {"error": impossible}
             else:
-                result = await ctx.tool("kube_read")(request)
+                result = await ctx.tool("kube_read")(request, _READS_PROMPT_CHARS)
             reads.append({"request": clean_value(request), "result": result})
     return None, reads
 
@@ -309,13 +309,16 @@ def _partial(operations: list, candidates: list) -> bool:
     return False
 
 
+NOTHING_ASKED = (
+    "The request does not ask for a change that could be written out as exact Kubernetes operations, so nothing "
+    "was proposed. Ask again naming the object (its kind, namespace and name) and the exact change."
+)
+
+
 def _nothing(candidates: list) -> dict:
     if candidates:
         return refusal("Which workload to change is not clear; candidates: " + ", ".join(str(c) for c in candidates), candidates=candidates)
-    return refusal(
-        "The request does not ask for a change that could be written out as exact Kubernetes operations, so nothing "
-        "was proposed. Ask again naming the object (its kind, namespace and name) and the exact change."
-    )
+    return refusal(NOTHING_ASKED)
 
 
 def sealing_missing(why: str = "") -> dict:
@@ -572,7 +575,9 @@ def _ref(op: dict) -> str:
 def _drift(ops: list[dict], snapshot: dict, observed: list[dict], strict: bool = False, fields_only: bool = False) -> list[str]:
     """What differs between the targets as proposed and as they are now, in words. `strict` (a retried attempt)
     also counts labels, annotations, owners and finalizers, which move neither uid nor generation: a write of
-    this proposal's own that only touched those must not pass for "nothing was sent". `fields_only` (a first attempt
+    this proposal's own that only touched those must not pass for "nothing was sent". A first attempt counts them only for a
+    write that replaces them or names one by position (`operations.overwritten_metadata`), so that a controller's own
+    annotation does not refuse another change. `fields_only` (a first attempt
     of an action whose operations depend on no other part of the spec, `generation_free`): another generation is not
     drift; the action compares the fields it writes itself (`sealed_drift`)."""
     before = {int(s["index"]): s for s in snapshot.get("targets") or []}
@@ -589,7 +594,7 @@ def _drift(ops: list[dict], snapshot: dict, observed: list[dict], strict: bool =
             sampled = max(was.get("count") or 0, now.get("count") or 0) <= operations.MAX_MATCHED or not was.get("uids")
             added = [m.get("name") for m in now.get("matched") or [] if m.get("uid") not in then] if sampled else []
             if added:
-                changes.append(f"the selector of the {op['kind']} delete now also matches {', '.join(str(n) for n in added[:10])}")
+                changes.append(f"the selector of the {op['kind']} delete now also matches {name_list(added)}")
             if sampled and then - current:
                 changes.append(f"{len(then - current)} {op['kind']} object(s) the delete matched are gone")
             if not sampled and was.get("uids") != now.get("uids"):
@@ -610,6 +615,10 @@ def _drift(ops: list[dict], snapshot: dict, observed: list[dict], strict: bool =
                 changes.append(f"the content of {what} changed")
             elif now.get("deleting") and not was.get("deleting"):
                 changes.append(f"{what} is being deleted")
+            elif was.get("replaced_metadata") not in (None, now.get("replaced_metadata")):
+                changes.append(f"the {name_list(operations.overwritten_metadata(op))} of {what} changed, which this change replaces or names by position")
+            elif was.get("status_items") not in (None, now.get("status_items")):
+                changes.append(f"the items in the status of {what} that this change names by position are not the ones it named")
             elif strict and was.get("metadata") != now.get("metadata"):
                 changes.append(f"the labels, annotations, owners or finalizers of {what} changed")
     return list(dict.fromkeys(changes))
@@ -830,7 +839,7 @@ def _result(proposal: dict, payload: dict, results: list[dict], verification: di
         # A typed action names the object the change is about (an HPA's workload, a Service's selector target).
         "target": (proposal.get("target") or target) if spec is not None else target,
         "targets": targets,
-        "operations": results,
+        "operations": carry.fit_texts(results)[0],
         "applied": applied or counts,
         "status": verification.get("status"),
         "verification": verification,

@@ -7,6 +7,7 @@ is scripted — and every prompt sent to it is captured so the leak test can
 check it too.
 """
 
+import copy
 import json
 import sys
 from pathlib import Path
@@ -30,7 +31,7 @@ from k8s_agent.capabilities import (  # noqa: E402
     find_workload,
     propose_change,
 )
-from k8s_agent.tools import client, read, rollout, views, write  # noqa: E402
+from k8s_agent.tools import carry, health_rules, read, rollout, views, write  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 
 def _cluster(**overrides):
@@ -351,7 +352,7 @@ async def test_check_health_reports_oom_crashloop_with_redacted_log(cluster):
     assert fx.CANARY not in json.dumps(result)
     assert report["summary"]["pods"] == 3
     assert any("returned no usage" in g for g in report["gaps"])
-    assert cluster.log_calls == [{"pod": "checkout-3", "container": "app", "previous": True}]
+    assert cluster.log_calls == [{"pod": "checkout-3", "container": "app", "previous": True, "tail_lines": read._LOG_TAIL_LINES}]
     # What a follow-up change request has to name a value against.
     [app] = report["container_resources"]["shop/checkout"]
     assert app["container"] == "app" and "limits" in app
@@ -363,14 +364,113 @@ async def test_check_health_reports_oom_crashloop_with_redacted_log(cluster):
 
 
 @pytest.mark.asyncio
-async def test_check_health_pod_rows_carry_usage_and_stop_at_the_limit(cluster, monkeypatch):
+async def test_check_health_pod_rows_carry_usage(cluster):
     cluster.objects["PodMetrics"] = [
         {"metadata": {"name": "checkout-1", "namespace": "shop"}, "containers": [{"name": "app", "usage": {"cpu": "5m", "memory": "20Mi"}}]}
     ]
-    monkeypatch.setitem(check_health._POD_ROWS_LIMIT, "deployment", 2)
     report = (await check_health.run(_ctx("check_health", "check checkout", results=_resolved("checkout"), options={"include_logs": False})))["report"]
-    assert [r["name"] for r in report["pods"]] == ["checkout-3", "checkout-1"] and report["pods_omitted"] == 1
+    assert [r["name"] for r in report["pods"]] == ["checkout-3", "checkout-1", "checkout-2"]
     assert report["pods"][1]["usage"] == {"app": {"cpu": "5m", "memory": "20Mi"}}
+
+
+def _many_crashing(cluster, count):
+    template = next(p for p in cluster.objects["Pod"] if p["metadata"]["name"] == "checkout-3")
+    for i in range(count):
+        pod = copy.deepcopy(template)
+        pod["metadata"].update(name=f"crash-{i:03d}", uid=f"uid-crash-{i}")
+        cluster.objects["Pod"].append(pod)
+        cluster.logs[f"crash-{i:03d}"] = f"boom {i}\n" * 100
+        cluster.objects.setdefault("Event", []).append(fx.event("BackOff", f"crash-{i:03d}", f"back-off {i}"))
+
+
+@pytest.mark.asyncio
+async def test_a_health_report_lists_every_finding_pod_event_and_log(cluster):
+    _many_crashing(cluster, 120)
+    cluster.page_size = 50
+    report = await _health_of_shop(cluster, include_logs=True)
+    crashing = {f["name"]: f for f in report["findings"] if f["name"].startswith("crash-")}
+    assert len(crashing) == 120 and all(f"boom {int(n[-3:])}\n" * 100 in f["previous_log_tail"] for n, f in crashing.items())
+    assert len(report["pods"]) == report["summary"]["pods"] >= 123 and len(report["findings"]) == report["summary"]["findings"]
+    assert len(report["warning_events"]) == report["summary"]["warning_events"] >= 120
+    assert report["findings_omitted"] == report["pods_omitted"] == 0 and not any("left out" in g or "not read" in g for g in report["gaps"])
+
+
+@pytest.mark.asyncio
+async def test_a_health_report_larger_than_one_result_says_what_it_leaves_out(cluster, monkeypatch):
+    _many_crashing(cluster, 120)
+    monkeypatch.setattr(carry, "MAX_PACKED_BYTES", 9_000)
+    report = await _health_of_shop(cluster, include_logs=True)
+    assert len(report["pods"]) + report["pods_omitted"] == report["summary"]["pods"] and report["pods_omitted"] > 0
+    assert any("pods are left out" in g for g in report["gaps"])
+    assert report["pods"][0]["name"].startswith("c") and all(r["ready"] == "0/1" for r in report["pods"][:10])
+
+
+@pytest.mark.parametrize("request_, limits", [
+    ("check the health of shop, top 5 problems", {"findings": 5}),
+    ("show me only the 3 most severe issues in shop", {"findings": 3}),
+    ("is the cluster healthy? Just the 10 worst", {"findings": 10}),
+    ("check namespace shop and list the top 5", {"findings": 5}),
+    ("check shop, show at most 1,000 pods", {"pods": 1000}),
+    ("what is wrong in shop? show 5 unhealthy pods and the last 10 warning events", {"pods": 5, "events": 10}),
+    ("top 5 pod problems in shop", {"findings": 5}),
+    ("the 5 worst pods in shop", {"pods": 5}),
+    ("why is checkout crashing, with the last 50 lines of its log", {"log_lines": 50}),
+    ("why is checkout crashing, include 20 log lines", {"log_lines": 20}),
+    ("check shop: top 2 issues with the last 30 lines of the logs", {"findings": 2, "log_lines": 30}),
+    # Numbers that describe the cluster, not how much to return.
+    ("check the health of the pods in namespace shop", {}),
+    ("only 2 pods are running in shop, what is wrong", {}),
+    ("the logs show 5 errors in checkout, is it healthy", {}),
+    ("I get 5 errors from checkout, why", {}),
+    ("why do 3 pods of checkout fail", {}),
+    ("there are 4 issues in shop, check it", {}),
+    ("why can it not scale up to 10 pods", {}),
+    ("checkout restarted 5 times in the last 10 minutes", {}),
+    ("the last 3 pods of checkout crashed after 100 lines", {}),
+    ("check the top 5 nodes", {}),
+    ("top 0 problems in shop", {}),
+    ("is shop healthy now? we had just 2 failures yesterday", {}),
+    ("check shop, not only 5 problems", {}),
+    ("The last 5 events were odd, check shop", {}),
+    ("Yesterday you listed only 5 problems; this time list everything in shop", {}),
+    ("check shop and show the last twenty-five events", {"events": 25}),
+    ("check shop, show only the last 2 events for each pod", {"events": 2}),
+    ("check shop, the last 5 events are enough", {"events": 5}),
+    ("check shop, we expect only 2 failures", {}),
+    # Everything is what the request does not want.
+    ("top 3 issues, no need to list everything", {"findings": 3}),
+    ("check shop, the last 20 log lines, no need for the full log", {"log_lines": 20}),
+    ("check shop, only the last 20 log lines are needed", {"log_lines": 20}),
+    ("check shop, 3 of the worst problems will do. Show 3 of the worst problems", {"findings": 3}),
+    ("check shop and show the last 5 warning and error events", {"events": 5}),
+])
+def test_a_health_request_states_how_many_it_wants(request_, limits):
+    assert check_health.stated_limits(request_) == limits
+
+
+@pytest.mark.asyncio
+async def test_a_health_report_gives_as_many_as_the_request_states(cluster):
+    _many_crashing(cluster, 20)
+    asked = "check shop: top 4 problems with the last 7 lines of the logs, show 3 pods and the last 2 events"
+    report = (await check_health.run(_ctx("check_health", asked, results=_shop())))["report"]
+    whole = await _health_of_shop(cluster)
+    assert report["limits"] == {"findings": 4, "pods": 3, "events": 2, "log_lines": 7} and whole["limits"] == {}
+    assert report["summary"] == whole["summary"] and report["gaps"] == whole["gaps"]
+    strip = lambda rows: [{k: v for k, v in r.items() if k != "previous_log_tail"} for r in rows]  # noqa: E731
+    assert strip(report["findings"]) == strip(whole["findings"][:4]) and report["findings_omitted"] == len(whole["findings"]) - 4
+    assert report["pods"] == whole["pods"][:3] and report["pods_omitted"] == len(whole["pods"]) - 3
+    assert len(report["warning_events"]) == 2 and report["settled_events"] == whole["settled_events"][:2]
+    # Logs are read for the findings shown only, of as many lines.
+    assert 0 < len(cluster.log_calls) <= 4 and {c["tail_lines"] for c in cluster.log_calls} == {7}
+
+
+@pytest.mark.asyncio
+async def test_logs_a_health_check_has_no_time_for_are_a_gap(cluster, monkeypatch):
+    _many_crashing(cluster, 30)
+    monkeypatch.setattr(check_health, "_LOGS_CHARS", 1)
+    report = await _health_of_shop(cluster, include_logs=True)
+    assert any("were not read; ask for the logs" in g for g in report["gaps"])
+    assert 0 < sum("previous_log_tail" in f for f in report["findings"]) <= check_health._LOGS_AT_ONCE
 
 
 def _prefix_namesakes(cluster):
@@ -672,7 +772,7 @@ async def test_the_memory_a_node_can_give_leaves_room_for_a_sidecar(cluster):
     ]
     cluster.objects["Deployment"][0] = fx.deployment("checkout", labels=fx.HELM_LABELS, containers=containers)
     llm = ScriptedLLM(_change(action="set_resources", container="app", resources={"limits": {"memory": {"value": "64Gi", "quote": "memory limit to 64Gi"}}}))
-    result = await propose_change.run(_ctx("propose_change", "set the memory limit to 64Gi on checkout", results=_resolved("checkout"), llm=llm))
+    result = await propose_change.run(_ctx("propose_change", "set the memory limit to 64Gi on container app of checkout", results=_resolved("checkout"), llm=llm))
     pa = result["pending_action"]
     # (30Gi - 2Gi DaemonSet) * 0.8 - 4Gi proxy request, floored to Mi
     expected = (int(28 * 2**30 * 0.8) - 4 * 2**30) // 2**20
@@ -689,7 +789,7 @@ async def test_no_room_left_beside_the_other_containers_is_a_critical_risk_not_a
     ]
     cluster.objects["Deployment"][0] = fx.deployment("checkout", labels=fx.HELM_LABELS, containers=containers)
     llm = ScriptedLLM(_change(action="set_resources", container="app", resources={"limits": {"memory": {"value": "2Gi", "quote": "memory limit to 2Gi"}}}))
-    result = await propose_change.run(_ctx("propose_change", "set the memory limit to 2Gi on checkout", results=_resolved("checkout"), llm=llm))
+    result = await propose_change.run(_ctx("propose_change", "set the memory limit to 2Gi on container app of checkout", results=_resolved("checkout"), llm=llm))
     pa = result["pending_action"]
     assert pa["resources"] == {"limits": {"memory": "2Gi"}} and pa["clamped"] == [] and pa["risk_tier"] == "critical"
     assert any(r["level"] == "critical" and "limits.memory 2Gi is more than the largest eligible node" in r["message"] for r in pa["risks"])
@@ -1131,6 +1231,13 @@ def test_plan_policy_leaves_a_listing_with_query_resources(prompt):
     assert [s.capability for s in k8s_meta._keep_plans_safe(plan, {}, prompt)] == ["query_resources"]
 
 
+@pytest.mark.parametrize("prompt", ["show the top 2 pods by restarts", "top 5 pods by age in namespace shop"])
+@pytest.mark.parametrize("planned", ["query_resources", "read_resources"])
+def test_plan_policy_ranks_by_another_column_with_query_resources(prompt, planned):
+    plan = Plan(steps=[Step(capability=planned, params={"namespace": "shop"})])
+    assert [(s.capability, s.params) for s in k8s_meta._keep_plans_safe(plan, {}, prompt)] == [("query_resources", {"namespace": "shop"})]
+
+
 @pytest.mark.parametrize("prompt", ["explain the field spec.replicas of a Deployment", "kubectl explain pod.spec.containers",
                                     "Explain the fields of a HelmRelease", "what is the schema of HelmRelease"])
 def test_plan_policy_reads_a_schema_question_with_read_resources(prompt):
@@ -1188,6 +1295,38 @@ async def test_a_health_check_of_an_unmatched_name_checks_nothing_instead_of_the
     assert report["scope"]["type"] == "unresolved" and report["findings"] == []
     assert report["scope"]["candidates"] == ["shop/checkout", "shop/checkout-gateway"]
     assert "Nothing was checked" in report["gaps"][0]
+    # Every field a report has, with nothing in it that reads as a healthy count.
+    checked = await check_health.run(_ctx("check_health", "check checkout", results=_resolved("checkout")))
+    assert set(report) == set(checked["report"]) and set(report["summary"]) == set(checked["report"]["summary"])
+    assert set(report["summary"].values()) == {None} and report["limits"] == report["container_resources"] == {}
+    assert report["pods"] == report["warning_events"] == report["settled_events"] == [] and report["pods_omitted"] == report["findings_omitted"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_health_check_in_the_wrong_namespace_says_where_the_workload_is(cluster):
+    prompt = "check the health of deployment checkout in namespace staging"
+    found = await find_workload.run(_ctx("find_workload", prompt))
+    report = (await check_health.run(_ctx("check_health", prompt, results={"find_workload": found})))["report"]
+    assert report["scope"]["type"] == "unresolved" and report["scope"]["candidates"] == ["shop/checkout"]
+    assert "Nothing was checked" in report["gaps"][0] and "Deployment checkout is in namespace shop" in report["gaps"][0]
+
+
+@pytest.mark.asyncio
+async def test_a_nodes_health_leaves_out_the_events_of_a_namesake_pod(cluster):
+    cluster.objects["Node"] = [fx.node("node-z")]
+    cluster.objects["Pod"] = [fx.pod("web-0", ns, app="web", node=node, owner_kind="StatefulSet") for ns, node in (("a", "node-z"), ("b", "node-y"))]
+    cluster.objects["Event"] = [fx.event("Unhealthy", "web-0", "Readiness probe failed", namespace=ns) for ns in ("a", "b")]
+    resolved = {"find_workload": {"resolution": {"scope": "node", "namespace": None, "name": "node-z", "kind": "Node"}}}
+    report = (await check_health.run(_ctx("check_health", "is node node-z healthy", results=resolved)))["report"]
+    assert [e["object"] for e in report["warning_events"] + report["settled_events"]] == ["Pod/a/web-0"]
+
+
+@pytest.mark.parametrize("phase, reasons", [("Succeeded", []), ("Running", ["FrequentRestarts (Error)"])])
+def test_a_pod_that_finished_its_work_has_no_restart_finding(phase, reasons):
+    state = {"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": fx.iso(9), "finishedAt": fx.iso(8)}}
+    last = {"terminated": {"exitCode": 1, "reason": "Error", "startedAt": fx.iso(20), "finishedAt": fx.iso(19)}}
+    raw = fx.pod("job-abc", phase=phase, owner_kind="Job", containers=[{"name": "app", "ready": False, "restartCount": 4, "state": state, "lastState": last}])
+    assert [f["reason"] for f in health_rules.pod_findings(views.pod_view(raw), [])] == reasons
 
 
 @pytest.mark.asyncio
@@ -1633,14 +1772,14 @@ async def test_statefulsets_that_cannot_be_listed_are_a_gap_and_not_a_failure(cl
 
 @pytest.mark.asyncio
 async def test_a_listing_of_events_that_was_cut_is_a_gap(cluster, monkeypatch):
-    real = read._list_dicts
+    real = read._list_reduced
 
-    async def cut(kind, **kwargs):
-        listed = client.Listing(await real(kind, **kwargs))
+    async def cut(kind, view, **kwargs):
+        listed = await real(kind, view, **kwargs)
         listed.incomplete = kind == "Event"
         return listed
 
-    monkeypatch.setattr(read, "_list_dicts", cut)
+    monkeypatch.setattr(read, "_list_reduced", cut)
     report = await _health_of_shop(cluster)
     assert any("more Warning events than one listing reads" in g for g in report["gaps"])
     assert not any("StatefulSet" in g for g in report["gaps"])

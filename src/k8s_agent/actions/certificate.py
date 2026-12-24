@@ -1,7 +1,9 @@
 """`certificate_approve` / `certificate_deny`: approve or deny CertificateSigningRequests through their `approval`
 subresource, as `kubectl certificate approve` / `deny` do.
 
-- Proposed only when the request itself asks to approve or deny a certificate request and names it (`accepts`).
+- Proposed only when the request itself asks to approve or deny a certificate request and names it (`accepts`). One it
+  names to be left alone ("approve x, not y") is never decided, and a request that approves one and denies another goes
+  the generic way, which writes both.
 - The proposal shows who asked (username and groups), the signer, the usages and the subject the request asks for
   (common name, organizations, alternative names), parsed from the request itself.
 - Approving a `kubernetes.io/kube-apiserver-client` request for a privileged identity is `critical`: an organization
@@ -19,7 +21,7 @@ import time
 from datetime import datetime, timezone
 
 from ..tools import client_certs, policy
-from .planned import Refuse, stated
+from .planned import NotCovered, Refuse, left_out, stated
 from .request_level import RequestAction, strings
 
 _CERT_WORDS = r"(?:csrs?|certificatesigningrequests?|certificate\s+signing\s+requests?|certificates?|certs?)"
@@ -41,6 +43,8 @@ class _Certificate(RequestAction):
     verbs = ("patch",)
     condition = ""
     word = ""
+    # The other decision, as a request asks for it.
+    other = ""
     extract_fields = '"names": ["<each certificate signing request name exactly as written>"], "reason": "<the reason as written, or null>"'
 
     def accepts(self, prompt):
@@ -52,6 +56,15 @@ class _Certificate(RequestAction):
         names = strings(p.get("names"))
         if not names or [n for n in names if not stated(prompt, n)]:
             raise Refuse(f"Which certificate signing request to {self.word} is not named in the request as it is. Nothing was proposed.")
+        # "Approve x, or deny it if it is invalid" is about x alone.
+        if policy._asks((re.compile(rf"(?i)(?P<verb>\b(?:{self.other})\b)(?!\s+(?:it|them|this|that|if|otherwise)\b)"),), prompt, reported=True):
+            raise NotCovered("one request approved and another denied")
+        kept, unclear = left_out(prompt, names, "CertificateSigningRequest")
+        if unclear:
+            raise Refuse(f"The request names {', '.join(unclear)} and also says to leave it alone, so whether to {self.word} it is not clear. Nothing was proposed.")
+        names = [n for n in names if n not in kept]
+        if not names:
+            raise NotCovered("the requests are named only to be left out")
         reason = str(p.get("reason") or "")
         if reason and reason not in prompt:
             raise Refuse("The reason is not written in the request as it is. Nothing was proposed.")
@@ -159,6 +172,7 @@ class CertificateApprove(_Certificate):
     name = "certificate_approve"
     condition = "Approved"
     word = "approve"
+    other = "deny|reject|decline"
     prompt_line = "approve CertificateSigningRequests (kubectl certificate approve) named in the request."
 
 
@@ -166,4 +180,5 @@ class CertificateDeny(_Certificate):
     name = "certificate_deny"
     condition = "Denied"
     word = "deny"
+    other = "approve|accept"
     prompt_line = "deny CertificateSigningRequests (kubectl certificate deny) named in the request."

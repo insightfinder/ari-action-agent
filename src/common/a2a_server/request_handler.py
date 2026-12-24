@@ -21,7 +21,16 @@ class AriRequestHandler(DefaultRequestHandler):
         task = await self.task_store.get(params.id, context)
         # An unknown task and one that has ended are the SDK's to refuse.
         if task is not None and task.status.state not in TERMINAL_STATES:
-            # Raises when the workflow could not be told: the caller gets an error and can cancel again, rather than a
-            # CANCELED task whose run goes on.
-            await self._ari_executor.stop_run(RequestContext(call_context=context, request=params, task_id=params.id))
+            # The lock is kept until the task is closed: a run being started is started first and then stopped, and one
+            # that was about to start no longer does, because closing the task cancels the request that would start it.
+            async with self._ari_executor.run_lock(params.id):
+                # Raises when the workflow could not be told: the caller gets an error and can cancel again, rather than
+                # a CANCELED task whose run goes on.
+                run = RequestContext(call_context=context, request=params, task_id=params.id)
+                if not await self._ari_executor.stop_run(run):
+                    # The run has finished, so what it did is done: its result goes on the task first. The SDK then refuses
+                    # to cancel an ended task, and closes one that is paused on a proposal. Whoever puts it there does not
+                    # need the lock held here.
+                    await self._ari_executor.publishing.finished(params.id)
+                return await super().on_cancel_task(params, context)
         return await super().on_cancel_task(params, context)

@@ -79,7 +79,7 @@ class Debug(PlannedAction):
         if (pod.get("status") or {}).get("phase") != "Running":
             raise Refuse(f"{what} is not running ({(pod.get('status') or {}).get('phase')}): an ephemeral container starts only in a running pod.")
         names = [c.get("name") for c in (pod.get("spec") or {}).get("containers") or []]
-        container = params.get("container")
+        container = params.get("container") or self._target_written(prompt, names)
         if container and (container not in names or not stated(prompt, container)):
             raise Refuse(f"{what} has no container {container!r} the request names (it has: {', '.join(names)}).")
         name = f"debugger-{_suffix()}"
@@ -108,14 +108,19 @@ class Debug(PlannedAction):
             "check": {"namespace": where["namespace"], "pod": where["name"], "ephemeral": name},
         }
 
+    @staticmethod
+    def _target_written(prompt: str, names: list[str]) -> str | None:
+        """The pod's container the request says to share processes with ("--target=app", "targeting container app"), which the
+        model did not read."""
+        words = r"(?:--target[=\s]\s*|\btarget(?:ing|s)?\s+(?:the\s+)?(?:container\s+)?|\bprocess(?:es|\s+namespace)\s+(?:of|with)\s+(?:the\s+)?(?:container\s+)?)"
+        found = [n for n in names if re.search(rf"(?i){words}[\"'`]?{re.escape(n)}(?![\w./-])", prompt or "")]
+        return found[0] if len(found) == 1 else None
+
     async def _node(self, ctx, target, params, image, command) -> dict:
         _node, where = await planned.named_object(ctx, target, {**params, "namespace": None}, default_kind="Node")
         if where["kind"] != "Node":
             raise Refuse(f"Node debugging is for a node, not a {where['kind']}.")
-        namespace = params.get("namespace")
-        if namespace and not stated(ctx.prompt, namespace):
-            raise Refuse(f"The request does not name the namespace {namespace!r} as written.")
-        namespace = namespace or planned.default_namespace(ctx) or "default"
+        namespace = await planned.request_namespace(ctx, params.get("namespace"), names=[where["name"]], without=[" ".join(command or [])]) or "default"
         name = f"node-debugger-{where['name']}"[:56].rstrip("-.") + f"-{_suffix()}"
         container = {"name": "debugger", "image": image, "stdin": True, "tty": True, "volumeMounts": [{"name": "host-root", "mountPath": "/host"}]}
         if command:

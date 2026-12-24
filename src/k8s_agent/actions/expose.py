@@ -43,6 +43,21 @@ def _ports_of(containers: list[dict]) -> list[dict]:
     return out
 
 
+# Port numbers a request writes: "port 80", "ports 80, 443 and 8443", "80:8080", "targeting 8080", "to container port 8080".
+# A number that counts what follows it ("and 3 replicas", ", 24 hours from now") is none.
+_COUNTS = r"(?!\s+(?!(?:and|or|to|on|for|with|in|from|as|so|of|at|under|via|by|the|is|are|should|target\w*|forward\w*|map\w*|only|please|then|using|named|called|that|which|because|when)\b)[A-Za-z])"
+_PORTS_WRITTEN = re.compile(
+    r"(?i)(?:\bports?\s*(?:[=:]|\bis\b|\bto\b|\bnumbers?\b)?\s*|\btarget(?:ing|s)?\s+|\bforward(?:ing|s|ed)?\s+to\s+|->\s*|(?<![\w.:-])(?=\d+:\d))"
+    r"(\d{1,5}(?:/(?:tcp|udp|sctp))?(?:\s*(?:,\s*and|,|and|&|:|->|to)\s*\d{1,5}(?:/(?:tcp|udp|sctp))?(?![\w.-])" + _COUNTS + r")*)(?![\w.-]*\w)"
+)
+
+
+def unread_ports(prompt: str, read) -> list[int]:
+    """The port numbers the request writes that are not among those `read`; one it speaks of ("clients of the old port 9090",
+    "it was on port 81 before") is not asked for."""
+    return sorted({int(n) for m in _PORTS_WRITTEN.finditer(planned.asked_text(prompt)) for n in re.findall(r"\d+", m.group(1))} - set(read))
+
+
 class Expose(PlannedAction):
     name = "expose"
     verbs = ("create",)
@@ -94,7 +109,7 @@ class Expose(PlannedAction):
             if not isinstance(item, dict):
                 raise Refuse("A port was not understood: each is a port with an optional target port and protocol.")
             port = extracted_int(item.get("port"))
-            if port is None or not 0 < port < 65536 or not stated(prompt, str(port)):
+            if port is None or not 0 < port < 65536 or not (stated(prompt, str(port)) or re.search(rf"(?i)(?<![\w./:-]){port}/(?:tcp|udp|sctp)(?![\w-])", prompt)):
                 raise Refuse(f"The request does not state the port {item.get('port')} as written.")
             if policy.labelled(prompt, _TARGET_PORT_WORDS, port) and not policy.labelled(prompt, _PORT_WORDS, port):
                 raise Refuse(f"The request gives {port} as the target port, not the Service's port.")
@@ -113,6 +128,10 @@ class Expose(PlannedAction):
         unread = [p for p in ("UDP", "SCTP") if stated_word(prompt, p) and p not in [e["protocol"] for e in ports]]
         if unread and ports:
             raise Refuse(f"The request writes the protocol {', '.join(unread)}, which none of the ports read from it has. State each port with its protocol (53/UDP).")
+        lost = unread_ports(prompt, [e["port"] for e in ports] + [e.get("targetPort") for e in ports])
+        if lost:
+            # A target port or a second port the model did not read: the generic path writes all of them.
+            raise planned.NotCovered(f"port {', '.join(map(str, lost))}, which was not read")
         if not ports and kind == "Service":
             ports = [{k: v for k, v in p.items() if k in ("name", "port", "targetPort", "protocol")} for p in (obj.get("spec") or {}).get("ports") or []]
         if not ports:
@@ -156,7 +175,7 @@ class Expose(PlannedAction):
             "operations": [{"verb": "create", "apiVersion": "v1", "kind": "Service", "namespace": namespace, "name": service, "body": body}],
             "action_name": f"expose {what} as {service_type} Service {service} ({shown_ports})",
             "before": {"service": None},
-            "after": {"service": service, "type": service_type, "selector": selector, "ports": ports, "pods": sorted(meta(p).get("name") for p in pods)[:50]},
+            "after": {"service": service, "type": service_type, "selector": selector, "ports": ports, "pods": sorted(meta(p).get("name") for p in pods)},
             "risks": risks,
             "risk_tier": "low",
             "target": {"kind": kind, "namespace": namespace, "name": name},

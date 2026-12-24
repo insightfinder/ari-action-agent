@@ -34,7 +34,7 @@ _KEPT_ANNOTATION_PREFIXES = (
     "autoscaling.keda.sh/paused",
     "deployment.kubernetes.io/revision",
 )
-_MESSAGE_CHARS = 600
+_MESSAGE_CHARS = 4096
 
 
 def _meta(raw: dict) -> dict:
@@ -202,6 +202,8 @@ def _tolerations(spec: dict) -> list[dict]:
 
 # Set by `kubectl rollout restart` (and this agent's rollout_restart) on the pod template: changing it rolls the pods.
 RESTARTED_AT = "kubectl.kubernetes.io/restartedAt"
+# On a pod (template): the container kubectl takes when none is named.
+DEFAULT_CONTAINER = "kubectl.kubernetes.io/default-container"
 
 
 def pod_template_view(template: dict) -> dict:
@@ -216,6 +218,8 @@ def pod_template_view(template: dict) -> dict:
         "containers": [_container(c) for c in spec.get("containers") or []],
         # They run for as long as the pod does, so a new pod takes their requests as well.
         "sidecars": [_container(c) for c in spec.get("initContainers") or [] if c.get("restartPolicy") == "Always"],
+        "init_container_names": [c.get("name") for c in spec.get("initContainers") or []],
+        "default_container": (meta.get("annotations") or {}).get(DEFAULT_CONTAINER),
         "pvc_claims": [
             (v.get("persistentVolumeClaim") or {}).get("claimName")
             for v in spec.get("volumes") or []
@@ -331,6 +335,10 @@ def pod_view(raw: dict) -> dict:
         "requests": [_resources(c)["requests"] for c in [*(spec.get("containers") or []), *sidecars]],
         "limits": {c.get("name"): _resources(c)["limits"] for c in [*(spec.get("containers") or []), *init]},
         "resources": {c.get("name"): _resources(c) for c in spec.get("containers") or []},
+        # The pod's QoS class is computed over these too.
+        "init_resources": {c.get("name"): _resources(c) for c in init},
+        "sidecars": [c.get("name") for c in sidecars],
+        "default_container": (meta.get("annotations") or {}).get(DEFAULT_CONTAINER),
         # In-place resize (pods/resize): per container, what a cpu/memory resize does to it ("NotRequired" is
         # Kubernetes' default when the field is unset), and the resources the kubelet actually applied.
         "resize_policy": {c.get("name"): _resize_policy(c) for c in spec.get("containers") or []},
@@ -427,6 +435,8 @@ def scaledobject_view(raw: dict) -> dict:
         "kind": "ScaledObject",
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
+        "created_at": _created(raw),
+        "uid": meta.get("uid"),
         "generation": meta.get("generation"),
         # KEDA defaults a missing kind to Deployment (apps/v1) — seen on stg.
         "target": {"kind": target.get("kind") or "Deployment", "name": target.get("name")},
@@ -447,6 +457,8 @@ def hpa_view(raw: dict) -> dict:
         "kind": "HorizontalPodAutoscaler",
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
+        "created_at": _created(raw),
+        "uid": meta.get("uid"),
         "generation": meta.get("generation"),
         "target": {"kind": target.get("kind"), "name": target.get("name")},
         "min": spec.get("minReplicas", 1),
@@ -483,6 +495,7 @@ def pdb_view(raw: dict) -> dict:
     return {
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
+        "created_at": _created(raw),
         "selector": dict((spec.get("selector") or {}).get("matchLabels") or {}),
         # The whole LabelSelector: None selects no pod, an empty one selects every pod of the namespace.
         "label_selector": spec.get("selector") if isinstance(spec.get("selector"), dict) else None,
@@ -689,6 +702,7 @@ def endpointslice_view(raw: dict) -> dict:
         "kind": "EndpointSlice",
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
+        "created_at": _created(raw),
         "service": (meta.get("labels") or {}).get("kubernetes.io/service-name"),
         "ready": len(ready),
         "not_ready": len(endpoints) - len(ready),
@@ -759,6 +773,7 @@ def networkpolicy_view(raw: dict) -> dict:
         "kind": "NetworkPolicy",
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
+        "created_at": _created(raw),
         "pod_selector": label_selector(spec.get("podSelector") or {}) or "all pods",
         "policy_types": list(spec.get("policyTypes") or []),
         "ingress": rules(spec.get("ingress"), "from"),
@@ -874,6 +889,7 @@ def storageclass_view(raw: dict) -> dict:
     return {
         "kind": "StorageClass",
         "name": meta.get("name"),
+        "created_at": _created(raw),
         "provisioner": raw.get("provisioner"),
         "reclaim_policy": raw.get("reclaimPolicy", "Delete"),
         "volume_binding_mode": raw.get("volumeBindingMode", "Immediate"),
@@ -900,6 +916,7 @@ def resourcequota_view(raw: dict) -> dict:
         "kind": "ResourceQuota",
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
+        "created_at": _created(raw),
         "hard": {k: str(v) for k, v in (status.get("hard") or (raw.get("spec") or {}).get("hard") or {}).items()},
         "used": {k: str(v) for k, v in (status.get("used") or {}).items()},
     }
@@ -911,6 +928,7 @@ def limitrange_view(raw: dict) -> dict:
         "kind": "LimitRange",
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
+        "created_at": _created(raw),
         "limits": [
             {
                 "type": item.get("type"),
@@ -953,6 +971,7 @@ def crd_view(raw: dict) -> dict:
     return {
         "kind": "CustomResourceDefinition",
         "name": _meta(raw).get("name"),
+        "created_at": _created(raw),
         "group": spec.get("group"),
         "resource_kind": names.get("kind"),
         "plural": names.get("plural"),

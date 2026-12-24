@@ -28,6 +28,7 @@ from ..stepkit import cluster_message, finish, options, refusal
 from ..tools import operations, persistence, policy, rollout, sealing
 from ..tools.client import clean_value
 from ..tools.redact import bounded
+from ..tools.request_places import Places, place_words, read_places
 from . import kube_operations
 from .base import ActionSpec
 
@@ -99,7 +100,202 @@ def written_beside(prompt: str | None, key: str, value, noun: str = "") -> bool:
     if value is None or not str(value).strip():
         return False
     v = re.escape(str(value).strip())
-    return re.search(rf"(?i)(?<![\w./-]){k}\s*,?\s+(?:and\s+)?(?:with\s+)?(?:the\s+|a\s+|its\s+)?value\s+(?:of\s+|to\s+|is\s+)?(?-i:{v})(?![\w/@%-]|\.\w)", text) is not None
+    return re.search(rf"(?i)(?<![\w./-]){k}[\"'`]?\s*,?\s+(?:and\s+)?(?:with\s+)?(?:the\s+|a\s+|its\s+)?value\s+(?:of\s+|to\s+|is\s+)?"
+                     rf"(?:(?-i:{v})(?![\w/@%-]|\.\w)|(?P<quote>[\"'`])(?-i:{v})(?P=quote))", text) is not None
+
+
+# ---------------------------------------------------------------- the namespace a request is about
+
+
+_EVERY_NAMESPACE = re.compile(
+    r"(?i:\b(?:all|every|each|any)\s+(?:of\s+)?(?:(?:the|our|my|other)\s+)?namespaces?\b|\bcluster[\s-]?wide\b"
+    r"|\b(?:across|throughout|over)\s+(?:the|our|this)\s+cluster\b|\b(?:whole|entire)\s+cluster\b|(?<!\S)--all-namespaces\b)|(?<!\S)-A(?!\S|\s+\d)"
+    r"|(?:所有|每个|全部)(?:的)?命名空间|整个集群"
+)
+# Words that stand where a namespace's name would and are none.
+_NO_NAME = frozenset("current target same new right correct specified given relevant own".split())
+
+
+def _said(prompt: str | None, without=()) -> str:
+    """The request less the command it gives (what follows " -- ", and the texts of `without`), whose own flags name no
+    namespace of the request; a quoted word is that word."""
+    text = re.split(r"\s--\s", prompt or "", maxsplit=1)[0]
+    for given in without:
+        if given:
+            text = re.sub(rf"(?<!\S){re.escape(given)}(?![\w-])", " ", text)
+    return re.sub(r"([\"'`])([\w.-]+)\1", r"\2", text)
+
+
+def every_namespace(prompt: str | None, without=()) -> bool:
+    """Whether the request is about more than one namespace without naming them: "in every namespace", "cluster-wide",
+    "--all-namespaces"."""
+    return _EVERY_NAMESPACE.search(_said(prompt, without)) is not None
+
+
+async def said_namespaces(ctx: StepContext, given: str = "", names=(), others=(), without=()) -> Places:
+    """What the request says of the namespace of the objects `names` (`tools/request_places.py`). The cluster's namespaces are
+    listed only for a place that is neither `given` nor the default; without the list, no other place counts. The parameters
+    are `request_namespace`'s."""
+    text = _said(ctx.prompt, without)
+    known = {n for n in (given, default_namespace(ctx)) if n}
+    if place_words(text, names, moves=True) - known - set(others) - _NO_NAME:
+        try:
+            known |= set(await ctx.tool("namespace_names")() or [])
+        except Exception:  # noqa: BLE001 — without the list, a place is not known to be a namespace
+            pass
+    return read_places(text, names, known, moves=True).without({*others, *_NO_NAME})
+
+
+async def request_namespace(ctx: StepContext, given, resolved: str | None = None, names=(), others=(), without=(), said: Places | None = None) -> str | None:
+    """The namespace of a change planned from the request: the one the request attaches to its object, else the one the
+    model read (`given`, as written), else the `resolved` object's, else the default. A change is never made in a namespace that
+    was only guessed: with several attached, one the model read differently, or one mentioned that may or may not be meant,
+    it is a `Refuse`. `names`: the objects, or their kind where all of it is meant; `others`: namespaces the model read as
+    something else's (a Secret copied from); `without`: the command the request gives; `said`: what `said_namespaces` answered."""
+    given = str(given or "").strip()
+    if given and not stated(ctx.prompt or "", given):
+        raise Refuse(f"Namespace {given} is not written in the request.")
+    places = said if said is not None else await said_namespaces(ctx, given, names, others, without)
+    default = default_namespace(ctx) or resolved
+    if len(places.attached) > 1:
+        raise Refuse(f"The request names more than one namespace ({', '.join(sorted(places.attached))}) and which of them this change is for is not clear.")
+    if places.attached:
+        named = next(iter(places.attached))
+        if given and given != named:
+            raise Refuse(f"The request names namespace {named}, not {given}, for this change.")
+        return named
+    if places.unclear - {default}:
+        # The model's reading counts when the default says the same, or when there is neither a default nor another namespace.
+        if given and (given == default or (not default and places.unclear == {given})):
+            return given
+        raise Refuse(f"The request speaks of {', '.join(sorted(places.unclear))}, and whether this change is for that namespace is not clear. "
+                     "Nothing was proposed. Say it beside the object, as \"in namespace <name>\".")
+    if given and given not in places.aside:
+        return given
+    # What is unclear is the default itself, or nothing.
+    return resolved or default_namespace(ctx)
+
+
+# ---------------------------------------------------------------- names a request leaves out
+
+_DECIDES = r"(?:delete|remove|destroy|purge|drop|wipe|touch|change|modify|approve|deny|reject|include)"
+_DECIDING = r"(?:deleting|removing|destroying|purging|dropping|touching|changing|modifying|approving|denying|rejecting|including)"
+# What the words that leave out are: each is an instruction only where _is_instruction says so.
+_LEAVES_OUT = re.compile(
+    rf"(?i)(?<![\w-])(?:(?P<never>(?:do\s+not|don['’]?t|never|(?:must|should|shall)\s+not|mustn['’]?t|shouldn['’]?t)\s+(?:(?:want\s+(?:you\s+)?to|under\s+any\s+circumstances|you\s+dare(?:\s+to)?|ever|also|just)\s+)?{_DECIDES})"
+    rf"|(?P<without>without\s+{_DECIDING}|keeping|leaving|skipping|sparing)"
+    r"|(?P<except>except(?:ing)?|excluding|exclude|(?:with\s+the\s+)?exception\s+of|other\s+than|apart\s+from|aside\s+from|besides)"
+    r"|(?P<keep>keep|leave|skip|spare|retain|preserve)|(?P<not>not|never)|(?P<but>but))(?![\w-])"
+    r"|(?P<chinese>除了|保留|不要(?:删除|删|动)|别(?:删除|删|动))"
+)
+# Where an instruction starts: a sentence, a clause, or after a word that joins one or asks for it.
+_INSTRUCTS = re.compile(r"(?i)(?:^|[.;:,!?()\n–—]|\s-|(?<![\w-])(?:and|but|please|then|also|so|however|must|should|shall|always|just|otherwise|"
+                        r"(?:other\s+than|apart\s+from|aside\s+from|besides|beyond|except(?:\s+for)?)\s+(?:that|this|those|these|it|them)))\s*$")
+_WANTS = re.compile(r"(?i)(?<![\w-])(?:want|need|have|sure|like|remember|careful)\s+(?:you\s+)?to\s*$|\brather\s*$")
+_NEGATED = re.compile(r"(?i)(?:\bnot|n['’]t|\bdont|\bnever|\bno)\s+(?:\w+\s+){0,4}$")
+# "Nobody should keep x", "no reason x should stay": said of nobody, up to a word that starts an instruction of its own.
+_OF_NOBODY = re.compile(
+    r"(?i)(?:\b(?:nobody|no\s?one|none|nothing|neither|no)|(?:\bnot|n['’]t)\s+(?:think|believe|see\s+why|know\s+why))(?![\w-])(?:(?!\b(?:and|but|so|please|then|just)\b)[^.;,:\n])*$"
+)
+# "Nothing but x", "do not delete anything other than x": x is what is meant.
+_NOTHING_ELSE = re.compile(rf"(?i)\b(?:nothing|none)\b|(?:\bnot|n['’]t|\bdont|\bnever)\s+(?:want\s+(?:you\s+)?to\s+)?{_DECIDES}\b")
+_ASKS_DECISION = re.compile(rf"(?i)(?<![\w-])(?:{_DECIDES}|clean\s+up|clear|get\s+rid)(?![\w-])")
+# "The job deleted everything except x" tells what happened.
+_TOLD = re.compile(r"(?i)\b(?:deleted|removed|cleaned(?:\s+up)?|purged|dropped|wiped|approved|denied|rejected)\s+(?:all|every\w*|the|most|any\w*|some|its|our|my)\b")
+_NO_JOINER = re.compile(r"(?i)(?:(?<![\w-])(?:is|are|was|were|be|been|am|do|does|did|can|could|will|would|may|might|has|have|had|if|why|whether)|\w['’]s)\s*$")
+
+
+def _is_instruction(m: re.Match, before: str, after: str) -> bool:
+    """Whether the words found (`m` of `_LEAVES_OUT`) tell the agent to leave alone what follows them. `before`: the text
+    before them; `after`: the text behind the names that follow them."""
+    sentence = re.split(r"[.;!?](?=\s)|\n", before)[-1]
+    clause = re.split(r"[,:](?=\s)", sentence)[-1]
+    if m.group("never") or m.group("keep"):
+        if m.group("never") and re.search(r"(?i)\bwant\b|^(?:must|should|shall)", m.group(0)):
+            return True
+        if m.group("keep") and (_OF_NOBODY.search(clause) or re.match(r"(?i)\s+(?:out\s+of|from|away)\b", after)):
+            return False
+        return bool(_INSTRUCTS.search(before) or (_WANTS.search(clause) and not _NEGATED.search(clause)))
+    if m.group("chinese"):
+        return not re.search(r"(?:不要|不用|不必|无需|不需要|没必要)\s*$", clause)
+    if m.group("without"):
+        return _ASKS_DECISION.search(sentence) is not None
+    if m.group("not"):
+        return not _NO_JOINER.search(clause)
+    if m.group("but"):
+        whole = re.search(r"(?i)\b(?:all|every\w*|each|any\w*)\b[^.;,:\n]*$", clause)
+        # "Every pod is fine but configmap x is stale": another statement begins.
+        told = _TOLD.search(sentence) and not _ASKS_DECISION.search(sentence)
+        return bool(whole) and not told and not _NOTHING_ELSE.search(clause) and not re.match(
+            r"(?i)(?:\s+(?:in|from)\s+(?:the\s+)?[\w-]+(?:\s+namespace)?)?\s+(?:is|are|was|were|still|has|have|exists?|needs?|should|must|can|failed)\b", after)
+    if _NOTHING_ELSE.search(clause) or (not sentence.strip() and re.match(r"(?i)[^.;\n]{0,40}\b(?:nothing|no\s+other)\b", after)):
+        return False
+    return not (_TOLD.search(sentence) and not _ASKS_DECISION.search(sentence))
+
+
+def left_out(prompt: str | None, names: list[str], kind: str, elsewhere=()) -> tuple[list[str], list[str]]:
+    """`(left, unclear)` of `names`: those the request tells the agent to leave alone ("all except x", "x but not y",
+    "keep y", "do not delete y", "y must stay"), and those it names outside such words too, so that what it wants is
+    not clear. What somebody else did or did not do ("the job did not delete x") and a double negative ("no need to
+    keep x", "nothing but x") leave nothing out. `elsewhere`: other namespaces, whose object of that name is another
+    one ("x must stay in team-a")."""
+    text = prompt or ""
+    if not names:
+        return [], []
+    word = operations.kind_name(kind).lower()
+    letters = r"[\s-]?".join(re.escape(c) for c in (re.sub(r"(?:ies|y|e?s)$", "", word) if len(word) > 3 else word))
+    any_name = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    end = r"(?![\w/-]|\.\w)"
+    # Between the words that leave out and the name stand only articles, the kind and other names.
+    item = re.compile(rf"[\s,:(]*[\"'`]?(?:(?P<name>{any_name})|(?i:the|an?|ones?|only|for|to|any|called|named|objects?|requests?|and|or|nor|{letters}(?:y|ies|e?s)?)){end}[\"'`]?")
+    place = re.compile(rf"(?i)\s+(?:in|from)\s+(?:the\s+)?(?:namespace\s+)?(?:{'|'.join(map(re.escape, sorted(elsewhere)))}){end}") if elsewhere else None
+    excluded: dict[str, set[int]] = {}
+    for m in _LEAVES_OUT.finditer(text):
+        at, found = m.end(), []
+        while i := item.match(text, at):
+            if i.group("name"):
+                found.append((i.group("name"), i.start("name")))
+            at = i.end()
+            if i.group("name") and not re.match(r"\s*(?:,|and\b|or\b|nor\b|&)", text[at : at + 40]):
+                break
+        if not found or (place and place.match(text, at)):
+            continue
+        if _is_instruction(m, text[max(0, m.start() - 300) : m.start()], text[at : at + 120]):
+            for name, start in found:
+                excluded.setdefault(name, set()).add(start)
+    stays = re.compile(
+        rf"(?<![\w./-])(?P<name>{any_name}){end}[\"'`]?\s+(?i:(?:should|must|has\s+to|needs\s+to|is\s+to)\s+(?:stay|remain|be\s+(?:kept|left|spared)|"
+        rf"not\s+be\s+(?:deleted|removed|touched|changed|approved|denied|rejected))|stays|(?:is|are)\s+(?:excluded|excepted))\b")
+    for m in stays.finditer(text):
+        if not (place and place.match(text, m.end())) and not _OF_NOBODY.search(text[max(0, m.start() - 300) : m.start()]):
+            excluded.setdefault(m.group("name"), set()).add(m.start("name"))
+    left = [n for n in names if n in excluded]
+    said = {n: sum(1 for m in re.finditer(rf"(?<![\w.-])(?<!\w/){re.escape(n)}{end}", text)) for n in left}
+    return left, [n for n in left if said[n] > len(excluded[n])]
+
+
+# ---------------------------------------------------------------- what a request says besides what it asks for
+
+_ASIDE = re.compile(
+    r"(?i)(?:\b(?:in\s+order\s+)?to\s+(?:check|test|see|look|find|debug|inspect|verify|measure|reach|curl|ping|call|connect|talk|troubleshoot|investigate|watch|monitor|reproduce|"
+    r"validate|query|access|probe|diagnose|compare|read|try|figure|understand|confirm|examine|explore|benchmark|resolve|help|make\s+sure|avoid|prevent)\b"
+    r"|\bso\s+(?:that\s+)?(?:i|we|you|they|it|its|he|she|the|our|my|your|all|each|any|clients?|users?|people|nothing)\b"
+    r"|\b(?:because|since|instead\s+of|rather\s+than|in\s+case)\b)"
+    r"(?:(?!,\s|\s(?:with|and\s+(?:set|give|add|mount|use|limit|label|annotate))\b)(?:[^.;\n]|\.(?=\S)))*"
+)
+_PAST = re.compile(
+    r"(?i)\b(?:was|were|had|did|didn['’]t|used\s+to|previously|formerly|yesterday|ago|already|last\s+(?:time|night|week|month)|expired|crashed|failed|died)\b"
+    r"|\b(?:the|our|my|that|this)\s+(?!quota|pod|container|deployment|cronjob|job|service|object)\w+\s+(?:has|have|runs?|uses?)\s"
+)
+_ASKS_CHANGE = re.compile(r"(?i)(?<![\w-])(?:create|run|start|launch|spin|expose|make|add|set|give|issue|generate|mint|deploy|label|annotate|use|limit|mount)(?![\w-])")
+
+
+def asked_text(prompt: str | None) -> str:
+    """The request less what it says besides what it asks for: why ("to check the memory usage", "so that ...",
+    "because ..."), and what was or is so already ("the old one expired 2 days ago")."""
+    text = _ASIDE.sub(" ", prompt or "")
+    parts = re.split(r"((?:[.;!?](?=\s|$)|,(?=\s)|[\n()])\s*)", text)
+    return "".join(" " if i % 2 == 0 and _PAST.search(part) and not _ASKS_CHANGE.search(part) else part for i, part in enumerate(parts))
 
 
 # Words that may stand between a change verb and what it changes ("add the team=a label", "set the owner annotation"): up
@@ -197,13 +393,13 @@ _SHORT_NAMES = {"Deployment": ("deploy",), "StatefulSet": ("sts",), "DaemonSet":
                 "ServiceAccount": ("sa",), "CronJob": ("cj",), "HorizontalPodAutoscaler": ("hpa",), "Ingress": ("ing",)}
 
 
-def writes_kind(text: str | None, kind: str | None, plural_only: bool = False) -> bool:
-    """Whether `text` writes the kind `kind`, as it is or as its plural (`plural_only`: as its plural), in any case, as
+def _written_kinds(text: str | None, kind: str | None, plural_only: bool = False) -> set[str]:
+    """How `text` writes the kind `kind`, as it is or as its plural (`plural_only`: as its plural), in any case, as
     one word or as several: "config map", "config-map" and "ConfigMaps" all write ConfigMap, whichever of them the model
     copied out."""
     word = operations.kind_name(kind or "")
     if not word:
-        return False
+        return set()
     if len(word) > 3 and re.search(r"(?i)[^s]s$", word):
         # A kind given as its plural ("pods", "networkpolicies") is that kind; "sts" and "ns" are short names.
         word = re.sub(r"(?i)ie$", "y", word[:-1])
@@ -211,7 +407,17 @@ def writes_kind(text: str | None, kind: str | None, plural_only: bool = False) -
     letters = r"[\s-]?".join(re.escape(c) for c in stem)
     # "cluster role x" names a ClusterRole, not a Role.
     not_after = r"(?<!cluster[\s-])" if re.match(r"(?i)role|issuer", word) else ""
-    return re.search(rf"(?i)(?<![\w.-]){not_after}{letters}{plural}(?![\w-])", text or "") is not None
+    return {m.group(0) for m in re.finditer(rf"(?i)(?<![\w.-]){not_after}{letters}{plural}(?![\w-])", text or "")}
+
+
+def writes_kind(text: str | None, kind: str | None, plural_only: bool = False) -> bool:
+    """Whether `text` writes the kind `kind`, as `_written_kinds` finds it."""
+    return bool(_written_kinds(text, kind, plural_only))
+
+
+def kind_phrases(text: str | None, kind: str | None) -> set[str]:
+    """The words by which `text` writes the kind, in lower case."""
+    return {w.lower() for w in _written_kinds(text, kind)}
 
 
 def kind_words(kind: str | None) -> tuple[str, ...]:
@@ -237,7 +443,21 @@ async def named_object(ctx: StepContext, target: dict, params: dict, default_kin
         kind = default_kind
         resolved = resolved and target.get("kind") == kind
     name = params.get("name") or (target.get("name") if resolved else None)
-    namespace = params.get("namespace") or target.get("namespace") or default_namespace(ctx)
+    if resolved and name == target.get("name") and params.get("namespace") in (None, "", target.get("namespace")):
+        namespace = target.get("namespace") or default_namespace(ctx)
+    else:
+        if every_namespace(prompt):
+            raise NotCovered("an object in every namespace")
+        asked = params.get("namespace")
+        of = [name] if isinstance(name, str) and name else ()
+        if asked and asked == target.get("namespace") and not stated(prompt, asked):
+            # The model repeated the resolved workload's namespace, which the request does not write.
+            said = await said_namespaces(ctx, asked, of)
+            if said.attached and asked not in said.attached:
+                raise Refuse(f"The request names namespace {', '.join(sorted(said.attached))}, not {asked}, for this change.")
+            namespace = await request_namespace(ctx, None, asked, said=said) if said.unclear else asked
+        else:
+            namespace = await request_namespace(ctx, asked, target.get("namespace"), names=of)
     if not isinstance(kind, str) or not kind.strip():
         raise Refuse("The request does not say what kind of object to change.")
     if not isinstance(name, str) or not name.strip():

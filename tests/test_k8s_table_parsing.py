@@ -230,15 +230,16 @@ def test_a_columns_name_does_not_decide_how_it_compares():
     assert quantity["column_types"] == ["string", "memory"]
 
 
-def test_rows_are_cut_to_the_character_budget_but_never_to_none():
-    rows = [{"name": f"r{i}", "v": "x" * 100} for i in range(50)]
-    cut = table.apply("X", rows, ["name", "v"], [], [], None, 200, types={"name": "string", "v": "cluster_text"}, max_chars=1000)
-    assert 1 < cut["returned"] < 50 and cut["matched"] == 50 and cut["truncated"] is True
-    assert len(json.dumps(cut["rows"])) <= 1000 + 120
-    one = table.apply("X", rows, ["name", "v"], [], [], None, 200, types={"name": "string", "v": "cluster_text"}, max_chars=10)
-    assert one["returned"] == 1 and one["truncated"] is True
-    free = table.apply("X", rows, ["name", "v"], [], [], None, 200, types={"name": "string", "v": "cluster_text"})
-    assert free["returned"] == 50 and free["truncated"] is False
+def test_rows_are_all_returned_and_only_what_a_result_cannot_carry_is_cut(monkeypatch):
+    rows = [{"name": f"r{i}", "v": f"{i * 7919 % 100_003:0100d}"} for i in range(500)]
+    types = {"name": "string", "v": "cluster_text"}
+    free = table.apply("X", rows, ["name", "v"], [], [], None, types=types)
+    assert free["returned"] == 500 and free["truncated"] is False and table.carried(free["rows"]) == 500
+    assert table.apply("X", rows, ["name", "v"], [], [], None, 3, types=types)["returned"] == 3
+    monkeypatch.setattr(table, "MAX_PACKED_BYTES", 2_000)
+    assert 1 < table.carried(free["rows"]) < 500
+    monkeypatch.setattr(table, "MAX_PACKED_BYTES", 10)
+    assert table.carried(free["rows"]) == 1 and table.carried([]) == 0
 
 
 def test_the_identity_columns_are_the_ones_given():
@@ -261,7 +262,7 @@ def test_age_is_a_declared_type():
 # ---------------------------------------------------------------- a node's own text in listings
 
 
-LONG = "v1.36.3-" + "x" * 3000
+LONG = "v1.36.3-" + "x" * 9000
 
 
 @pytest.mark.parametrize(
@@ -287,9 +288,9 @@ def test_a_nodes_kubelet_version_is_shown_only_when_it_is_a_version(reported, sh
 
 def test_a_nodes_other_text_is_bounded_in_listings():
     raw = {
-        "metadata": {"name": "n1", "labels": {"topology.kubernetes.io/zone": "z" * 3000, "node.kubernetes.io/instance-type": "i" * 3000, "eks.amazonaws.com/nodegroup": "g" * 3000}},
-        "status": {"nodeInfo": {"osImage": "o" * 3000, "containerRuntimeVersion": "c" * 3000, "architecture": "a" * 3000, "kubeletVersion": "v1.36.3"}},
+        "metadata": {"name": "n1", "labels": {"topology.kubernetes.io/zone": "z" * 9000, "node.kubernetes.io/instance-type": "i" * 9000, "eks.amazonaws.com/nodegroup": "g" * 9000}},
+        "status": {"nodeInfo": {"osImage": "o" * 9000, "containerRuntimeVersion": "c" * 9000, "architecture": "a" * 9000, "kubeletVersion": "v1.36.3"}},
     }
     view = views.node_full_view(raw)
     for key in ("os_image", "container_runtime", "architecture", "zone", "instance_type", "node_group"):
-        assert len(view[key]) <= 600, key
+        assert len(view[key]) <= views._MESSAGE_CHARS, key

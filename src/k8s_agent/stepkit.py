@@ -31,6 +31,12 @@ def cluster_message(text) -> str | None:
     return untrusted_block(str(text), message=True) if text else None
 
 
+def name_list(names, most: int = 20, separator: str = ", ") -> str:
+    """Names for a sentence: the first `most`, and how many more there are."""
+    names = [str(n) for n in names]
+    return separator.join(names[:most]) + (f" and {len(names) - most} more" if len(names) > most else "")
+
+
 def untrusted_block(text: str, message: bool = False) -> str:
     """`text` from inside the cluster (a container log, or with `message` a message the cluster wrote), fenced so
     every model that reads it — this kind's response step, and the coordinator the result is passed to — can tell
@@ -158,9 +164,14 @@ PROMPT_DISPLAY_CHARS = 20_000
 # The step results as a whole, in that prompt. Past it, long texts and long lists anywhere in them are cut, each with a
 # marker that says so, in rounds, until they fit.
 PROMPT_TOTAL_CHARS = 60_000
-_PROMPT_ROUNDS = ((40, 2_000), (15, 600), (6, 200), (3, 80))
+_PROMPT_ROUNDS = ((100, 20_000), (40, 2_000), (15, 600), (6, 200), (3, 80))
+# Texts whose end matters: cut from the start, inside their fence.
+_PROMPT_LOGS = frozenset({"log", "previous_log_tail", "stdout", "stderr"})
 _PROMPT_PARTS = ("body", "executes", "stdin", "payload")
-_PROMPT_NOTE = "This copy is cut to fit the summary being written; the approver is shown it whole in the pending_action artifact."
+_PROMPT_NOTE = (
+    "This copy is cut to fit the summary being written: nothing is missing from the result. The caller gets it whole in the "
+    "artifact, and of a proposal the approver is shown it whole."
+)
 
 
 def _bounded_part(value):
@@ -170,11 +181,14 @@ def _bounded_part(value):
     return {"bounded_for_this_summary": True, "size": len(text), "start": text[: PROMPT_PART_CHARS // 4], "note": _PROMPT_NOTE}
 
 
-def _cut(value, items: int, chars: int):
+def _cut(value, items: int, chars: int, key=None):
     if isinstance(value, str):
+        if key in _PROMPT_LOGS and len(value) > chars:
+            head, newline, body = value.partition("\n") if value.startswith("<<<") else ("", "", value)
+            return f"{head}{newline}[bounded_for_this_summary: the caller has the {len(body) - chars} characters before this]\n{body[-chars:]}"
         return value if len(value) <= chars else f"{value[:chars]}... [bounded_for_this_summary: {len(value) - chars} more characters]"
     if isinstance(value, dict):
-        return {key: _cut(item, items, chars) for key, item in value.items()}
+        return {k: _cut(item, items, chars, k) for k, item in value.items()}
     if isinstance(value, list):
         kept = [_cut(item, items, chars) for item in value[:items]]
         return kept if len(value) <= items else [*kept, {"bounded_for_this_summary": True, "more_items": len(value) - items, "note": _PROMPT_NOTE}]

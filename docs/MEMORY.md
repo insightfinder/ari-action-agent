@@ -8745,7 +8745,6 @@ they passed. The fixtures match deploy/k8s-agent-e2e again.
 - Not deployed to stg. Read from eks-fluxcd origin/main: image automation there follows the newest `-staging` tag, so a merge
   to staging is expected to roll the new images out by itself, while stg's ari-k8s is pinned to oncallari 0.3.23. This version
   needs 0.3.26 and its new values (sealing key Secret, an RBAC choice).
-||||||| 6c9dcda
 
 ## 2026-12-17 - Pull request titles start with the target branch
 
@@ -8764,3 +8763,200 @@ they passed. The fixtures match deploy/k8s-agent-e2e again.
   planner title, branch name). tests/test_propose_pr.py and tests/test_capabilities.py pass (75). Full suite on
   Windows: 874 passed; the remaining failures and collection errors are the known Windows-only gaps (fcntl,
   opentelemetry.sdk), not run here.
+
+## 2026-12-22 - Usage on pod listings, and a default order for pods and containers (II-26469)
+
+Asked for by the mcp-service side, which picks the columns a user sees and needs the facts from here.
+
+- `tools/table.py`: a `Pod` table has the six usage columns of the `Container` table. The amounts are the sum over the
+  pod's containers; each percentage is the highest of its containers, because a container is killed at its own memory
+  limit and a sum hides one that is nearly full beside an idle sidecar. Unknown is null, and finished pods keep their row.
+- `Pod` and `Container` tables are sorted by restarts, then memory and CPU % of limit, then memory and CPU % of request,
+  descending, when the request states no order. It is applied before any cut and echoed in `query.sort`; a stated order replaces it.
+- Tables return every matching row; the cap of 200 (and of 60,000 characters for kinds read through discovery) is gone.
+  `query.limit` is null unless the request states one. Catalog kinds are read and reduced page by page
+  (`Kube.list_page`), so one table covers up to 20,000 objects (`read.MAX_LISTED`, was 5,000), a bound for the
+  worker's memory. Past it, or when a table is too large for one result (`table.carried`), the result says so.
+- `common/orchestration/payload_codec.py` (every agent kind): a payload over 256 KB is masked, then compressed with xz.
+  Temporal refuses payloads over 2 MB and a run's last payload holds the table twice: 5,000 pods did not fit before. Such
+  a payload is not readable in Temporal's UI. The API and the worker must both have this version before one is sent.
+  A payload unpacks to at most 128 MB, so a small crafted one cannot use up the process's memory.
+- `query_resources`: every Pod listing also reads PodMetrics, beside the pod list. Metrics that cannot be read are a gap
+  only when there are rows. The query prompt keeps a request for pods with their usage on kind `Pod`; `Container` is for a
+  request per container and for the configured requests or limits, which a Pod row does not have.
+- Health reports, full reads and operation outputs are whole too. The agent's job is to return everything; what a caller
+  does with it is the caller's decision. `check_health`: every finding, pod, event group and crash log tail (each
+  container's last 2,000 lines or 64,000 characters). `read_resources`: whole lists, logs and events, 20 reads a request; a
+  limit counts only when the request states the number. exec, attach, proxy and port-forward: 4 MB (was 64,000 bytes).
+- What still bounds a result, always marked in it: 8,000,000 characters per request (the worker's memory), 20,000 objects
+  per kind, and what one Temporal payload carries (`tools/carry.py`: 1.5 MB compressed, two copies). The newest part of a
+  log is kept. The kubelet's `limitBytes` keeps the oldest part, so the client no longer uses it.
+- Whole lists made one old cost visible: scrubbing re-read the same Secrets for every pod, one request at a time, and
+  the read-only check below had not finished on test after 10 minutes. `client.PodText` now reads each Secret once per answer and scrubs ten objects
+  at a time. The number of pods it covers per answer is 2,000 (was 50); text of further pods is withheld.
+- The summary-writing model still gets a shortened copy (`stepkit.prompt_view`) and is told that the caller has the rest.
+- Memory limits are set per environment in its fluxcd repo, not in the chart (no chart release for a resource change). The
+  chart defaults (worker 512Mi, API 256Mi) are too small for large results: use worker 1Gi and API 512Mi. test-fluxcd sets
+  both. Four reads of a 6.5 MB log at once peaked at 503 MB on a laptop.
+- Tests whose expectation was an old cap were changed to expect the whole result; new tests cover each remaining bound.
+- docs/K8S_AGENT_INTERFACE.md sections 4.3 to 4.5, 5.10, 8.2, 11 and 12, and docs/K8S_CAPABILITY_MATRIX.md. The schema stays `k8s.query_result/v1` (additions only).
+- One existing test expected API order for a pod listing; its expected order now has the pod with restarts first.
+
+- A request can also state how much it wants, for every capability that returns several things; without a number the result
+  stays whole. A number counts only when the request states it, in digits ("1,000") or words ("ten", "the latest event"):
+  `table_filters.number_stated` drops one the model made up, `stated_count` supplies one the model left out.
+  - `check_health`: findings, pods, warning events and crash log lines (`limits` in the report; the omitted counts say the rest).
+  - `read_resources`: `top` and a list of full objects missed a stated number when the model left it out. New: the first N lines of a
+    log (`headLines`) or of a text `raw` answer, and N events of a `describe`, revisions of a `rollout-history`, `api-resources`.
+    `sinceSeconds` is dropped when the request states no time.
+  - A limited list of Events took the first ones by name; it now takes the newest. `Event` tables are sorted newest first.
+- Two fixed cuts were left and are gone: a proposal's dry-run `diff` (60 fields of 300 characters) is whole unless the proposal
+  would be too large to show, and a feature's `kubelet` groups name every node read (was 10).
+- One test expected no limit for "top 50 pods" when the model answered 5; it now expects 50, the number the request states.
+
+Verified (tables): unit suite on Python 3.12, 5001 passed, 108 skipped. This code run locally, read-only, against the test
+cluster: all 240 pods and all 309 containers returned, in the right order. The real workflow and codec on a local Temporal
+server with generated rows and stubbed activities: 5,000 and 20,000 pods come back whole (0.4 s and 1.7 s; the 20,000 are
+a 0.7 MB payload); with compression off 5,000 fail on Temporal's 2 MB limit. The query prompt on claude-haiku-5-5 (through the Claude Code
+CLI, nine requests twice): kind and sort right 18 of 18.
+
+Verified (health, reads, outputs): unit suite on Python 3.12, 5013 passed, 108 skipped. This code
+run locally, read-only, against the test cluster: a cluster-wide health check listed all 232 pods, 9 findings and 8 crash
+logs in 23 s; a full pod list had all 232 pods (18 s), Events 454 of 454, ConfigMaps 163 of 163; a 6,498,624-character log came
+back whole. The real workflow and codec on a local Temporal server with stubbed activities: a health report with 5,104
+pods and 60 crash logs (5.7 million characters) came back whole; a 9.1 million character log of random ids was cut to its newest
+5.8 million, marked as cut, and the run completed.
+
+Verified (stated quantities): unit suite on Python 3.12: 5077 passed, 108 skipped, and the one test described above failed; it
+passes since its expectation was changed (no other change after that run). This code run locally, read-only, against the
+test cluster, with claude-haiku-5-5 as the planner and reader (through the Claude Code CLI): 23 different requests with and without a number
+over health, tables, logs, `top`, events, revisions, kinds and full objects each returned the stated number, or everything.
+The pod described had no events, so a limited `describe` is covered by unit tests only, as are the whole `diff` and the `raw` limit.
+
+Verified (deployed on test, images 2612230324-test, 2026-12-23): 11 read-only requests through the agent's API with
+claude-haiku-5-5, all completed. Whole: a cluster health check (236 pods, 9 findings), a pod table (236 of 236, 226 with
+usage), the full objects of all 236 pods (1.9 million characters). Stated quantities: 3 findings with 10 log lines, 10 pods, the
+last 5 events, top 5, 3 ConfigMaps, 30 log lines, 2 revisions. Peak memory since start: API 150 MiB of 512, worker 373 MiB of 1024.
+
+Checked again against the request (test, images `2612240036-test`, 2026-12-24, claude-haiku-5-5, 12 read-only requests four times each):
+kind, whole tables (274 of 274 pods), default order, its echo in `query.sort` and stated orders are right in every table, and the memory
+percentages of the pods agree with their containers'. Two findings:
+
+- The model sometimes narrowed `columns` when a request only mentions usage, which the prompt forbids and no code checked. "list the
+  pods in namespace X with their CPU and memory usage" lost the percentages, `restarts` and all other columns in 1 of 4 runs,
+  "each container's CPU and memory" in 1 of 4. A plain "list the pods" never did. Fixed on 2026-12-24: `table_filters.columns_stated`
+  lets a selection through only when the request asks for only some columns ("only the name and status", "the columns name
+  and node", "nothing else"); otherwise every column is returned and `ignored` names the ones dropped. In doubt it returns
+  every column. Two tests that selected columns without the request asking for only those now ask for them.
+- "sorted by memory usage" is sometimes a `top` read, not a table (section 4.5 of the interface doc). Not changed.
+
+Verified (the fix): unit suite on Python 3.12, 6264 passed, 114 skipped. The query capability with claude-haiku-5-5
+over a fake cluster, 8 requests four times each: columns right 32 of 32; in 3 of them the model had narrowed and the code put the
+columns back. The live scenario `count_pods_usage` now checks the columns, and `query_only_columns` is new.
+
+Verified (the fix, deployed on test, images `2612240330-test`): nine listing scenarios of the live script passed, those two among them.
+The requests above and two that ask for only some columns, 14 in all, four times each: 54 of 56 came back as tables, all with the right
+columns, rows and order (the code put the columns back in 4 of them); the other two were "sorted by memory usage" answered by `top`.
+
+Verified (through mcp-service on test, 2026-12-24): its image `2612231945-test` has its side of this ticket (stg and main do not yet).
+17 read-only messages to its `/api/v1/message` with claude-haiku-4-5, not typed in the ARI chat page: 15 reached the agent, and all 15
+answers were complete tables (up to 276 pods): the four % columns, most restarts first, and only the stated order when there is one;
+"only name and restarts" shows just those, and images and owner when asked for next. The other two ("list the pods of system TST", "all
+pods in the cluster of system TST") ended in a question back from its coordinator, before the agent was called; with "Kubernetes cluster
+of system TST" they worked. K8S_AGENT_INTERFACE.md 4.4 and 10.1 now list the columns, give an example and say that a listing
+by CPU or memory use can be a `top` read.
+
+Verified (ARI chat page on test, signed in, System set to TST, 2026-12-24): with the system named in the message, or given when the chat
+asks for it, every listing came back as a table in the page with the right columns and order: a namespace (112 pods), the whole
+cluster (274), usage, by age (oldest first), by memory (highest first), per container (122), and only name and restarts. Seen on
+the chat's side, not the agent's: the system chosen in the page's System list does not reach mcp-service (its handshake log
+has no `system_name`), so a message that does not name one is answered with "which system?", and so is "list the pods of system
+TST"; asked to also show images and owner, it wrote its own 93-row copy of the table above the complete one (112), and took 88 s.
+
+Not verified: no run on a cluster without metrics-server (unit test only), the memory for several of the largest results at once was not measured in
+the container, and a large command output was tested only with fakes.
+
+## 2026-12-23 - Second full review of the k8s agent, and the fixes (II-25901)
+
+A review of the whole branch (code, tests, fixtures, docs), the fixes, then a review of the fixes and a second round. What a
+caller sees is in the history of docs/K8S_AGENT_INTERFACE.md (2026-12-23); this is what changed inside and why.
+
+Reading the request (the cause of most wrong proposals):
+
+- `tools/request_places.py` (new) is the one reader of the namespaces a request mentions. Each is attached to the object,
+  set aside (left alone, or where another thing is) or unclear. Before, a namespace said without the word was ignored and
+  the default one was changed. Unclear, or several attached: a change is refused. For a workload the model is asked, and
+  one unclear namespace is used when it reads the same one. It is long because it reads free text; extend it with a test on both
+  sides, and let new cases end up unclear rather than attached.
+- A stated kind that does not match, a workload in another namespace than the one named, and several containers with none
+  named are refusals now; they were proposals about something else.
+- Several changes in one request become one generic proposal. A typed action that cannot hold a stated field goes the
+  generic way instead of dropping it. Names a request excludes are never targets.
+- Direction words ("scale up ... by 2"), "newest/oldest N", and numbers that only describe the cluster are read in code
+  (`tools/amounts.py`, `tools/table_filters.py`).
+
+Writes and streams (`tools/client.py`, `write.py`, `operations.py`):
+
+- No redirect is followed. A pod or Service behind the API server's proxy could answer a proxied request with a redirect to
+  the API server, which was then sent with the agent's own credentials (reproduced on kind: a GET returned the
+  namespace's Secrets, a DELETE deleted a ConfigMap).
+- No write is sent twice; urllib3 re-sent one after a dropped connection. Reads of the API server are asked again.
+- exec, attach and port-forward run on our own websocket loop with one deadline and a byte limit. The client library read
+  the whole output first: `yes` ran for 50 s and took 3.1 GB, now it stops at the limit (0.1 s, 87 MB). An exec that ends
+  without an exit code is failed, or unknown when the connection was lost; it was reported as done.
+- An approval is refused when what the change replaces or names by position changed since the proposal.
+
+`common/` (every agent kind):
+
+- `redaction.py`: status words, code, test ids and object names are no longer masked; credentials after `Authorization: Basic`,
+  `Token` and others are. The first version of this fix showed credentials that were masked before; it was turned round, so that
+  only a closed set of clear cases stays readable.
+- A cancel that crosses the start of a confirmed run stops that run (the task was cancelled while the change went on). A
+  cancel of a run that has ended waits for its result, which was lost before.
+- A paused task leaves the API's memory after 10 minutes. Results of 1 MB and more are published one at a time.
+- `pyproject.toml`: a bare `pytest` collects `tests/` only.
+
+Tests changed openly, besides new ones: two sidecar tests now name the container, "restart checkout on staging" moved to the
+requests without a place, "web can't reach the api in namespace staging" expects shop/web, seven redaction samples that
+were readable are masked, and the test of a request whose answer is lost uses a proxied GET, since plain reads are asked again.
+
+Memory: the API holds a result several times while publishing it. A table of 20,000 rows brought it to about 450 MB, three at
+once to about 590 MB (on a laptop). test ran it with 512Mi and has 1Gi since the same day (test-fluxcd); stg and
+prod get the same limit for the API and the worker from eks-fluxcd since 2026-12-24 (`6960d1bcc`, both rolled out and ready).
+
+Verified: unit suite on Python 3.12, 6216 passed, 114 skipped. `tests/integration/fullstack`: 45 passed. `tests/integration/kind` on a
+local 3-node cluster: 66 passed. Both integration runs were before the last fix below, which only touches `table_filters.py`.
+
+Verified (live on test, images `2612230638-k8s-e2e`: `origin/test` plus this branch): `scripts/k8s_agent_live_test.py --allow-writes
+--allow-cluster-scope` with claude-haiku-5-5, all 240 scenarios, none skipped: 239 passed, 1 failed. The failure was a bug of the agent:
+"Only 2 pods of e2e-plain are running. List all pods ..." returned 2 pods, since "of e2e-plain" between the count and the verb hid that
+the number describes the cluster. Fixed in `table_filters.py` (`_OF_THEM_ARE`) with unit tests on both sides. With the fix deployed (images
+`2612231045-k8s-e2e`) 55 scenarios were run again (all that read health, tables, objects or counts, plus the agent card, one scale and
+`late_pvc_terminating`): 55 passed, the fixed one with 41 of 41 pods. The other 185 were not run again on the second image.
+
+An earlier, stopped run had one failure, `late_pvc_terminating` with an HTTP 500. The API had logged no such request, and the local
+`kubectl proxy` had logged a reset connection at that moment; it passed in the full run and in the last one.
+
+After that run: a redirect's `Location` is shown only when it is written as a URL, since a pod writes it, and Secret values are
+masked in their percent-encoded forms too (`client._shown_location`, `scrub_forms`). Unit tests: the full suite on this branch, 6227
+passed, 114 skipped. The full live run below is on images that have this change, and its `proxy_redirect` passed: a pod's redirect
+comes back with its location and is not followed. A location that is not a URL, and the percent-encoded forms, have unit tests only.
+Both integration suites were run again on 2026-12-24, on `3ab204b`, which has both fixes: `tests/integration/kind` 66 passed,
+`tests/integration/fullstack` 45 passed.
+
+Verified (live on test, the images Jenkins built from the `test` branch after the merge, API memory limit now 1Gi in test-fluxcd): the same
+command, all 240 scenarios, none skipped: 238 passed, 2 failed, and both passed when run again right after. Neither failure reached the
+agent:
+
+- `late_autoscaler_changed_hpa`, HTTP 503: a push to `test` made Flux replace the API pod at that moment (the API has one replica
+  and the Recreate strategy). The run started on `2612231303-test` and went on with `2612231348-test`, which differs only in the
+  CVE agent.
+- `node_label`, HTTP 500: the local `kubectl proxy` logged a reset connection to the API server, and the API logged no such request.
+
+Hold pushes to `test` during a live run, about three and a half hours: each one replaces the pods.
+
+Left on test: the fixtures in `ari-k8s-e2e` and the StorageClass `ari-k8s-e2e-expand`, with no drift from the manifests. No node is
+cordoned or holds a test label or taint, and the writes switch is on.
+
+Not verified: a websocket through an HTTP proxy, a cluster that speaks only the older websocket protocol (v4), and the API's memory in the
+container with several of the largest results at once.

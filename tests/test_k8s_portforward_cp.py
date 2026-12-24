@@ -1,12 +1,11 @@
 """The connect verb `portforward` (raw TCP to a pod port), `cp` as the exec it is, and the review kinds
 (SubjectAccessReview, TokenReview) as generic operations: proposed without being sent, shown to the
 approver as they will run, applied only when approved, with their output scrubbed and fenced. Then the real
-`Kube` client's new methods over a stubbed transport and a socket-pair port-forward.
+`Kube` client's new methods over a stubbed transport, and port-forwards over a loopback connection.
 """
 
 import base64
 import json
-import socket
 import sys
 from pathlib import Path
 
@@ -17,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import k8s_coverage_fakes as cf  # noqa: E402
 import k8s_fixtures as fx  # noqa: E402
+from k8s_api_server import ApiServer  # noqa: E402
 from test_k8s_client import Transport  # noqa: E402
 from test_k8s_operations import _apply, _ops, _propose  # noqa: E402
 
@@ -410,98 +410,71 @@ async def test_raw_get_any_reads_non_resource_paths_only(kube):
     assert len(t.calls) == 3
 
 
-class _Forward:
-    """A kubernetes.stream PortForward over a socket pair: what the pod sends is written to the far end."""
-
-    def __init__(self, answer: bytes = b"", close_after=True, error=None):
-        self.near, self.far = socket.socketpair()
-        if answer:
-            self.far.sendall(answer)
-        if close_after:
-            self.far.shutdown(socket.SHUT_WR)
-        self.err, self.closed, self.calls = error, False, []
-
-    def socket(self, port):
-        self.calls.append(port)
-        return self.near
-
-    def error(self, port):
-        return self.err
-
-    def close(self):
-        self.closed = True
-        self.near.close()
-
-    def sent(self) -> bytes:
-        self.far.settimeout(1)
-        try:
-            return self.far.recv(65536)
-        finally:
-            self.far.close()
+def _play(answer=b"", hold=False, error=None, sent=None):
+    """The server's end of a port-forward: the port number on both channels, the client's payload kept in `sent`, the pod's
+    `answer`; `hold` keeps the connection open."""
+    def play(request, stream):
+        stream.accept("v4.channel.k8s.io")
+        port = int(dict(request["query"])["ports"]).to_bytes(2, "little")
+        stream.send(0, port)
+        stream.send(1, port)
+        if sent is not None:
+            sent.append(stream.read())
+        if error:
+            stream.send(1, error)
+        elif answer:
+            stream.send(0, answer)
+        while hold and stream.read() is not None:
+            pass
+    return play
 
 
-@pytest.fixture
-def forwarding(kube, monkeypatch):
-    kube_, _ = kube
+@pytest.fixture(autouse=True)
+def _quick(monkeypatch):
     monkeypatch.setattr(client, "_PORTFORWARD_POLL_SECONDS", 0.05)
     monkeypatch.setattr(client, "_PORTFORWARD_IDLE_SECONDS", 0.2)
-    made, calls = [], []
-
-    def portforward(connect, *args, **kwargs):
-        calls.append((connect.__name__, args, kwargs))
-        return made.pop(0)
-
-    kube_._portforward = portforward
-    return kube_, made, calls
 
 
-async def test_port_forward_sends_the_payload_and_reads_until_the_pod_closes(forwarding):
-    kube_, made, calls = forwarding
-    forward = _Forward(f"HTTP/1.0 200 OK\r\n\r\npw={cf.SECRET_VALUE}\n".encode())
-    made.append(forward)
-    out = await kube_.port_forward("shop", "checkout-1", 8080, "GET / HTTP/1.0\r\n\r\n", timeout_seconds=5, scrub=client.scrub_literals([cf.SECRET_VALUE]))
-    assert calls == [("connect_get_namespaced_pod_portforward", ("checkout-1", "shop"), {"ports": "8080"})] and forward.calls == [8080]
-    assert forward.sent() == b"GET / HTTP/1.0\r\n\r\n" and forward.closed
+async def test_port_forward_sends_the_payload_and_reads_until_the_pod_closes():
+    sent = []
+    with ApiServer(stream=_play(f"HTTP/1.0 200 OK\r\n\r\npw={cf.SECRET_VALUE}\n".encode(), sent=sent)) as server:
+        out = await server.kube.port_forward("shop", "checkout-1", 8080, "GET / HTTP/1.0\r\n\r\n", timeout_seconds=5, scrub=client.scrub_literals([cf.SECRET_VALUE]))
+    [request] = server.requests
+    assert request["path"] == "/api/v1/namespaces/shop/pods/checkout-1/portforward" and request["query"] == [("ports", "8080")]
+    assert sent == [(0, b"GET / HTTP/1.0\r\n\r\n")]
     assert out["ended"] == "closed" and out["bytes_sent"] == 18 and out["binary"] is False and "error" not in out
     assert out["output"].startswith(stepkit.UNTRUSTED_BEGIN) and "200 OK" in out["output"] and cf.SECRET_VALUE not in out["output"]
 
 
-async def test_port_forward_stops_on_quiet_size_and_time(forwarding):
-    kube_, made, _ = forwarding
-    made.append(_Forward(b"+PONG\r\n", close_after=False))
-    assert (await kube_.port_forward("shop", "p", 6379, "PING\r\n", timeout_seconds=5))["ended"] == "idle"
-    made.append(_Forward(b"y" * 500))
-    big = await kube_.port_forward("shop", "p", 80, max_bytes=100)
+async def test_port_forward_stops_on_quiet_size_and_time():
+    with ApiServer(stream=_play(b"+PONG\r\n", hold=True)) as server:
+        assert (await server.kube.port_forward("shop", "p", 6379, "PING\r\n", timeout_seconds=5))["ended"] == "idle"
+    with ApiServer(stream=_play(b"y" * 500, hold=True)) as server:
+        big = await server.kube.port_forward("shop", "p", 80, max_bytes=100)
     assert big["ended"] == "limit" and big["truncated"] is True and big["bytes_received"] > 100
-    made.append(_Forward(b"", close_after=False))
-    assert (await kube_.port_forward("shop", "p", 80, timeout_seconds=1))["ended"] == "time"
+    with ApiServer(stream=_play(hold=True)) as server:
+        assert (await server.kube.port_forward("shop", "p", 80, timeout_seconds=1))["ended"] == "time"
 
 
-async def test_port_forward_reports_binary_answers_and_kubelet_errors(forwarding):
-    kube_, made, _ = forwarding
-    made.append(_Forward(b"\x00\x01\x02binary"))
-    out = await kube_.port_forward("shop", "p", 5432)
+async def test_port_forward_reports_binary_answers_and_kubelet_errors():
+    with ApiServer(stream=_play(b"\x00\x01\x02binary")) as server:
+        out = await server.kube.port_forward("shop", "p", 5432)
     assert out["binary"] is True and out["output"] is None
-    made.append(_Forward(b"", error=f"error forwarding port 9 to pod: connect: connection refused token={fx.CANARY}"))
-    out = await kube_.port_forward("shop", "p", 9)
+    with ApiServer(stream=_play(error=f"error forwarding port 9 to pod: connect: connection refused token={fx.CANARY}".encode())) as server:
+        out = await server.kube.port_forward("shop", "p", 9)
     assert "connection refused" in out["error"] and fx.CANARY not in out["error"] and out["ended"] == "closed"
 
 
-async def test_port_forward_refusals_and_a_refused_handshake(forwarding):
-    kube_, made, calls = forwarding
-    for port in (0, 70000, "80", True):
+async def test_port_forward_refusals_and_a_refused_handshake():
+    with ApiServer(answer=lambda request: (403, {}, {"message": "forbidden"})) as server:
+        for port in (0, 70000, "80", True):
+            with pytest.raises(ValueError):
+                await server.kube.port_forward("shop", "p", port)
         with pytest.raises(ValueError):
-            await kube_.port_forward("shop", "p", port)
-    with pytest.raises(ValueError):
-        await kube_.port_forward("shop", "p", 80, "x" * (client.MAX_TEXT_BYTES + 1))
-    with pytest.raises(ValueError):
-        await kube_.port_forward("shop", "../p", 80)
-    assert calls == []
-
-    def refused(connect, *args, **kwargs):
-        raise ApiException(status=0, reason="Handshake status 403 Forbidden")
-
-    kube_._portforward = refused
-    with pytest.raises(ApiException) as info:
-        await kube_.port_forward("shop", "p", 80)
-    assert info.value.status == 403
+            await server.kube.port_forward("shop", "p", 80, "x" * (client.MAX_TEXT_BYTES + 1))
+        with pytest.raises(ValueError):
+            await server.kube.port_forward("shop", "../p", 80)
+        assert server.requests == []
+        with pytest.raises(ApiException) as info:
+            await server.kube.port_forward("shop", "p", 80)
+        assert info.value.status == 403

@@ -18,13 +18,11 @@ import math
 import re
 from datetime import datetime, timezone
 
-from . import catalog, governance, quantities, views
+from . import carry, catalog, governance, quantities, views
 from .redact import bounded
 
-MAX_ROWS = 200
-# A table read from the cluster has no fixed columns, so its size is bounded in characters too: it lands in a model
-# prompt, an A2A artifact and Temporal history (the same bound as `kube_read`'s answers).
-MAX_RESULT_CHARS = 60_000
+# The only bound on a table's rows: what one result can carry.
+MAX_PACKED_BYTES = carry.MAX_PACKED_BYTES
 OPS = ("=", "!=", ">", ">=", "<", "<=", "contains", "not_contains")
 
 CONTAINER_COLUMNS = [
@@ -47,6 +45,17 @@ CONTAINER_COLUMNS = [
     "memory_usage_pct_of_request",
     "memory_usage_pct_of_limit",
 ]
+# What a Pod row has beside the catalog's columns, named and typed as a container's (see `pod_rows`).
+POD_USAGE_COLUMNS = [c for c in CONTAINER_COLUMNS if "_usage" in c]
+# The order of a Pod or Container table when the request states none, all descending: applied before the rows are cut,
+# so the ones kept are those that restarted most.
+DEFAULT_ORDER = (
+    "restarts",
+    "memory_usage_pct_of_limit",
+    "cpu_usage_pct_of_limit",
+    "memory_usage_pct_of_request",
+    "cpu_usage_pct_of_request",
+)
 # Quantity types: compared and sorted by value, not as text (a storage quantity compares like a memory one).
 _QUANTITY_RESOURCE = {"cpu": "cpu", "memory": "memory", "storage": "memory"}
 _IDENTITY = ("namespace", "name", "pod", "container")
@@ -111,7 +120,16 @@ def columns(kind: str) -> list[str]:
     if kind == catalog.CONTAINER:
         return list(CONTAINER_COLUMNS)
     k = catalog.get(kind)
-    return list(k.row(k.view({})).keys())
+    return list(k.row(k.view({})).keys()) + (POD_USAGE_COLUMNS if kind == "Pod" else [])
+
+
+def default_sort(kind: str, cols: list[str]) -> list[dict]:
+    """The sort of a table whose request states none (empty for a kind that has no default order)."""
+    if kind == "Event":  # newest first: what "the last 10 events" are the first 10 of
+        return [{"column": c, "desc": True} for c in ("last_seen",) if c in cols]
+    if kind not in ("Pod", catalog.CONTAINER):
+        return []
+    return [{"column": c, "desc": True} for c in DEFAULT_ORDER if c in cols]
 
 
 def rows_from_views(kind: str, views_: list[dict]) -> list[dict]:
@@ -142,19 +160,61 @@ def _usage_text(resource: str, units: int | None) -> str | None:
     return quantities.format_units("cpu", units)
 
 
+def _running(pod: dict) -> dict:
+    """`{container: its requests and limits}` of what runs as long as the pod does: its containers and its native sidecars. An
+    ordinary init container has ended by then."""
+    init = pod.get("init_resources") or {}
+    return {**(pod.get("resources") or {}), **{name: init.get(name) or {} for name in pod.get("sidecars") or []}}
+
+
+def _container_usage(pod: dict, usage: dict | None) -> dict[str, dict]:
+    """`{container: {"cpu" | "memory": {"used", "pct_of_request", "pct_of_limit"}}}` of an active pod's containers
+    (none for a Succeeded or Failed pod); `used` in base units, each value None when unknown."""
+    if pod.get("phase") in ("Succeeded", "Failed"):
+        return {}
+    pod_usage = (usage or {}).get(f"{pod.get('namespace')}/{pod.get('name')}") or {}
+    out = {}
+    for name, res in _running(pod).items():
+        requests, limits = res.get("requests") or {}, res.get("limits") or {}
+        measured = pod_usage.get(name) or {}
+        out[name] = {}
+        for resource in ("cpu", "memory"):
+            used = _units(resource, measured.get(resource))
+            out[name][resource] = {
+                "used": used,
+                "pct_of_request": _pct(used, _units(resource, requests.get(resource))),
+                "pct_of_limit": _pct(used, _units(resource, limits.get(resource))),
+            }
+    return out
+
+
+def pod_rows(pods: list[dict], usage: dict | None) -> list[dict]:
+    """The catalog's row of each pod with its usage: the sum over its containers, and as a percentage the highest of
+    its containers, because a container is killed at its own memory limit whatever the others use. Every pod has a
+    row; what is unknown is None. `usage` as for `container_rows`."""
+    rows = rows_from_views("Pod", pods)
+    for row, pod in zip(rows, pods):
+        containers = _container_usage(pod, usage).values()
+        for resource in ("cpu", "memory"):
+            used = [c[resource]["used"] for c in containers if c[resource]["used"] is not None]
+            row[f"{resource}_usage"] = _usage_text(resource, sum(used) if used else None)
+            for share in ("pct_of_request", "pct_of_limit"):
+                row[f"{resource}_usage_{share}"] = max((c[resource][share] for c in containers if c[resource][share] is not None), default=None)
+    return rows
+
+
 def container_rows(pods: list[dict], usage: dict | None) -> list[dict]:
-    """One row per container of each active pod (`pods` are pod views); `usage` is
+    """One row per container of each active pod, native sidecars included (`pods` are pod views); `usage` is
     `read.get_pod_metrics()["usage"]` (None when metrics are unavailable)."""
     rows = []
     for pod in pods:
         if pod.get("phase") in ("Succeeded", "Failed"):
             continue
-        statuses = {c.get("name"): c for c in pod.get("containers") or []}
-        pod_usage = (usage or {}).get(f"{pod.get('namespace')}/{pod.get('name')}") or {}
+        statuses = {c.get("name"): c for c in [*(pod.get("init_containers") or []), *(pod.get("containers") or [])]}
+        measured = _container_usage(pod, usage)
         owner = governance.deployment_of(pod)
-        for name, res in (pod.get("resources") or {}).items():
+        for name, res in _running(pod).items():
             requests, limits = res.get("requests") or {}, res.get("limits") or {}
-            used = pod_usage.get(name) or {}
             status = statuses.get(name) or {}
             row = {
                 "namespace": pod.get("namespace"),
@@ -167,12 +227,12 @@ def container_rows(pods: list[dict], usage: dict | None) -> list[dict]:
                 "restarts": status.get("restart_count"),
             }
             for resource in ("cpu", "memory"):
-                req, lim, use = requests.get(resource), limits.get(resource), used.get(resource)
-                row[f"{resource}_request"] = req
-                row[f"{resource}_limit"] = lim
-                row[f"{resource}_usage"] = _usage_text(resource, _units(resource, use))
-                row[f"{resource}_usage_pct_of_request"] = _pct(_units(resource, use), _units(resource, req))
-                row[f"{resource}_usage_pct_of_limit"] = _pct(_units(resource, use), _units(resource, lim))
+                use = measured[name][resource]
+                row[f"{resource}_request"] = requests.get(resource)
+                row[f"{resource}_limit"] = limits.get(resource)
+                row[f"{resource}_usage"] = _usage_text(resource, use["used"])
+                row[f"{resource}_usage_pct_of_request"] = use["pct_of_request"]
+                row[f"{resource}_usage_pct_of_limit"] = use["pct_of_limit"]
             rows.append(row)
     return rows
 
@@ -180,7 +240,7 @@ def container_rows(pods: list[dict], usage: dict | None) -> list[dict]:
 # ---------------------------------------------------------------- kinds read from the cluster
 
 MAX_COLUMNS = 40
-MAX_CELL_CHARS = 500
+MAX_CELL_CHARS = 4096
 _KEY_CHARS = 60
 # What every table of a kind found through discovery has, whatever else the server prints.
 DISCOVERED_IDENTITY = ("namespace", "name")
@@ -427,6 +487,17 @@ def _matches(row: dict, f: dict, types: dict) -> bool:
     return {">": a[1] > b[1], ">=": a[1] >= b[1], "<": a[1] < b[1], "<=": a[1] <= b[1]}[op]
 
 
+def carried(rows: list) -> int:
+    """How many of `rows`, from the first, one result can carry (`MAX_PACKED_BYTES`): all but in a very large table."""
+    kept = len(rows)
+    while kept > 1:
+        packed = carry.packed(rows[:kept], MAX_PACKED_BYTES)
+        if packed <= MAX_PACKED_BYTES:
+            break
+        kept = max(1, int(kept * 0.95 * MAX_PACKED_BYTES / packed))
+    return kept
+
+
 def _sort_pass(rows: list[dict], column: str, descending: bool, type_: str | None) -> list[dict]:
     """One stable sort by `column`: numbers (by value), then text, then missing values — missing always last,
     whichever the direction."""
@@ -446,15 +517,13 @@ def apply(
     filters: list[dict],
     sort: list[dict],
     select: list[str] | None,
-    limit: int,
+    limit: int | None = None,
     types: dict | None = None,
     identity: tuple | None = None,
-    max_chars: int | None = None,
 ) -> dict:
-    """Filter, sort (stable; missing values last), project and cap. Returns the table: `columns` once and
+    """Filter, sort (stable; missing values last), project, and cut to the `limit` the request states, if any. Returns the table: `columns` once and
     `rows` as lists, plus how many matched and how many are returned. `types` (column -> type) is given for a
-    table read from the cluster, whose columns the catalog does not know; `identity` are the columns always shown;
-    `max_chars` cuts the rows (and says so in `truncated`) once their JSON would exceed it, one row at least."""
+    table read from the cluster, whose columns the catalog does not know; `identity` are the columns always shown."""
     types = types or {c: column_type(kind, c) for c in cols}
     identity = identity or _IDENTITY
     matched = [r for r in rows if all(_matches(r, f, types) for f in filters)]
@@ -464,15 +533,7 @@ def apply(
     for ident in reversed([c for c in identity if c in cols]):
         if ident not in shown:
             shown.insert(0, ident)
-    capped = [[r.get(c) for c in shown] for r in matched[: max(1, min(limit, MAX_ROWS))]]
-    if max_chars is not None:
-        room, kept = max_chars - len(json.dumps(shown)), []
-        for row in capped:
-            room -= len(json.dumps(row, default=str)) + 2
-            if room < 0 and kept:
-                break
-            kept.append(row)
-        capped = kept
+    capped = [[r.get(c) for c in shown] for r in (matched if limit is None else matched[: max(1, limit)])]
     return {
         "columns": shown,
         "column_types": [types.get(c) or "string" for c in shown],

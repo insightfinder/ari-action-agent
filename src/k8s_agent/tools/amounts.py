@@ -106,14 +106,36 @@ def _sentence(text: str, start: int, end: int) -> tuple[int, int]:
     return begin, stop.start() if stop else last
 
 
+# "in" and "out" are directions only as part of "scale in" and "scale out", with or without the name between the words.
+_SCALE_LEAD = re.compile(r"(?i)\bscal(?:e|ing)\s+(?:[\w./'-]+\s+){0,10}$")
+# After "in" when it stands apart from its verb: the end, or the amount. Anything else is the place ("scale web in shop").
+_IN_ENDS = re.compile(r"(?i)\s*(?:$|[,;.!?]|(?:by|to|from)(?![\w-]))")
+_IN_PLACE_OF_NAME = re.compile(
+    r"(?i)\s+(?:(?:namespace|ns|[\w-]+\s+namespace)\b|the\b(?!\s+[\w./-]+\s+(?:deployment|stateful\s?set|workload|app|service)\b))"
+)
+# Right before a direction word: it tells how something is ("web, which is down", "it went up"), not what to do.
+_IS_SO = re.compile(r"(?i)(?<![\w-])(?:is|are|was|were|went|goes|gone|currently|still)\s+$")
+
+
+def _scales_in_or_out(before: str, word: re.Match) -> bool:
+    lead = _SCALE_LEAD.search(before[: word.start()])
+    if not lead:
+        return False
+    if word.group(0).lower() == "out":
+        return True
+    after = before[word.end() :]
+    beside_verb = re.fullmatch(r"(?i)scal(?:e|ing)\s+", lead.group(0))
+    return not _IN_PLACE_OF_NAME.match(after) if beside_verb else bool(_IN_ENDS.match(after))
+
+
 def direction(before: str) -> bool | None:
     """Whether the last word of direction in before says up (True) or down (False); None without one. "in" says down
-    only in "scale in" ("in namespace shop" says nothing)."""
+    only in "scale in web" and "scale web in": before a place ("scale up web in shop") it says nothing."""
     found = None
     for m in _DIRECTION.finditer(before):
-        if m.group(0).lower() in ("in", "out") and not re.search(r"(?i)\bscal(?:e|ing)\s+(?:[\w./-]+\s+){0,3}$", before[: m.start()]):
+        if m.group(0).lower() in ("in", "out") and not _scales_in_or_out(before, m):
             continue
-        if m.group(0).lower() == "in" and re.match(r"(?i)\s+(?:the|namespace|ns|[\w-]+\s+namespace)\b", before[m.end() :]):
+        if _IS_SO.search(before[: m.start()]):
             continue
         found = bool(m.group("up") or m.group("up2"))
     return found

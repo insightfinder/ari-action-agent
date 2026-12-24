@@ -142,12 +142,12 @@ class CoverageClient(fx.FakeClient):
         self.discovery_calls += 1
         return [dict(r) for r in resources() + self.extra_resources if r["kind"] not in self.removed_kinds]
 
-    async def list_clean(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=500, scrub=()):
+    async def list_clean(self, kind, namespace=None, label_selector=None, field_selector=None, max_items=500, scrub=(), max_chars=None):
         if self.metrics_error is not None and fx._kind_name(kind) in ("PodMetrics", "NodeMetrics"):
             raise self.metrics_error
         return await super().list_clean(kind, namespace, label_selector, field_selector, max_items, scrub)
 
-    async def watch(self, kind, namespace=None, name=None, label_selector=None, field_selector=None, resource_version=None, timeout_seconds=10, max_events=50):
+    async def watch(self, kind, namespace=None, name=None, label_selector=None, field_selector=None, resource_version=None, timeout_seconds=10, max_events=None):
         self.watch_calls += 1
         if self.watch_hook:
             self.watch_hook(self, self.watch_calls)

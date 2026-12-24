@@ -446,6 +446,23 @@ def test_plain_wordings_of_a_change_pass_its_gate(name, prompt, asked):
     ("Which nodes are using the most memory right now?", True),
     ("show the top 5 pods by cpu in namespace shop", True),
     ("Which are the busiest nodes?", True),
+    ("top twenty-five pods in shop", True),
+    ("top 5 pods in terms of memory use", True),
+    ("top pods with more than 2 containers by cpu", True),
+    ("top pods in shop by container", True),
+    ("kubectl top pods", True),
+    ("top pods. Most of them are in shop. by cpu", True),
+    ("top 5 pods by actual usage not requests", True),
+    ("top 5 pods with highest cpu utilization vs their limits", True),
+    ("top 10 pods by working set", True),
+    ("top 5 pods in shop, the most important namespace, by memory", True),
+    # Ranked by something a top read does not have.
+    ("show the top 2 pods by restarts", False),
+    ("top 5 pods by age in namespace shop", False),
+    ("top 3 pods with the most restarts", False),
+    ("top 5 pods that restarted the most", False),
+    ("top 5 containers by memory limit", False),
+    ("top 3 nodes by number of pods", False),
     ("Which nodes have the label pool=batch?", False),
     ("list all nodes with their allocatable memory", False),
 ])
@@ -532,7 +549,8 @@ async def test_a_no_execute_taint_names_the_pods_it_evicts_and_waits_for_them(cl
 async def test_removing_a_taint_and_the_refusals(cluster):
     _obj(cluster, "Node", "node-a")["spec"]["taints"] = [{"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}]
     pa = await _proposed("taint node node-a dedicated-", _answer("taint", kind="node", name="node-a", taints=[{"key": "dedicated", "remove": True}]))
-    assert pa["after"] == {"taints": []} and "low" in [pa["risk_tier"], "low"]
+    # The generic layer rates every write to a Node high.
+    assert pa["after"] == {"taints": []} and pa["risk_tier"] == "high"
     assert (await _apply(pa))["status"] == "succeeded" and not _obj(cluster, "Node", "node-a")["spec"].get("taints")
     for prompt, taints, words in (
         ("taint node node-a dedicated=gpu", [{"key": "dedicated", "value": "gpu", "effect": None}], ["does not say the effect"]),
@@ -550,6 +568,33 @@ async def test_removing_a_taint_and_the_refusals(cluster):
     assert pa["action"] == "taint" and pa["after"] == {"taints": []} and pa["targets"][0]["kind"] == "Node"
     result, _ = await _propose("taint pod checkout-1 in shop a=b:NoSchedule", _answer("taint", kind="pod", namespace="shop", name="checkout-1", taints=[{"key": "a", "value": "b", "effect": "NoSchedule"}]))
     _refused(result, "set on nodes")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, effect, left", [
+    ("taint node node-a dedicated:NoSchedule-", "NoSchedule", ["dedicated=gpu:NoExecute"]),
+    ("taint node node-a dedicated=gpu:NoSchedule-", "NoSchedule", ["dedicated=gpu:NoExecute"]),
+    ("Remove the taint dedicated=gpu:NoSchedule from node node-a", "NoSchedule", ["dedicated=gpu:NoExecute"]),
+    ("taint node node-a dedicated-", None, []),
+])
+async def test_a_taint_is_removed_by_its_key_and_effect(cluster, prompt, effect, left):
+    _obj(cluster, "Node", "node-a")["spec"]["taints"] = [{"key": "dedicated", "value": "gpu", "effect": e} for e in ("NoSchedule", "NoExecute")]
+    pa = await _proposed(prompt, _answer("taint", kind="node", name="node-a", taints=[{"key": "dedicated", "effect": effect, "remove": True}]))
+    assert pa["after"] == {"taints": left}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, taint, words", [
+    # The effect of a removal that was not read would take off more than asked.
+    ("Remove the taint dedicated:NoSchedule from node node-a", {"key": "dedicated", "remove": True}, "writes the effect NoSchedule"),
+    ("taint node node-a dedicated:NoSchedule-", {"key": "dedicated", "remove": True}, "does not ask for the taint dedicated to be removed"),
+    ("taint node node-a dedicated:NoSchedule-", {"key": "dedicated", "effect": "NoExecute", "remove": True}, "does not state the effect NoExecute"),
+    ("taint node node-a other:NoSchedule-", {"key": "dedicated", "effect": "NoSchedule", "remove": True}, "does not ask for the taint dedicated to be removed"),
+])
+async def test_a_taint_removal_the_request_does_not_write_is_refused(cluster, prompt, taint, words):
+    _obj(cluster, "Node", "node-a")["spec"]["taints"] = [{"key": "dedicated", "value": "gpu", "effect": e} for e in ("NoSchedule", "NoExecute")]
+    result, _ = await _propose(prompt, _answer("taint", kind="node", name="node-a", taints=[taint]))
+    _refused(result, words)
 
 
 @pytest.mark.asyncio
@@ -1106,6 +1151,43 @@ async def test_expose_refusals(cluster):
     result, _ = await _propose("expose node node-a --port=80", _answer("expose", kind="node", name="node-a", ports=[{"port": 80}]))
     _refused(result, "cannot be exposed")
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", [
+    "on port 80 and 3 replicas are enough", "on port 80, 2 pods are behind it", "on port 80, 24 hours from now it is needed", "on port 80. It was on port 81 before.",
+    "on port 80 so that clients of the old port 9090 can move over",
+])
+async def test_a_number_that_is_no_port_of_the_service_stays_typed(cluster, words):
+    pa = await _proposed(f"Expose deployment checkout in namespace shop as service web-1 {words}",
+                         _answer("expose", kind="deployment", namespace="shop", name="checkout", service_name="web-1", ports=[{"port": 80}]))
+    assert [p["port"] for p in pa["after"]["ports"]] == [80]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words, ports", [
+    ("on port 80 with target port 8080", [{"port": 80}]),
+    ("on port 80 to container port 8080", [{"port": 80}]),
+    ("on port 80 targeting 8080", [{"port": 80}]),
+    ("on ports 80 and 443", [{"port": 80}]),
+    ("with ports 80:8080", [{"port": 80}]),
+    ("on port 81", []),
+])
+async def test_a_port_the_request_states_and_the_model_left_out_goes_the_generic_way(cluster, words, ports):
+    result, llm = await _propose(f"Expose deployment checkout in namespace shop {words} as service web-1", _answer("expose", kind="deployment", namespace="shop", name="checkout",
+                                                                                                                 service_name="web-1", ports=ports), 'OPERATIONS_JSON: {"none": true}')
+    assert len(llm.prompts) == 2 and "pending_action" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words, ports, shown", [
+    ("on port 80 with target port 8080", [{"port": 80, "target_port": 8080}], [(80, 8080)]),
+    ("on ports 80, 443 and 8443", [{"port": 80}, {"port": 443}, {"port": 8443}], [(80, None), (443, None), (8443, None)]),
+    ("on port 53/UDP", [{"port": 53, "protocol": "UDP"}], [(53, None)]),
+    ("on port 80 to the port named http", [{"port": 80, "target_port": "http"}], [(80, "http")]),
+])
+async def test_every_port_that_was_read_is_exposed(cluster, words, ports, shown):
+    pa = await _proposed(f"Expose deployment checkout in namespace shop {words} as service web-1", _answer("expose", kind="deployment", namespace="shop", name="checkout",
+                                                                                                          service_name="web-1", ports=ports))
+    assert [(p["port"], p.get("targetPort")) for p in pa["after"]["ports"]] == shown
 
 
 # ---------------------------------------------------------------- run and debug
@@ -1190,6 +1272,33 @@ async def test_debug_adds_an_ephemeral_container_that_shares_a_containers_proces
     added = _obj(cluster, "Pod", "checkout-1")["spec"]["ephemeralContainers"]
     assert added == [{"name": name, "image": "busybox:1.36", "stdin": True, "tty": True, "terminationMessagePolicy": "File", "targetContainerName": "app"}]
     _no_canary(pa, done)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, target", [
+    ("Add an ephemeral container with image busybox:1.36 to pod checkout-1 in namespace shop targeting container app", "app"),
+    ("Add an ephemeral container with image busybox:1.36 to pod checkout-1 in namespace shop that can see the processes of container app", "app"),
+    ("Add an ephemeral container with image busybox:1.36 to pod checkout-1 in namespace shop, the app is slow", None),
+])
+async def test_the_container_to_target_is_taken_from_the_request_when_the_model_left_it_out(cluster, prompt, target):
+    pa = await _proposed(prompt, _answer("debug", kind="pod", namespace="shop", name="checkout-1", mode="ephemeral", image="busybox:1.36"))
+    assert pa["after"]["target"] == target and pa["touches_secrets"] is bool(target)
+
+
+@pytest.mark.asyncio
+async def test_a_node_debugging_pod_goes_in_the_namespace_the_request_names(cluster):
+    result, _ = await _propose("debug node node-a with image busybox:1.36 in namespace ari", _answer("debug", kind="node", name="node-a", mode="node", image="busybox:1.36"),
+                               options={"namespace": "shop"})
+    assert result["pending_action"]["operations_display"][0]["namespace"] == "ari"
+
+
+@pytest.mark.asyncio
+async def test_a_quoted_environment_value_or_annotation_is_read_without_its_quotes(cluster):
+    pa = await _proposed("Set the env var GREETING=\"hello world\" on deployment checkout in namespace shop", _flat("set_env", env=[{"name": "GREETING", "value": "hello world"}]), results=CHECKOUT)
+    assert pa["action"] == "set_env"
+    pa = await _proposed("Annotate deployment checkout in namespace shop with description='my web app'",
+                         _flat("annotate", annotations=[{"key": "description", "value": "my web app"}]), results=CHECKOUT)
+    assert pa["after"] == {"annotations": {"description": "my web app"}}
 
 
 @pytest.mark.asyncio

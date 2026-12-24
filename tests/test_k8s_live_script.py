@@ -1113,6 +1113,29 @@ def test_every_new_scenario_runs_to_its_end_without_an_error_of_its_own(monkeypa
         assert "proposal only" in note if not writes else "succeeded" in note
 
 
+@pytest.mark.parametrize("scenario, restarts, ok", [
+    ("count_top_restarts", [7, 3, 1], True), ("count_top_restarts", [1, 3, 7], False), ("count_top_restarts", [7, 3], False),
+    ("count_pods_usage", [7, 3, 1], True), ("count_pods_usage", [7, 3], False), ("count_not_a_limit", [7, 3, 1], True), ("count_not_a_limit", [7, 3], False),
+])
+def test_the_quantity_scenarios_read_a_table_as_the_agent_sends_it(monkeypatch, scenario, restarts, ok):
+    names = ["a", "b", "c"]
+    monkeypatch.setattr(live, "_kubectl", lambda *args: json.dumps({"items": [{"metadata": {"name": n}} for n in names]}))
+    cells = {"namespace": live.NAMESPACE, "phase": "Running", "images": "x", "cpu_usage": "1m", "memory_usage": "10Mi", "memory_usage_pct_of_limit": 1.0, "memory_usage_pct_of_request": 2.0}
+    table = {"kind": "Pod", "columns": [*cells, "name", "restarts"], "query": {"limit": None}, "rows": [[*cells.values(), n, r] for n, r in zip(names, restarts)]}
+    monkeypatch.setattr(live, "_run", lambda prompt, **options: (_task(query_result=table), 1.0))
+    assert live.SCENARIOS[scenario](argparse.Namespace(allow_writes=False, allow_cluster_scope=False))[0] is ok
+
+
+@pytest.mark.parametrize("scenario, columns, ok", [
+    ("count_pods_usage", ["cpu_usage", "memory_usage"], False), ("query_only_columns", ["status"], True), ("query_only_columns", ["status", "restarts"], False),
+])
+def test_the_column_scenarios_see_a_column_too_few_or_too_many(monkeypatch, scenario, columns, ok):
+    monkeypatch.setattr(live, "_kubectl", lambda *args: json.dumps({"items": [{"metadata": {"name": "a"}}]}))
+    table = {"kind": "Pod", "columns": ["namespace", "name", *columns], "query": {"limit": None}, "rows": [[live.NAMESPACE, "a", *["1" for _ in columns]]]}
+    monkeypatch.setattr(live, "_run", lambda prompt, **options: (_task(query_result=table), 1.0))
+    assert live.SCENARIOS[scenario](argparse.Namespace(allow_writes=False, allow_cluster_scope=False))[0] is ok
+
+
 # ---------------------------------------------------------------- fixtures of the new scenarios
 
 
