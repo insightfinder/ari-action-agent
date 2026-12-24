@@ -9,6 +9,7 @@ got the unhealthy pods only), so:
 
 - a namespace, label selector or filter value the request does not itself state is not applied (it would
   narrow the list on the model's guess); what was dropped is listed in `ignored`;
+- a selection of columns counts only when the request asks for only some; mentioning one ("with their CPU usage") hides none;
 - a kind the agent may not read (HTTP 403) or that the cluster does not serve is a gap, never an empty table;
 - every row that matched is returned, unless the request states a limit or the table is larger than one result can carry
   (`table.carried`), which is said; pods and containers come with the most restarts first unless the request states an
@@ -61,14 +62,15 @@ async def _extract(ctx: StepContext) -> dict:
         "columns are the ones `kubectl get` prints and are not known beforehand, so name a filter, sort or "
         "column only when the request states it, using the header `kubectl get` would show. For every kind, give a "
         "`sort` only when the request states an order (a ranking does: \"top 5 by restarts\", \"the 3 oldest\"), and "
-        "`columns` only when it names the columns to show: mentioning usage does not (code has its own default order).\n"
+        "`columns` only when it asks to see only certain columns (\"only the name and status\"): mentioning usage does not (code "
+        "has its own default order).\n"
         f"End your response with a line reading exactly '{_SENTINEL}' followed by ONLY a JSON object:\n"
         '{"kind": "<a kind above, or any other kind the request names>", "namespace": "<namespace the request names, or null for all>", '
         '"label_selector": "<k=v[,k2=v2] exactly as written in the request, or null>", '
         '"filters": [{"column": "<column or header>", "op": "= | != | > | >= | < | <= | contains | not_contains", '
         '"value": "<see below>"}], '
         '"sort": [{"column": "<column or header>", "desc": true|false}] or [] when the request states no order, '
-        '"columns": ["<column or header>", ...] or null for all, "limit": <int the request states, or null>, '
+        '"columns": ["<column or header>", ...] or null for all (the usual case), "limit": <int the request states, or null>, '
         '"reasoning": "<one line>"}\n'
         "A filter's value is what the request says, unit included (\"1GB\", \"500 millicores\", \"10 minutes\", \"90%\"); code "
         "converts it. It can also be: null for a field that is not set (no memory limit: memory_limit = null); true or "
@@ -298,6 +300,9 @@ async def run(ctx: StepContext) -> dict:
             select.append(column)
         else:
             ignored.append(f"column {name} (unknown column{available})")
+    if select and not table_filters.columns_stated(select, ctx.prompt, display):
+        ignored.append(f"columns {', '.join(select)} (the request does not ask for only these; every column is returned)")
+        select = []
 
     result = table.apply(
         display, rows, cols, filters, sort, select or None, limit, types=types,

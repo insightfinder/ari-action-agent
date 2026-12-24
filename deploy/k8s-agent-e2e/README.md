@@ -310,7 +310,7 @@ Namespaced (need only `--allow-writes` to approve):
   the most memory": a `top` read of nodes), `read_logs_previous` (the previous, crashed run of an
   `e2e-crash` pod), `health_default_namespace` (the one scenario that sends the namespace option).
 - How much is returned: everything unless the request states a quantity, and then that many of the right ones.
-  `count_pods_usage`, `count_not_a_limit` (a number that only describes the cluster), `count_top_restarts`,
+  `count_pods_usage`, `query_only_columns`, `count_not_a_limit` (a number that only describes the cluster), `count_top_restarts`,
   `count_newest_events`, `count_newest_configmaps` (makes a ConfigMap so that the newest is not the first by name),
   `count_log_lines`, `count_findings`.
 - `place_elsewhere`: a restart of `e2e-plain` "in kube-system" proposes nothing, and the one in `ari-k8s-e2e` is not

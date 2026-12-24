@@ -267,6 +267,41 @@ def time_order(request: str, kind: str, count: int) -> str | None:
     return None
 
 
+# ---- the columns to show
+
+# "the columns name and status", "the name and status columns". Not a column to sort by, to add or to leave out.
+_COLUMNS = re.compile(r"(?<![\w-])(?:columns?|fields?)(?![\w-])")
+_NOT_TO_SHOW = re.compile(
+    r"\b(?:by|all|every|any|each|other|more|include|including|add|adding|also|plus|without|hide|hiding|omit|omitting|skip|drop|except|excluding|not|no|don't)"
+    r"(?:\s+(?!(?:with|only|just|show|showing|namespaces?)\b)[^\s.,;:!?]+){0,5}\s+$")
+_NOTHING_ELSE = re.compile(r"\b(?:nothing\s+(?:else|more)|no\s+(?:other|further|more)\s+(?:columns?|fields?|details?|information|info))\b")
+# Words of a column that people write in another way.
+_COLUMN_SAID = {"pct": r"percent(?:age)?s?|%|pct", "created": r"created|creation|age", "restarts": r"restarts?|restart\s+counts?", "name": r"names?"}
+
+
+def columns_stated(columns: list[str], request: str, kind: str = "") -> bool:
+    """Whether the request asks to see only some columns ("only the name and status", "the columns name and node", "names
+    only"), `columns` being the ones the model read in it. Mentioning one ("with their memory usage") is not that, nor is
+    "only" said of the objects ("only running pods"). When in doubt no: a table with every column holds the answer too."""
+    text = re.sub(r"\s+", " ", request or "").lower()
+    if _NOTHING_ELSE.search(text):
+        return True
+    if any(not _NOT_TO_SHOW.search(text[max(0, m.start() - _AROUND) : m.start()]) for m in _COLUMNS.finditer(text)):
+        return True
+    words = {w for c in columns for w in re.split(r"[^a-z0-9]+", c.lower()) if len(w) > 1} - {"of", "at"}
+    if not words:
+        return False
+    said = "|".join(sorted((_COLUMN_SAID.get(w) or re.escape(w) + "s?" for w in words), key=lambda s: (-len(s), s)))
+    column = rf"(?:{said})(?![\w-])"
+    noun = kind_words(kind) or r"(?:objects?)\b"
+    # "only [show me] [the] [pod's] name and status", "just the name"; "just show ..." is only a way to ask.
+    lead = rf"(?<![\w-])(?:only(?:\s+(?:with|{_SHOW}|me|us|to))*|just(?:\s+with)?)\s+(?:(?:the|their|its|each)\s+)*(?:{noun}(?:'s?)?\s+(?:the\s+)?)?"
+    for m in re.finditer(rf"{lead}{column}(?:[\s,&/]+(?:and\s+|the\s+|their\s+)*{column})*", text):
+        if not re.match(rf"[\s,]+(?:and\s+)?{noun}", text[m.end() :]):  # "only ready pods": which pods, not which columns
+            return True
+    return re.search(rf"(?<![\w-]){column}\s+only(?=\s*(?:[.,;:!?)]|$))", text) is not None
+
+
 def plain_numbers(text: str) -> str:
     """`text` with its numbers written without separators: "1,000" as "1000"."""
     return re.sub(r"(?<![\w.,])\d{1,3}(?:,\d{3})+(?![\d,]|\.\d)", lambda m: m.group(0).replace(",", ""), text or "")

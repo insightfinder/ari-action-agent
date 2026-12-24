@@ -8359,6 +8359,23 @@ claude-haiku-5-5, all completed. Whole: a cluster health check (236 pods, 9 find
 usage), the full objects of all 236 pods (1.9 million characters). Stated quantities: 3 findings with 10 log lines, 10 pods, the
 last 5 events, top 5, 3 ConfigMaps, 30 log lines, 2 revisions. Peak memory since start: API 150 MiB of 512, worker 373 MiB of 1024.
 
+Checked again against the request (test, images `2612240036-test`, 2026-12-24, claude-haiku-5-5, 12 read-only requests four times each):
+kind, whole tables (274 of 274 pods), default order, its echo in `query.sort` and stated orders are right in every table, and the memory
+percentages of the pods agree with their containers'. Two findings:
+
+- The model sometimes narrowed `columns` when a request only mentions usage, which the prompt forbids and no code checked. "list the
+  pods in namespace X with their CPU and memory usage" lost the percentages, `restarts` and all other columns in 1 of 4 runs,
+  "each container's CPU and memory" in 1 of 4. A plain "list the pods" never did. Fixed on 2026-12-24: `table_filters.columns_stated`
+  lets a selection through only when the request asks for only some columns ("only the name and status", "the columns name
+  and node", "nothing else"); otherwise every column is returned and `ignored` names the ones dropped. In doubt it returns
+  every column. Two tests that selected columns without the request asking for only those now ask for them.
+- "sorted by memory usage" is sometimes a `top` read, not a table (section 4.5 of the interface doc). Not changed.
+
+Verified (the fix): unit suite on Python 3.12, 6264 passed, 114 skipped. The query capability with claude-haiku-5-5
+over a fake cluster, 8 requests four times each: columns right 32 of 32; in 3 of them the model had narrowed and the code put the
+columns back. The live scenario `count_pods_usage` now checks the columns, and `query_only_columns` is new; neither has been run on
+test with the fix yet.
+
 Not verified: no run through ARI chat, none on a cluster without metrics-server (unit test only), the memory for several of the largest results at once was not measured in
 the container, and a large command output was tested only with fakes.
 
@@ -8407,8 +8424,8 @@ requests without a place, "web can't reach the api in namespace staging" expects
 were readable are masked, and the test of a request whose answer is lost uses a proxied GET, since plain reads are asked again.
 
 Memory: the API holds a result several times while publishing it. A table of 20,000 rows brought it to about 450 MB, three at
-once to about 590 MB (on a laptop). test ran it with 512Mi and has 1Gi since the same day (test-fluxcd); the other environments
-need the same in their fluxcd repos.
+once to about 590 MB (on a laptop). test ran it with 512Mi and has 1Gi since the same day (test-fluxcd); stg and
+prod get the same limit for the API and the worker from eks-fluxcd since 2026-12-24 (`6960d1bcc`, both rolled out and ready).
 
 Verified: unit suite on Python 3.12, 6216 passed, 114 skipped. `tests/integration/fullstack`: 45 passed. `tests/integration/kind` on a
 local 3-node cluster: 66 passed. Both integration runs were before the last fix below, which only touches `table_filters.py`.
@@ -8427,7 +8444,8 @@ After that run: a redirect's `Location` is shown only when it is written as a UR
 masked in their percent-encoded forms too (`client._shown_location`, `scrub_forms`). Unit tests: the full suite on this branch, 6227
 passed, 114 skipped. The full live run below is on images that have this change, and its `proxy_redirect` passed: a pod's redirect
 comes back with its location and is not followed. A location that is not a URL, and the percent-encoded forms, have unit tests only.
-The two integration suites were not run again after it.
+Both integration suites were run again on 2026-12-24, on `3ab204b`, which has both fixes: `tests/integration/kind` 66 passed,
+`tests/integration/fullstack` 45 passed.
 
 Verified (live on test, the images Jenkins built from the `test` branch after the merge, API memory limit now 1Gi in test-fluxcd): the same
 command, all 240 scenarios, none skipped: 238 passed, 2 failed, and both passed when run again right after. Neither failure reached the

@@ -179,8 +179,61 @@ async def test_a_limit_the_request_states_is_applied(shop):
 
 
 async def test_selected_columns_keep_the_identity_columns(shop):
-    result = await _run("memory limits in shop", {"kind": "Container", "namespace": "shop", "columns": ["memory_limit"]})
-    assert result["table"]["columns"] == ["namespace", "pod", "container", "memory_limit"]
+    result = await _run("containers in shop, only the memory limit", {"kind": "Container", "namespace": "shop", "columns": ["memory_limit"]})
+    assert result["table"]["columns"] == ["namespace", "pod", "container", "memory_limit"] and result["table"]["ignored"] == []
+
+
+@pytest.mark.parametrize("kind, prompt, columns", [
+    ("Pod", "list the pods in namespace shop with their CPU and memory usage", ["cpu_usage", "memory_usage"]),
+    ("Pod", "show pods in shop with memory usage as a percentage of limit", ["memory_usage_pct_of_limit"]),
+    ("Container", "list each container's CPU and memory in shop", ["cpu_usage", "memory_usage"]),
+    ("Container", "list container requests and limits in shop", ["cpu_request", "cpu_limit", "memory_request", "memory_limit"]),
+    ("Deployment", "list deployments in shop with their replicas", ["replicas"]),
+])
+async def test_mentioning_a_column_hides_no_other(shop, kind, prompt, columns):
+    t = (await _run(prompt, {"kind": kind, "namespace": "shop", "columns": columns}))["table"]
+    assert t["columns"] == table.columns(kind) and all(len(r) == len(t["columns"]) for r in t["rows"])
+    assert t["ignored"] == [f"columns {', '.join(columns)} (the request does not ask for only these; every column is returned)"]
+
+
+@pytest.mark.parametrize("prompt, columns", [
+    ("list pods in shop, only name and status", ["name", "status"]),
+    ("only show me the name and node of the pods in shop", ["name", "node"]),
+    ("show only the pods' names in shop", ["name"]),
+    ("show just the CPU and memory usage of the pods in shop", ["cpu_usage", "memory_usage"]),
+    ("list pods in shop with only their restart counts", ["restarts"]),
+    ("list pods in shop with the columns name, node and restarts", ["name", "node", "restarts"]),
+    ("list pods in shop, status and restarts columns", ["status", "restarts"]),
+    ("list the pods in shop, columns: name, age", ["name", "created_at"]),
+    ("list pods in shop sorted by age, columns name and node", ["name", "node"]),
+    ("list pods in all namespaces with the columns name and node, shop included", ["name", "node"]),
+    ("list the pods in shop, names only", ["name"]),
+    ("list pods in shop with their memory usage and nothing else", ["memory_usage"]),
+    ("only the memory usage percentages of the pods in shop", ["memory_usage_pct_of_limit", "memory_usage_pct_of_request"]),
+])
+async def test_a_request_for_only_some_columns_gets_those(shop, prompt, columns):
+    assert table_filters.columns_stated(columns, prompt, "Pod")
+    t = (await _run(prompt, {"kind": "Pod", "namespace": "shop", "columns": columns}))["table"]
+    assert set(t["columns"]) == {"namespace", "name", *columns} and t["ignored"] == []
+
+
+@pytest.mark.parametrize("prompt, columns", [
+    ("list only the running pods in shop with their memory usage", ["memory_usage"]),
+    ("show only ready pods in shop", ["ready"]),
+    ("only list pods in shop with memory usage above 80% of limit", ["memory_usage_pct_of_limit"]),
+    ("just list the pods in shop with their CPU and memory usage", ["cpu_usage", "memory_usage"]),
+    ("just show the CPU usage of the pods in shop", ["cpu_usage"]),
+    ("list pods in shop sorted by the restarts column", ["restarts"]),
+    ("list pods in shop with all columns", ["name", "status"]),
+    ("list pods in shop including the usage columns", ["cpu_usage", "memory_usage"]),
+    ("list pods in shop without the images column", ["name", "status"]),
+    ("list pods and their status, only for namespace shop", ["status"]),
+    ("list pods in shop with their status only if they are not ready", ["status"]),
+    ("list the pods in shop", ["name"]),
+    ("", ["name"]),
+])
+async def test_only_said_of_something_else_hides_no_column(prompt, columns):
+    assert not table_filters.columns_stated(columns, prompt, "Pod")
 
 
 @pytest.mark.parametrize("kind", catalog.queryable())

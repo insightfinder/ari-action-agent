@@ -708,6 +708,7 @@ PROMPTS = {
     "exec_endless_output": (GENERIC, f"run the command timeout 60 yes e2e-endless-output in the container shell of pod {EXEC_POD} in namespace {NAMESPACE}"),
     # How much is asked for: everything unless the request states a quantity, and then that many of the right ones
     "count_pods_usage": (None, f"List all pods in namespace {NAMESPACE} with their CPU and memory usage."),
+    "query_only_columns": (None, f"List the pods in namespace {NAMESPACE}, only their name and status."),
     "count_not_a_limit": (None, f"Only 2 pods of e2e-plain are running. List all pods in namespace {NAMESPACE}."),
     "count_top_restarts": (None, f"Show the top 3 pods by restarts in namespace {NAMESPACE}."),
     "count_newest_events": (None, f"Show the last 5 events in namespace {NAMESPACE}."),
@@ -4321,9 +4322,19 @@ def _whole(rows: list, table: dict, before: set[str]) -> bool:
 
 @covers(reads=("query",), prompts=("count_pods_usage",))
 def scenario_count_pods_usage(_args):
-    """All pods of ari-k8s-e2e with their usage: every pod is listed, no limit is applied, and the usage columns hold values."""
+    """All pods of ari-k8s-e2e with their usage: every pod is listed, no limit is applied, the usage columns hold values, and
+    asking for usage hides no other column (restarts, phase, the percentages)."""
     before = _pod_names()
-    return _query("count_pods_usage", "Pod", lambda rows, table: _whole(rows, table, before) and any(r.get("memory_usage") for r in rows))
+    kept = {"restarts", "phase", "images", "cpu_usage", "memory_usage_pct_of_limit", "memory_usage_pct_of_request"}
+    return _query("count_pods_usage", "Pod", lambda rows, table: _whole(rows, table, before) and any(r.get("memory_usage") for r in rows)
+                  and kept <= set(table.get("columns") or []))
+
+
+@covers(reads=("query",), prompts=("query_only_columns",))
+def scenario_query_only_columns(_args):
+    """The pods with only their name and status: those columns and the namespace, for every pod."""
+    before = _pod_names()
+    return _query("query_only_columns", "Pod", lambda rows, table: _whole(rows, table, before) and set(table.get("columns") or []) == {"namespace", "name", "status"})
 
 
 @covers(reads=("query",), prompts=("count_not_a_limit",))
@@ -5213,6 +5224,7 @@ SCENARIOS = {
     "read_top_nodes": scenario_read_top_nodes,
     "read_logs_previous": scenario_read_logs_previous,
     "count_pods_usage": scenario_count_pods_usage,
+    "query_only_columns": scenario_query_only_columns,
     "count_not_a_limit": scenario_count_not_a_limit,
     "count_top_restarts": scenario_count_top_restarts,
     "count_newest_events": scenario_count_newest_events,
