@@ -230,7 +230,7 @@ async def test_the_creation_time_filters_as_a_date(crds):
 
 async def test_a_column_is_found_by_its_header_and_unknown_ones_are_reported_with_the_real_names(crds):
     result = await _run(
-        "widgets by colour and size",
+        "widgets by colour, only the columns size and shade",
         {"kind": "Widget", "filters": [{"column": "colour", "op": "=", "value": "colour"}], "sort": [{"column": "Colour"}], "columns": ["Size", "Shade"]},
     )
     t = result["table"]
