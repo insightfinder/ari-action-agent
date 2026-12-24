@@ -9,17 +9,20 @@ errors); writes never do (see `write.py`).
 import asyncio
 import os
 import re
+import json
 from datetime import datetime, timedelta, timezone
 
+from kubernetes.client.exceptions import ApiException
 from urllib3.exceptions import HTTPError as Urllib3Error
 
-from . import capacity, catalog, governance, ownership, persistence, views
-from .client import CHART_SOURCES, FLUX_SOURCES, HELMRELEASE_KINDS, Listing, api_status, get_client, safe_error
-from .redact import bounded, redact_text
+from . import capacity, carry, catalog, features, governance, ownership, persistence, views
+from .client import CHART_SOURCES, FLUX_SOURCES, HELMRELEASE_KINDS, Listing, PodText, api_status, get_client, pod_secret_refs, safe_error
+from .client import POD_TEXT_WITHHELD, scrub_text
 
 _READ_ATTEMPTS = int(os.getenv("K8S_READ_ATTEMPTS", "3"))
-_LOG_TAIL_LINES = 40
-_LOG_MAX_BYTES = 8000
+# The crash evidence of a health report: a container's last lines. The whole log is a `logs` read.
+_LOG_TAIL_LINES = 2000
+_LOG_TAIL_CHARS = 64_000
 
 
 async def _retry(fn):
@@ -31,9 +34,42 @@ async def _retry(fn):
             status = api_status(exc)
             transient = isinstance(exc, (Urllib3Error, ConnectionError, TimeoutError)) or status in (429, 500, 502, 503, 504)
             if not transient or attempt == _READ_ATTEMPTS:
+                if isinstance(exc, ApiException):
+                    # The client's error carries the API server's body as it is (it can echo object content); only
+                    # its scrubbed text goes on, still an ApiException with its status, which callers branch on.
+                    clean = ApiException(status=exc.status, reason=exc.reason)
+                    clean.body = json.dumps({"message": safe_error(exc)})
+                    raise clean from None
                 raise
             await asyncio.sleep(delay)
             delay *= 2
+
+
+async def relisted(listing):
+    """What `listing()` (a whole listing) returns. One whose continue token expired on the way (HTTP 410: it took longer than
+    the API server keeps the version it was listing) is read again from its start, once."""
+    try:
+        return await listing()
+    except Exception as exc:  # noqa: BLE001
+        if api_status(exc) != 410:
+            raise
+    return await listing()
+
+
+async def paged(page, start) -> bool:
+    """Reads a list page by page, up to MAX_LISTED objects: `page(token)` reads one, and what `start()` returned, called anew
+    for each reading of the list (`relisted`), takes its objects. Whether there are more than were read."""
+    async def listing() -> bool:
+        take, token, read = start(), None, 0
+        while True:
+            at = token
+            items, token = await _retry(lambda: page(at))
+            read += len(items)
+            await take(items)
+            if not token or read >= MAX_LISTED:
+                return bool(token)
+
+    return await relisted(listing)
 
 
 def _selector(labels: dict | str | None) -> str | None:
@@ -42,21 +78,65 @@ def _selector(labels: dict | str | None) -> str | None:
     return ",".join(f"{k}={v}" for k, v in labels.items()) if labels else None
 
 
+# The most objects one listing reads. Not a page size: every page is read up to here. It keeps a very large cluster from
+# filling the worker's memory (512Mi in the chart); past it the listing says that it is not complete.
+MAX_LISTED = 20_000
+
+
 async def _list_dicts(kind: str, *, namespace=None, labels=None, fields=None) -> list[dict]:
     field_selector = ",".join(f"{k}={v}" for k, v in fields.items()) if fields else None
-    return await _retry(lambda: get_client().list(kind, namespace, _selector(labels), field_selector))
+    return await _retry(lambda: relisted(lambda: get_client().list(kind, namespace, _selector(labels), field_selector)))
+
+
+async def _list_reduced(kind: str, view, *, namespace=None, labels=None, fields=None) -> Listing:
+    """Every object of a kind as `view` reduces it (None leaves one out), page by page, so that a long list is never held
+    as it was sent. What a pod itself produced is scrubbed first (`_own_text_scrubbed`)."""
+    field_selector = ",".join(f"{k}={v}" for k, v in fields.items()) if fields else None
+    kube = get_client()
+    text = PodText(kube) if kind in ("Pod", "Event") else None  # one for the whole answer
+    out = Listing()
+
+    def start():
+        out.clear()
+
+        async def take(raws) -> None:
+            out.extend(v for r in (await text.objects(kind, raws) if text else raws) if (v := view(r)) is not None)
+
+        return take
+
+    out.incomplete = await paged(lambda token: kube.list_page(kind, namespace, _selector(labels), token, field_selector), start)
+    return out
 
 
 async def _get_dict(kind: str, name, namespace=None) -> dict:
     return await _retry(lambda: get_client().get(kind, name, namespace))
 
 
+async def _own_text_scrubbed(kind: str, raws):
+    """Pods and Events as they were read, with what a pod itself produced (termination and waiting messages, the
+    messages of events about it) scrubbed of its Secrets' values, or withheld (`client.PodText`). Before any view is
+    made of them: a view keeps those messages."""
+    if kind not in ("Pod", "Event"):
+        return raws
+    scrubbed = await PodText(get_client()).objects(kind, list(raws))
+    if isinstance(raws, Listing):
+        out = Listing(scrubbed)
+        out.incomplete = raws.incomplete
+        return out
+    return scrubbed
+
+
 # ---------------------------------------------------------------- workloads
 
 
-async def list_deployments(namespace: str | None = None) -> list[dict]:
-    raws = await _list_dicts("Deployment", namespace=namespace)
+async def _list_names(kind: str, namespace=None) -> list[dict]:
+    """`{namespace, name}` of every object of a kind, read as metadata only (`Kube.list_metadata`)."""
+    raws = await _retry(lambda: relisted(lambda: get_client().list_metadata(kind, namespace)))
     return [{"namespace": r["metadata"].get("namespace"), "name": r["metadata"].get("name")} for r in raws]
+
+
+async def list_deployments(namespace: str | None = None) -> list[dict]:
+    return await _list_names("Deployment", namespace)
 
 
 async def get_deployment(namespace: str, name: str) -> dict:
@@ -69,15 +149,19 @@ async def get_deployment(namespace: str, name: str) -> dict:
 async def list_workloads(namespace: str | None = None) -> list[dict]:
     """`{kind, namespace, name}` of every Deployment, StatefulSet, DaemonSet and CronJob. Deployments must be
     readable; a list the ServiceAccount may not read (a chart older than 0.3.14) is left out."""
-    out = [{"kind": "Deployment", **d} for d in await list_deployments(namespace)]
-    for kind in ("StatefulSet", "DaemonSet", "CronJob"):
+    async def others(kind: str) -> list[dict]:
         try:
-            raws = await _list_dicts(kind, namespace=namespace)
+            return [{"kind": kind, **w} for w in await _list_names(kind, namespace)]
         except Exception as exc:  # noqa: BLE001
             if api_status(exc) in (403, 404):
-                continue
+                return []
             raise
-        out.extend({"kind": kind, "namespace": r["metadata"].get("namespace"), "name": r["metadata"].get("name")} for r in raws)
+
+    # Four independent listings of names only, read at once.
+    deployments, *rest = await asyncio.gather(list_deployments(namespace), *(others(k) for k in ("StatefulSet", "DaemonSet", "CronJob")))
+    out = [{"kind": "Deployment", **d} for d in deployments]
+    for listed in rest:
+        out.extend(listed)
     return out
 
 
@@ -93,8 +177,11 @@ async def get_workload(kind: str, namespace: str, name: str) -> dict:
         raise RuntimeError(f"could not read {kind} {namespace}/{name}: {safe_error(exc)}") from None
 
 
-async def list_deployment_views(namespace: str | None = None) -> list[dict]:
-    return [views.deployment_view(r) for r in await _list_dicts("Deployment", namespace=namespace)]
+async def list_deployment_views(namespace: str | None = None, kind: str = "Deployment") -> list[dict]:
+    """Every Deployment as its view, or every StatefulSet or DaemonSet (`kind`)."""
+    if kind not in ("Deployment", "StatefulSet", "DaemonSet"):
+        raise ValueError(f"not a Deployment, StatefulSet or DaemonSet: {kind!r}")
+    return await _list_reduced(kind, catalog.get(kind).view, namespace=namespace)
 
 
 def _same_extent(raws, items: list) -> Listing:
@@ -105,11 +192,11 @@ def _same_extent(raws, items: list) -> Listing:
 
 
 async def list_pods(namespace: str | None = None, selector: dict | str | None = None, active_only: bool = False) -> list[dict]:
-    raws = await _list_dicts("Pod", namespace=namespace, labels=selector or None)
-    pods = [views.pod_view(r) for r in raws]
-    if active_only:
-        pods = [p for p in pods if p.get("phase") not in ("Succeeded", "Failed")]
-    return _same_extent(raws, pods)
+    def view(raw):
+        pod = views.pod_view(raw)
+        return None if active_only and pod.get("phase") in ("Succeeded", "Failed") else pod
+
+    return await _list_reduced("Pod", view, namespace=namespace, labels=selector or None)
 
 
 class ReadForbidden(RuntimeError):
@@ -125,7 +212,7 @@ async def list_views(kind: str, namespace: str | None = None, label_selector: st
     reports as a gap, so a list the agent could not read is never shown as an empty one."""
     k = catalog.get(kind)
     try:
-        raws = await _list_dicts(kind, namespace=namespace if k.namespaced else None, labels=label_selector)
+        out = await _list_reduced(kind, k.view, namespace=namespace if k.namespaced else None, labels=label_selector)
     except Exception as exc:  # noqa: BLE001
         status = api_status(exc)
         if status == 403:
@@ -133,21 +220,25 @@ async def list_views(kind: str, namespace: str | None = None, label_selector: st
         if status == 404:
             raise KindNotServed(f"this cluster does not serve {kind}") from None
         raise RuntimeError(f"could not list {kind}: {safe_error(exc)}") from None
-    return _same_extent(raws, [k.view(r) for r in raws])
+    listed = Listing(out[:MAX_LISTED])
+    listed.incomplete = out.incomplete or len(out) > MAX_LISTED
+    return listed
 
 
 async def namespace_names() -> list[str] | None:
-    """Every namespace's name, or None when the ServiceAccount may not list namespaces."""
+    """Every namespace's name, or None when the ServiceAccount may not list namespaces. Read as metadata only."""
     try:
-        return sorted(v.get("name") for v in await list_views("Namespace"))
-    except ReadForbidden:
-        return None
+        return sorted(n["name"] for n in await _list_names("Namespace"))
+    except Exception as exc:  # noqa: BLE001
+        if api_status(exc) == 403:
+            return None
+        raise RuntimeError(f"could not list Namespace: {safe_error(exc)}") from None
 
 
 async def get_pod(namespace: str, name: str) -> dict | None:
     """The pod's view, or None when it no longer exists (replaced, evicted, scaled away)."""
     try:
-        return views.pod_view(await _get_dict("Pod", name, namespace))
+        return views.pod_view((await _own_text_scrubbed("Pod", [await _get_dict("Pod", name, namespace)]))[0])
     except Exception as exc:  # noqa: BLE001
         if api_status(exc) == 404:
             return None
@@ -169,38 +260,38 @@ async def get_replicaset_controller(namespace: str, name: str) -> dict | None:
     return {"kind": ref.get("kind"), "name": ref.get("name")} if ref else None
 
 
-async def get_resize_support() -> dict:
-    """Whether this API server serves in-place pod resize (`pods/resize`), read live from discovery, plus its
-    version for the record. Discovery, not the version number, decides: 1.33/1.34 serve it as beta (on by
-    default), and an alpha cluster with the feature gate off does not serve it at all. Anything unreadable
-    counts as unsupported."""
-    out: dict = {"supported": False, "server_version": None}
+async def get_resize_support(node: str | None = None, kubelet_version: str | None = None, refresh: bool = False) -> dict:
+    """Whether a pod on `node` can be resized in place (see `features.resize_support`): the API server serves
+    `pods/resize` (live discovery) and the InPlacePodVerticalScaling gate is on both on the API server and on that
+    node's kubelet, each read from the component's own metric and from the version only when the metric cannot be
+    read. Anything unreadable counts as unsupported, with the reason. `refresh` (the approval-time check) ignores
+    the cached gate readings."""
+    return await features.resize_support(get_client(), node, kubelet_version, refresh, retry=_retry)
+
+
+async def get_cluster_features(gate: str | None = None, refresh: bool = False, max_nodes: int | None = None) -> dict:
+    """The cluster's feature map (see `features.capability_map`): the relevant features, or the one `gate` asked
+    for, as the API server and (a sample of at most `max_nodes`) the kubelets report them. Read-only; nothing in it
+    is a secret."""
+    nodes_error = None
     try:
-        out["server_version"] = (await _retry(lambda: get_client().server_version())).get("gitVersion")
-    except Exception as exc:  # noqa: BLE001 — the version is informational
-        out["version_error"] = safe_error(exc)
-    try:
-        resources = await _retry(lambda: get_client().core_resources())
-    except Exception as exc:  # noqa: BLE001
-        out["reason"] = f"API discovery (/api/v1) could not be read: {safe_error(exc)}"
-        return out
-    out["supported"] = "pods/resize" in resources
-    if not out["supported"]:
-        out["reason"] = (
-            f"the API server ({out['server_version'] or 'unknown version'}) does not serve pods/resize: in-place "
-            "pod resize needs Kubernetes 1.33 or later (beta in 1.33-1.34, GA from 1.35)"
-        )
-    return out
+        nodes = await list_nodes()
+    except Exception as exc:  # noqa: BLE001 — the API server's gates are still worth answering
+        nodes, nodes_error = [], safe_error(exc)
+    result = await features.capability_map(get_client(), nodes, gate, refresh, max_nodes)
+    if nodes_error:
+        result["sources"]["kubelet_metrics"]["nodes_unreadable"] = {"*": f"the node list could not be read: {nodes_error}"}
+        result["summary"] = features.summary(result)
+    return result
 
 
 async def list_events(namespace: str | None = None, involved_name: str | None = None, since_minutes: int = 60) -> list[dict]:
     """Warning events, newest first. Events expire (an hour by default), so
-    an empty list means "nothing recent was recorded", not "healthy"."""
+    an empty list means "nothing recent was recorded", not "healthy"; `incomplete` when there are more than one listing reads."""
     fields = {"type": "Warning"}
     if involved_name:
         fields["involvedObject.name"] = involved_name
-    raws = await _list_dicts("Event", namespace=namespace, fields=fields)
-    events = [views.event_view(r) for r in raws]
+    events = await _list_reduced("Event", views.event_view, namespace=namespace, fields=fields)
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=since_minutes)
 
     def _when(e):
@@ -210,7 +301,7 @@ async def list_events(namespace: str | None = None, involved_name: str | None = 
             return datetime.min.replace(tzinfo=timezone.utc)
 
     recent = [e for e in events if _when(e) >= cutoff]
-    return sorted(recent, key=_when, reverse=True)
+    return _same_extent(events, sorted(recent, key=_when, reverse=True))
 
 
 # The kubelet's message when a probe restarts a container (checked on test, kubelet v1.36, 2026-11-27):
@@ -223,11 +314,10 @@ async def list_probe_kills(namespace: str | None = None, since_minutes: int = 60
     """Containers the kubelet restarted because a startup or liveness probe failed, from `Killing` events:
     `[{namespace, pod, container, probe, count, last_seen}]`, newest first. Events expire (an hour by default),
     so an empty list means none was recorded recently, not that none happened."""
-    raws = await _list_dicts("Event", namespace=namespace, fields={"reason": "Killing"})
+    events = await _list_reduced("Event", views.event_view, namespace=namespace, fields={"reason": "Killing"})
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=since_minutes)
     out = []
-    for raw in raws:
-        event = views.event_view(raw)
+    for event in events:
         match = _PROBE_KILL.match(str(event.get("message") or ""))
         involved = event.get("involved") or {}
         if not match or involved.get("kind") != "Pod":
@@ -248,7 +338,7 @@ async def list_probe_kills(namespace: str | None = None, since_minutes: int = 60
                 "last_seen": event.get("last_seen"),
             }
         )
-    return sorted(out, key=lambda k: str(k["last_seen"]), reverse=True)
+    return _same_extent(events, sorted(out, key=lambda k: str(k["last_seen"]), reverse=True))
 
 
 async def list_scheduling_events(namespace: str | None = None, since_minutes: int = 30, include_kube_system: bool = True) -> list[dict]:
@@ -262,9 +352,10 @@ async def list_scheduling_events(namespace: str | None = None, since_minutes: in
             continue
         try:
             raws = await _list_dicts("Event", namespace=ns)
+            raws = await _own_text_scrubbed("Event", [r for r in raws if r.get("reason") in wanted])
         except Exception:  # noqa: BLE001 — scheduling context is best-effort
             continue
-        collected.extend(views.event_view(r) for r in raws if r.get("reason") in wanted)
+        collected.extend(views.event_view(r) for r in raws)
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=since_minutes)
     out = []
     for e in collected:
@@ -280,9 +371,9 @@ async def list_scheduling_events(namespace: str | None = None, since_minutes: in
 _LOG_UNAVAILABLE = "unable to retrieve container logs"
 
 
-async def get_pod_log(namespace: str, pod: str, container: str | None = None, previous: bool = True) -> str | None:
+async def get_pod_log(namespace: str, pod: str, container: str | None = None, previous: bool = True, tail_lines: int | None = None) -> str | None:
     """The redacted, bounded tail of a container's log — by default the
-    *previous* (crashed) container's, which is where a crash loop's cause is.
+    *previous* (crashed) container's, which is where a crash loop's cause is. `tail_lines`: how many lines (`_LOG_TAIL_LINES` when not given).
 
     Seen on the test cluster (2026-10-13): when the previous container's log
     file is already gone, the kubelet answers HTTP 200 with the text "unable
@@ -295,7 +386,7 @@ async def get_pod_log(namespace: str, pod: str, container: str | None = None, pr
     async def fetch(prev: bool) -> str | None:
         try:
             text = await _retry(
-                lambda: get_client().pod_log(namespace, pod, container, prev, _LOG_TAIL_LINES, _LOG_MAX_BYTES)
+                lambda: get_client().pod_log(namespace, pod, container, prev, tail_lines or _LOG_TAIL_LINES)
             )
         except Exception:  # noqa: BLE001 — a log tail is optional evidence
             return None
@@ -303,16 +394,25 @@ async def get_pod_log(namespace: str, pod: str, container: str | None = None, pr
             return None
         return text
 
+    # A container can print the Secrets it mounts. Their values are read first: the log is scrubbed of them
+    # literally, and not read at all when they cannot all be read.
+    literals, complete = await PodText(get_client()).values(namespace, pod)
+    if not complete:
+        return POD_TEXT_WITHHELD
     text = await fetch(previous)
     if text is None and previous:
         text = await fetch(False)
-    return bounded(redact_text(text), _LOG_MAX_BYTES) if text else None
+    if not text:
+        return None
+    text = await asyncio.to_thread(scrub_text, text, literals)
+    return carry.shorten(text, _LOG_TAIL_CHARS, "a health report shows the end of a log")
 
 
 async def get_pod_metrics(namespace: str | None = None) -> dict:
     """`{"usage": {"namespace/pod": {container: {cpu, memory}}}}` or a gap marker."""
     try:
-        raws = await _list_dicts("PodMetrics", namespace=namespace)
+        # The metrics API does not page: it answers with every pod, so none is left out here.
+        raws = await _retry(lambda: get_client().list("PodMetrics", namespace, None, None, max_items=10**9))
     except Exception as exc:  # noqa: BLE001
         return {"gap": f"metrics.k8s.io unavailable: {safe_error(exc)}"}
     usage: dict = {}
@@ -369,7 +469,7 @@ async def get_node(name: str) -> dict | None:
 
 async def list_pods_on_node(node: str) -> list[dict]:
     """Every pod bound to `node` (field selector `spec.nodeName`), as views."""
-    return [views.pod_view(r) for r in await _list_dicts("Pod", fields={"spec.nodeName": node})]
+    return [views.pod_view(r) for r in await _own_text_scrubbed("Pod", await _list_dicts("Pod", fields={"spec.nodeName": node}))]
 
 
 async def get_ca_status() -> dict:
@@ -400,12 +500,11 @@ async def get_pvcs(namespace: str, names: list[str]) -> list[dict]:
 async def list_pvcs(namespace: str | None = None) -> list[dict]:
     """`{namespace, name}` of every PVC (in `namespace`, or all). A list the ServiceAccount may not read is empty."""
     try:
-        raws = await _list_dicts("PersistentVolumeClaim", namespace=namespace)
+        return await _list_names("PersistentVolumeClaim", namespace)
     except Exception as exc:  # noqa: BLE001
         if api_status(exc) in (403, 404):
             return []
         raise
-    return [{"namespace": r["metadata"].get("namespace"), "name": r["metadata"].get("name")} for r in raws]
 
 
 async def get_pvc(namespace: str, name: str) -> dict | None:
@@ -542,3 +641,112 @@ async def get_flux_chain(labels: dict, annotations: dict | None = None) -> dict:
         return chain
     chain["source"] = persistence.source_summary(raw, source_ref.get("kind"))
     return chain
+
+
+# ---------------------------------------------------------------- reads of the node, StatefulSet, rollback and CronJob actions
+#
+# Views with the few fields those actions decide on that the shared views do not carry (a node's uid, a pod's
+# emptyDir volumes, a StatefulSet's controlling owner). Still whitelisted: nothing here copies env, args, volume
+# definitions or any Secret.
+
+
+def _controller_ref(raw: dict) -> dict | None:
+    refs = (raw.get("metadata") or {}).get("ownerReferences") or []
+    ref = next((r for r in refs if r.get("controller")), None)
+    return {"kind": ref.get("kind"), "name": ref.get("name"), "uid": ref.get("uid")} if ref else None
+
+
+async def get_node_state(name: str) -> dict | None:
+    """One node as its view plus its uid (a node replaced under the same name is another node), or None when there
+    is no such node."""
+    try:
+        raw = await _get_dict("Node", name)
+    except Exception as exc:  # noqa: BLE001
+        if api_status(exc) == 404:
+            return None
+        raise RuntimeError(f"could not read node {name}: {safe_error(exc)}") from None
+    return {**views.node_view(raw), "uid": (raw.get("metadata") or {}).get("uid")}
+
+
+def node_pod_view(raw: dict) -> dict:
+    """A pod view plus what a drain decides on: `mirror` (a static pod's mirror, which an eviction cannot move) and
+    `empty_dir` (the names of its emptyDir volumes, whose data leaves with it)."""
+    meta, spec = raw.get("metadata") or {}, raw.get("spec") or {}
+    return {
+        **views.pod_view(raw),
+        "mirror": "kubernetes.io/config.mirror" in (meta.get("annotations") or {}),
+        "empty_dir": [v.get("name") for v in spec.get("volumes") or [] if isinstance(v, dict) and "emptyDir" in v],
+    }
+
+
+async def list_node_pods(node: str) -> list[dict]:
+    """Every pod bound to `node`, as `node_pod_view`s."""
+    raws = await _own_text_scrubbed("Pod", await _list_dicts("Pod", fields={"spec.nodeName": node}))
+    return _same_extent(raws, [node_pod_view(raw) for raw in raws])
+
+
+async def get_statefulset(namespace: str, name: str) -> dict:
+    """A StatefulSet's view plus what a scale decides on: its controlling owner (an operator's custom resource sets
+    spec.replicas itself), its first ordinal and its PVC retention policy."""
+    try:
+        raw = await _get_dict("StatefulSet", name, namespace)
+    except Exception as exc:
+        raise RuntimeError(f"could not read StatefulSet {namespace}/{name}: {safe_error(exc)}") from None
+    spec = raw.get("spec") or {}
+    retention = spec.get("persistentVolumeClaimRetentionPolicy") or {}
+    controller = _controller_ref(raw)
+    return {
+        **catalog.get("StatefulSet").view(raw),
+        "controller": {"kind": controller["kind"], "name": controller["name"]} if controller else None,
+        "ordinals_start": (spec.get("ordinals") or {}).get("start", 0),
+        "pvc_retention": {"when_deleted": retention.get("whenDeleted", "Retain"), "when_scaled": retention.get("whenScaled", "Retain")},
+    }
+
+
+async def list_replicasets(namespace: str, deployment: str, selector: dict | str | None = None) -> list[dict]:
+    """The ReplicaSets Deployment `deployment` controls (its revision history), as views. Controlled by its
+    `controller: true` owner reference, not by a name match."""
+    raws = await _list_dicts("ReplicaSet", namespace=namespace, labels=selector or None)
+    out = []
+    for raw in raws:
+        ref = _controller_ref(raw)
+        if ref and ref["kind"] == "Deployment" and ref["name"] == deployment:
+            template_spec = ((raw.get("spec") or {}).get("template") or {}).get("spec") or {}
+            # Whether that revision's pods mount or read a Secret (rolling back to it brings that back); names only here.
+            out.append({**views.replicaset_view(raw), "reads_secrets": bool(pod_secret_refs(template_spec) or template_spec.get("imagePullSecrets"))})
+    return out
+
+
+async def find_workload_autoscaler(namespace: str, name: str, kind: str = "Deployment") -> dict | None:
+    """The HPA or KEDA ScaledObject that scales the `kind` (Deployment or StatefulSet) named `name`, or None."""
+    scaledobjects, hpas = await asyncio.gather(list_scaledobjects(namespace), list_hpas(namespace))
+    return governance.find_autoscaler(name, scaledobjects, hpas, kind)
+
+
+async def get_job(namespace: str, name: str) -> dict | None:
+    """A Job's view plus the uid of its controlling owner (which CronJob made it), or None when it does not exist."""
+    try:
+        raw = await _get_dict("Job", name, namespace)
+    except Exception as exc:  # noqa: BLE001
+        if api_status(exc) == 404:
+            return None
+        raise RuntimeError(f"could not read Job {namespace}/{name}: {safe_error(exc)}") from None
+    controller = _controller_ref(raw)
+    return {**catalog.get("Job").view(raw), "controller": controller}
+
+
+async def get_cronjob_state(namespace: str, name: str) -> dict:
+    """A CronJob's view plus whether the pods of its runs mount or read a Secret (a run started now gets them)."""
+    try:
+        raw = await _get_dict("CronJob", name, namespace)
+    except Exception as exc:
+        raise RuntimeError(f"could not read CronJob {namespace}/{name}: {safe_error(exc)}") from None
+    pod_spec = ((((raw.get("spec") or {}).get("jobTemplate") or {}).get("spec") or {}).get("template") or {}).get("spec") or {}
+    template = (raw.get("spec") or {}).get("jobTemplate") or {}
+    return {
+        **catalog.get("CronJob").view(raw),
+        "reads_secrets": bool(pod_secret_refs(pod_spec) or pod_spec.get("imagePullSecrets")),
+        # With no digest key there is no fingerprint, and the generation stands in.
+        "template_digest": views.job_template_digest(template),
+    }
+

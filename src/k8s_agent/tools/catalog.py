@@ -5,12 +5,11 @@ back to the kind's whitelisted view (`views.py`); the table engine (`table.py`) 
 columns a query can select, filter and sort on. Adding a kind is one entry here, one view, and one RBAC rule
 in docs/examples/k8s-rbac.yaml (and the Helm chart that mirrors it) — no capability changes.
 
-Secrets are deliberately absent, and `refused_kind` names them: Kubernetes returns a Secret's data with every
-get and list, so there is no way to read even their names without the values (II-25173 decision, kept).
-
-Custom resources not listed here are not readable yet. `custom()` below builds a Kind for one found through
-its CustomResourceDefinition, read with the generic, scalar-only `views.custom_view`; no capability uses it
-so far (II-25740: a later step).
+Secrets are deliberately absent from this table: its reads return whitelisted views of raw objects, and a Secret
+has no safe view. Secrets, and every kind this table does not list (custom resources, aggregated APIs, the rest
+of the built-in API), are reached through API discovery instead (`discovery.py`, which builds its Kinds with
+`custom()` below) and only through the client's sanitized verbs, which mask a Secret's values.
+`query_resources` lists them from the API server's own Table (`table_read.py`).
 """
 
 import re
@@ -22,17 +21,20 @@ from urllib.parse import quote
 from . import views
 
 
-# A Kubernetes object name or namespace (DNS-1123 subdomain), an API group, a version, a plural. Names reach
-# `Kind.path` from the model's extraction and the planner's params, so a value like "../../secrets" or
-# "x?dryRun=" must never become part of a request path.
-_SEGMENT = re.compile(r"[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?")
+# One path segment of a request: an object name or namespace, an API group, a version, a plural. Names reach
+# `Kind.path` from the model's output and the planner's params, so a value like "../../secrets" or "x?dryRun="
+# must never become part of a request path. Kubernetes itself only forbids "/", "%", "." and ".." in a name
+# used as a path segment (RBAC names such as `system:node` or `eks:addon-manager` carry ":" and upper case),
+# so this is path safety, not DNS-1123: letters, digits and `-._:@+~`, starting and ending with a letter or
+# digit, at most 253 characters, never "..". Whitespace, "/", "?", "#" and "%" are outside the alphabet.
+_SEGMENT = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._:@+~-]{0,251}[A-Za-z0-9])?")
 
 
 def segment(value: str, what: str = "name") -> str:
-    text = str(value or "")
+    text = value if isinstance(value, str) else ""
     if not _SEGMENT.fullmatch(text) or ".." in text:
         raise ValueError(f"invalid Kubernetes {what} {value!r}")
-    return quote(text, safe="")
+    return quote(text, safe=":@+~")
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,11 @@ class Kind:
     internal: bool = False
     # Subresources the client may address: name -> path suffix.
     subresources: dict = field(default_factory=dict)
+    # Set for a kind resolved through API discovery (`discovery.py`): what the API server says it serves.
+    # A catalog kind leaves them empty; the raw reads in `client.py` accept only those.
+    discovered: bool = False
+    verbs: tuple[str, ...] = ()
+    subresource_verbs: dict = field(default_factory=dict)
 
     @property
     def api_version(self) -> str:
@@ -91,20 +98,73 @@ def _images(template: dict | None) -> str:
     return ", ".join(sorted({c.get("image") or "" for c in (template or {}).get("containers") or []}))
 
 
+def _ended(state: dict) -> str:
+    return state.get("reason") or f"ExitCode:{state.get('exit_code')}"
+
+
+def _starting_status(v: dict) -> str | None:
+    """What `kubectl get` prints while a pod's init containers run (`Init:0/2`, `Init:CrashLoopBackOff`), or None once
+    they are done."""
+    init = v.get("init_containers") or []
+    for i, c in enumerate(init):
+        state = c.get("state") or {}
+        if state.get("state") == "terminated" and not state.get("exit_code"):
+            continue
+        if c.get("sidecar") and state.get("state") == "running":
+            continue
+        if state.get("state") == "terminated":
+            return f"Init:{_ended(state)}"
+        if state.get("state") == "waiting" and state.get("reason") not in (None, "PodInitializing"):
+            return f"Init:{state['reason']}"
+        return f"Init:{i}/{len(init)}"
+    return None
+
+
+def pod_status(v: dict) -> str | None:
+    """A pod's STATUS as `kubectl get` prints it: why its first container in trouble waits or ended, else its phase."""
+    conditions = {c.get("type"): c.get("status") for c in v.get("conditions") or []}
+    over = v.get("phase") in ("Succeeded", "Failed")
+    if v.get("deleting") and not over:
+        return "Unknown" if v.get("reason") == "NodeLost" else "Terminating"
+    starting = _starting_status(v)
+    if starting and conditions.get("Initialized") != "True":
+        return starting
+    status, running = v.get("reason") or v.get("phase"), False
+    for c in reversed(v.get("containers") or []):
+        state = c.get("state") or {}
+        if state.get("state") == "waiting" and state.get("reason"):
+            status = state["reason"]
+        elif state.get("state") == "terminated":
+            status = _ended(state)
+        elif state.get("state") == "running" and c.get("ready"):
+            running = True
+    if status == "Completed" and running:
+        return "Running" if conditions.get("Ready") == "True" else "NotReady"
+    return status
+
+
+def pod_containers(v: dict) -> dict:
+    """`{ready, total, restarts}` of a pod as `kubectl get` counts them: its containers and its sidecars, and the restarts
+    of its init containers as long as they run."""
+    long_running = [*(v.get("containers") or []), *(c for c in v.get("init_containers") or [] if c.get("sidecar"))]
+    sidecars = len(long_running) - len(v.get("containers") or [])
+    counted = (v.get("init_containers") or []) if _starting_status(v) else long_running
+    return {
+        "ready": sum(1 for c in long_running if c.get("ready")),
+        "total": len(v.get("images") or v.get("containers") or []) + sidecars,
+        "restarts": sum(int(c.get("restart_count") or 0) for c in counted),
+    }
+
+
 def _pod_row(v: dict) -> dict:
-    containers = v.get("containers") or []
-    ready = sum(1 for c in containers if c.get("ready"))
-    waiting = next(
-        ((c.get("state") or {}).get("reason") for c in containers if (c.get("state") or {}).get("state") == "waiting"),
-        None,
-    )
+    containers = pod_containers(v)
     return {
         "namespace": v.get("namespace"),
         "name": v.get("name"),
-        "status": waiting or ("Terminating" if v.get("deleting") else v.get("reason") or v.get("phase")),
+        "status": pod_status(v),
         "phase": v.get("phase"),
-        "ready": f"{ready}/{len(v.get('images') or containers)}",
-        "restarts": sum(c.get("restart_count") or 0 for c in containers),
+        "ready": f"{containers['ready']}/{containers['total']}",
+        "restarts": containers["restarts"],
         "node": v.get("node_name"),
         "owner_kind": v.get("owner_kind"),
         "owner": v.get("owner_name"),
@@ -420,9 +480,8 @@ _ALL = [
 
 KINDS: dict[str, Kind] = {k.name: k for k in _ALL}
 # Container is not an API kind: one row per container of every matching Pod, joined with metrics.k8s.io
-# usage (see table.container_rows). It is what "CPU and memory limits and usage of every pod" asks for.
+# usage (see table.container_rows). It is what "CPU and memory limits of every pod" asks for; a Pod row has usage too.
 CONTAINER = "Container"
-_REFUSED = {"secret", "secrets"}
 
 
 def _index() -> dict[str, str]:
@@ -446,10 +505,6 @@ def resolve(name: str | None) -> str | None:
     return _ALIASES.get(str(name).strip().lower())
 
 
-def refused_kind(name: str | None) -> bool:
-    return bool(name) and str(name).strip().lower() in _REFUSED
-
-
 def get(name: str) -> Kind:
     try:
         return KINDS[name]
@@ -457,13 +512,42 @@ def get(name: str) -> Kind:
         raise ValueError(f"unknown kind {name!r}") from None
 
 
+def by_resource(group: str, plural: str) -> str | None:
+    """The catalog kind a resource found through API discovery already is (`deployments` in `apps`), so that
+    naming a kind with its group still gets its hand-written columns; None when the table has no queryable kind for it."""
+    return next((k.name for k in _ALL if not k.internal and k.row is not None and k.group == group and k.plural == plural), None)
+
+
 def queryable() -> list[str]:
     """Kinds the model may name in a query, Container first."""
     return [CONTAINER] + [k.name for k in _ALL if not k.internal and k.row is not None]
 
 
-def custom(group: str, version: str, plural: str, kind_name: str, namespaced: bool) -> Kind:
-    """A Kind for a custom resource found through its CustomResourceDefinition."""
-    for value, what in ((group, "API group"), (version, "API version"), (plural, "resource")):
+def custom(
+    group: str,
+    version: str,
+    plural: str,
+    kind_name: str,
+    namespaced: bool,
+    verbs: tuple[str, ...] = (),
+    subresources: dict | None = None,
+) -> Kind:
+    """A Kind for a resource found through API discovery: a custom resource, an aggregated API, or a built-in
+    kind this table has no view for. `subresources` is name -> verbs, as discovery lists them."""
+    for value, what in ((version, "API version"), (plural, "resource"), *(((group, "API group"),) if group else ())):
         segment(value, what)
-    return Kind(kind_name, group, version, plural, namespaced, views.custom_view, _custom_row)
+    for name in subresources or {}:
+        segment(name, "subresource")
+    return Kind(
+        kind_name,
+        group,
+        version,
+        plural,
+        namespaced,
+        views.custom_view,
+        _custom_row,
+        subresources={name: name for name in subresources or {}},
+        discovered=True,
+        verbs=tuple(verbs),
+        subresource_verbs={name: tuple(v) for name, v in (subresources or {}).items()},
+    )

@@ -5,7 +5,6 @@ import httpx
 import structlog
 from fastapi import FastAPI
 
-from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes.agent_card_routes import create_agent_card_routes
 from a2a.server.routes.fastapi_routes import add_a2a_routes_to_fastapi
 from a2a.server.routes.jsonrpc_routes import create_jsonrpc_routes
@@ -17,12 +16,21 @@ from a2a.server.tasks import (
 
 from common import tracing
 from common.a2a_server.agent_card import build_agent_card
-from common.a2a_server.auth import ApiKeyCallContextBuilder, ApiKeyMiddleware
-from common.a2a_server.executor import AriAgentExecutor
+from common.a2a_server.audit import AuditLog
+from common.a2a_server.auth import ApiKeyCallContextBuilder, ApiKeyMiddleware, Authenticator
+from common.a2a_server.switch import WritesSwitch
+from common.a2a_server.executor import AriAgentExecutor, ConfigRequiredContextBuilder
+from common.a2a_server.publishing import Publishing
 from common.a2a_server.reconciler import reconcile_unfinished_tasks
+from common.a2a_server.request_handler import AriRequestHandler
 from common.a2a_server.task_store import build_task_store
 from common.orchestration.temporal_client import data_converter_from_settings
 from common.settings import get_settings
+
+
+# How long the SDK keeps a task that waits for a person in memory, its artifacts included. After that a confirmation is
+# answered from the task store.
+_PAUSED_TASK_IN_MEMORY_SECONDS = 600
 
 
 def create_app() -> FastAPI:
@@ -52,15 +60,26 @@ def create_app() -> FastAPI:
         config_store=push_config_store,
     )
 
-    request_handler = DefaultRequestHandler(
-        agent_executor=AriAgentExecutor(),
+    # Entry security (docs/DEVELOPER_GUIDE.md §11). With none of its settings set this is the
+    # x-api-key check alone. Built here, before anything is served, so a control that cannot work
+    # (the k8s kind with no real API key, a lockout without a window) stops the process from
+    # starting instead of failing open or failing every request.
+    audit = AuditLog(settings.agent_audit_log)
+    authenticator = Authenticator(settings, audit)
+    writes = WritesSwitch(settings.agent_writes_enabled, settings.agent_writes_switch_file)
+
+    publishing = Publishing()
+    request_handler = AriRequestHandler(
+        agent_executor=AriAgentExecutor(writes=writes, audit=audit, task_store=task_store, publishing=publishing),
         task_store=task_store,
         agent_card=agent_card,
         push_config_store=push_config_store,
         push_sender=push_sender,
+        request_context_builder=ConfigRequiredContextBuilder(),
+        interrupted_task_timeout=_PAUSED_TASK_IN_MEMORY_SECONDS,
     )
 
-    context_builder = ApiKeyCallContextBuilder()
+    context_builder = ApiKeyCallContextBuilder(authenticator)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -69,7 +88,7 @@ def create_app() -> FastAPI:
         # the Temporal client is first built.
         data_converter_from_settings(settings)
         tracing.init_tracing(settings.agent_name, settings.trace_server_url, settings.environment)
-        reconcile = asyncio.create_task(reconcile_unfinished_tasks(task_store))
+        reconcile = asyncio.create_task(reconcile_unfinished_tasks(task_store, publishing))
         try:
             yield
         finally:
@@ -79,7 +98,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.agent_name,
         description=agent_card.description,
-        version="0.1.0",
+        version=agent_card.version,
         lifespan=lifespan,
     )
 
@@ -96,9 +115,14 @@ def create_app() -> FastAPI:
         jsonrpc_routes=jsonrpc_routes,
         rest_routes=rest_routes,
     )
-    # Every A2A operation needs a key; the agent card and /healthz do not. See auth.py for why this
-    # is a middleware and not only the context builder.
-    app.add_middleware(ApiKeyMiddleware, protected=[*jsonrpc_routes, *rest_routes])
+    # Every A2A operation needs a credential; the agent card and /healthz do not. See auth.py for
+    # why this is a middleware and not only the context builder.
+    app.add_middleware(
+        ApiKeyMiddleware,
+        protected=[*jsonrpc_routes, *rest_routes],
+        authenticator=authenticator,
+        jsonrpc=jsonrpc_routes,
+    )
 
     @app.get("/healthz")
     async def healthz():

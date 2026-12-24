@@ -3,6 +3,7 @@
 pure so it can safely run in Temporal's workflow sandbox.
 """
 
+import inspect
 import asyncio
 import os
 from dataclasses import replace
@@ -112,7 +113,11 @@ async def plan_task(payload: dict) -> dict:
     steps = plan.steps
     default_step_policy = get_agent_meta().default_step_policy
     if default_step_policy:
-        steps = default_step_policy(plan, payload["config"].get("options", {}))
+        # A policy that takes a third argument also gets the request (the k8s kind routes some reads by its words).
+        if len(inspect.signature(default_step_policy).parameters) >= 3:
+            steps = default_step_policy(plan, payload["config"].get("options", {}), payload["prompt"])
+        else:
+            steps = default_step_policy(plan, payload["config"].get("options", {}))
     steps = _without_confirm_capability(steps)
 
     enriched_steps = []

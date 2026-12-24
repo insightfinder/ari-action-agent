@@ -103,7 +103,7 @@ async def test_propose_pauses_then_the_confirmed_proposal_is_applied(k8s_kind, m
     # The planner tries to sneak in the mutating step; the step policy must drop it.
     llm = _LLM(
         plan={"steps": [{"capability": "propose_change"}, {"capability": "apply_approved_change"}], "rationale": "scale"},
-        change={"action": "scale_replicas", "replicas": 5, "replicas_quote": "to 5 replicas"},
+        change={"action": "scale", "replicas": 5, "replicas_quote": "to 5 replicas"},
     )
     monkeypatch.setattr(planner, "complete", llm)
     monkeypatch.setattr(llm_client, "complete", llm)
@@ -114,7 +114,7 @@ async def test_propose_pauses_then_the_confirmed_proposal_is_applied(k8s_kind, m
     assert first["status"] == "needs_approval"
     assert list(first["data"]) == ["find_workload", "propose_change"]
     pending = first["pending_action"]
-    assert pending["action"] == "scale_replicas" and pending["replicas"] == 5
+    assert pending["action"] == "scale" and pending["replicas"] == 5
     assert [p["dry_run"] for p in fake.patches] == [True]
 
     # What the A2A executor hands back after the artifact round-trip.
@@ -142,7 +142,7 @@ async def test_a_refusal_completes_without_changing_anything(k8s_kind, monkeypat
     monkeypatch.setattr(write, "get_client", lambda: fake)
     llm = _LLM(
         plan={"steps": [{"capability": "find_workload"}, {"capability": "propose_change"}]},
-        change={"action": "scale_replicas", "replicas": 4, "replicas_quote": "to 4"},
+        change={"action": "scale", "replicas": 4, "replicas_quote": "to 4"},
     )
     monkeypatch.setattr(planner, "complete", llm)
     monkeypatch.setattr(llm_client, "complete", llm)
@@ -169,7 +169,7 @@ async def _propose_then_approve(monkeypatch, apply_run) -> tuple[dict, "_LLM"]:
     monkeypatch.setattr(write, "get_client", lambda: fake)
     llm = _LLM(
         plan={"steps": [{"capability": "propose_change"}], "rationale": "scale"},
-        change={"action": "scale_replicas", "replicas": 5, "replicas_quote": "to 5 replicas"},
+        change={"action": "scale", "replicas": 5, "replicas_quote": "to 5 replicas"},
     )
     monkeypatch.setattr(planner, "complete", llm)
     monkeypatch.setattr(llm_client, "complete", llm)
@@ -280,3 +280,61 @@ async def test_a_pod_someone_else_deleted_before_the_approval_is_reported_as_not
     assert checks == [1]
     assert not [d for d in fake.deletes if not d["dry_run"]]
     assert "pod checkout-1 no longer exists" in llm.prompts[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_request_about_no_workload_is_proposed_and_applied_as_generic_operations(k8s_kind, monkeypatch):
+    """A request to "create namespace team-a" resolves to no workload, still reaches propose_change (the step policy
+    puts find_workload first, which returns no resolution without refusing), pauses with a kube_operations
+    proposal that has no namespace, and the confirmed proposal runs from its sealed operations."""
+    import common.llm.client as llm_client
+    import common.planner as planner
+    from k8s_agent.tools import kube_read, read, rollout, sealing, typed_objects, write
+
+    fake = fx.FakeClient({**k8s_tests._cluster(), "Namespace": [{"kind": "Namespace", "metadata": {"name": "shop", "uid": "uid-ns-shop"}}]})
+    for module in (read, write, kube_read, typed_objects):
+        monkeypatch.setattr(module, "get_client", lambda: fake)
+    monkeypatch.setattr(rollout, "POLL_SECONDS", 0)
+    monkeypatch.setenv(sealing.KEY_ENV, "test-sealing-key-0123456789-abcdefghij")  # gitleaks:allow
+    operations = [
+        {"verb": "create", "kind": "Namespace", "name": "team-a", "body": {}},
+        {"verb": "create", "kind": "Secret", "namespace": "team-a", "name": "api", "body": {"stringData": {"password": "p4ss-LITERAL-77"}}},
+    ]
+
+    class LLM(_LLM):
+        async def __call__(self, llm, system, user):
+            self.prompts.append(system + user)
+            if "planning stage" in system:
+                return json.dumps(self.plan)
+            if "exact Kubernetes API operations" in system:
+                return "OPERATIONS_JSON: " + json.dumps({"operations": operations})
+            if "workloads" in system and "RESOLUTION_JSON" in user:
+                return 'RESOLUTION_JSON: {"scope": null, "confident": false, "candidates": []}'
+            return "Final answer."
+
+    llm = LLM(plan={"steps": [{"capability": "propose_change"}], "rationale": "create"}, change={})
+    monkeypatch.setattr(planner, "complete", llm)
+    monkeypatch.setattr(llm_client, "complete", llm)
+    config = {"llm": {"provider": "openai", "api_key": "sk-test", "model": "gpt-x"}, "options": {}}
+
+    first = await _run({"prompt": "create namespace team-a with a secret api, password p4ss-LITERAL-77", "history": [], "config": config, "confirmed_action": None})
+    assert first["status"] == "needs_approval" and list(first["data"]) == ["find_workload", "propose_change"]
+    assert first["data"]["find_workload"]["resolution"] is None
+    pending = first["pending_action"]
+    assert pending["action"] == "kube_operations" and pending["namespace"] is None and pending["risk_tier"] == "high"
+    assert [t["kind"] for t in pending["targets"]] == ["Namespace", "Secret"] and [r["status"] for r in pending["dry_run"]] == ["ok", "not_dry_runnable"]  # a Secret's data is never dry-run
+    assert "p4ss-LITERAL-77" not in json.dumps(first["data"]["propose_change"]) and not fake.objects.get("Secret")
+    # The response model is given neither the ciphertext nor its digest.
+    respond = llm.prompts[-1]
+    assert pending["sealed_operations"] not in respond and pending["operations_digest"] not in respond and "operations_display" in respond
+
+    second = await _run({"prompt": "approved", "history": [], "config": config, "confirmed_action": fx.a2a_round_trip(pending)})
+    assert second["status"] == "completed" and list(second["data"]) == ["apply_approved_change"]
+    result = second["action_result"]
+    assert result["status"] == "succeeded" and result["applied"]["done"] == 2 and result["kubernetes_change"] is True
+    fx.a2a_round_trip(result)
+    assert [n["metadata"]["name"] for n in fake.objects["Namespace"]] == ["shop", "team-a"]
+    import base64
+
+    assert base64.b64decode(fake.objects["Secret"][0]["data"]["password"]).decode() == "p4ss-LITERAL-77"
+    assert "p4ss-LITERAL-77" not in json.dumps(second)

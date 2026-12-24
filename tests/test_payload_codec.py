@@ -1,5 +1,6 @@
 import base64
 import json
+import lzma
 import sys
 from pathlib import Path
 
@@ -9,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from temporalio.api.common.v1 import Payload  # noqa: E402
 
+from common.orchestration import payload_codec  # noqa: E402
 from common.orchestration.payload_codec import EncryptionCodec  # noqa: E402
 from common.orchestration.temporal_client import _data_converter  # noqa: E402
 
@@ -260,3 +262,50 @@ async def test_the_trace_license_is_masked_and_the_rest_of_the_trace_block_is_no
     assert trace["trace_admin_user_license"].startswith("enc:v1:")
     assert trace["trace_project"] == "acme-MCP-Anthropic-x-x-LLM"
     assert trace["trace_admin_user"] == "acme-admin"
+
+
+@pytest.mark.asyncio
+async def test_a_large_payload_is_masked_then_compressed_and_comes_back_whole():
+    codec = EncryptionCodec(_key())
+    rows = [[f"pod-{i}", i, "Running"] for i in range(40_000)]
+    original = _json_payload({"config": {"llm": {"api_key": "sk-ant-secret"}}, "table": rows, "data": {"table": rows}})
+
+    [encoded] = await codec.encode([original])
+    [decoded] = await codec.decode([encoded])
+
+    assert encoded.metadata["encoding"] == b"binary/xz" and len(encoded.data) < len(original.data) / 8
+    inner = Payload.FromString(lzma.decompress(encoded.data))
+    assert inner.metadata["encoding"] == b"json/plain" and b"sk-ant-secret" not in inner.data
+    assert json.loads(decoded.data) == json.loads(original.data)
+
+
+@pytest.mark.asyncio
+async def test_a_payload_that_unpacks_to_too_much_or_is_cut_short_is_refused(monkeypatch):
+    codec = EncryptionCodec(_key())
+    [encoded] = await codec.encode([_json_payload({"log": "x" * 1_000_000})])
+    cut = Payload(metadata=encoded.metadata, data=encoded.data[:-20])
+    with pytest.raises(ValueError, match="incomplete"):
+        await codec.decode([cut])
+
+    monkeypatch.setattr(payload_codec, "MAX_UNPACKED_BYTES", 500_000)
+    with pytest.raises(ValueError, match="unpacks to more than"):
+        await codec.decode([encoded])
+    with pytest.raises(ValueError, match="can be read back"):
+        await codec.encode([_json_payload({"log": "x" * 1_000_000})])
+
+
+@pytest.mark.asyncio
+async def test_a_payload_with_nothing_masked_is_returned_without_being_parsed(monkeypatch):
+    codec = EncryptionCodec(_key())
+    plain = _json_payload({"message": "ok", "rows": [[i, "Running"] for i in range(60_000)]})
+    masked = _json_payload({"api_key": "sk-ant-secret"})
+    [large, secret] = await codec.encode([plain, masked])
+
+    walked = []
+    walk = payload_codec._walk
+    monkeypatch.setattr(payload_codec, "_walk", lambda obj, fn: walked.append(obj) or walk(obj, fn))
+    [whole, opened] = await codec.decode([large, secret])
+
+    assert large.metadata["encoding"] == b"binary/xz" and json.loads(whole.data) == json.loads(plain.data)
+    assert json.loads(opened.data) == {"api_key": "sk-ant-secret"}
+    assert all("rows" not in obj for obj in walked if isinstance(obj, dict)) and walked

@@ -14,6 +14,16 @@ from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+# The key a process accepts when nothing configures one: local development only.
+DEFAULT_DEV_API_KEY = "change-me-dev-key"
+# Where a process nobody configured says it lives.
+DEFAULT_PUBLIC_URL = "http://localhost:8000"
+
+
+def _csv(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -50,13 +60,52 @@ class Settings(BaseSettings):
     allow_plaintext_temporal_payloads: bool = False
 
     # Inbound auth: API keys this agent accepts on `x-api-key`.
-    agent_api_keys: str = "change-me-dev-key"
+    agent_api_keys: str = DEFAULT_DEV_API_KEY
+
+    # --- Entry security (common/a2a_server; docs/DEVELOPER_GUIDE.md §11) ---
+    # Every control below is off by default, except that the k8s kind does not start with the
+    # development API key or with no API key.
+
+    # Removed settings, read only so that a deployment still setting one does not start
+    # (auth.py): signed request tokens and signed approvals are gone, and a process that
+    # relied on them must not start answering to API keys instead without anyone noticing.
+    agent_auth_mode: str = ""
+    agent_jwt_public_keys: str = ""
+    agent_jwt_public_keys_file: str = ""
+    agent_approval_public_keys: str = ""
+    agent_approval_public_keys_file: str = ""
+
+    # More API keys, from a file (a mounted Secret): one entry per line or
+    # comma-separated, `#` starts a comment. Re-read when the file changes.
+    # With it set, the built-in development key is no longer accepted.
+    agent_api_keys_file: str = ""
+    # true: every entry (env and file) is `<id>:<key>`, split at the first
+    # colon; the id names the caller in the audit log. Off by default because
+    # an existing key may itself contain a colon.
+    agent_api_key_ids: bool = False
+    # Proxies (CIDRs, comma-separated) whose X-Forwarded-For is believed when
+    # working out the client address. Empty: the TCP peer is the client.
+    agent_trusted_proxy_cidrs: str = ""
+    # Failed authentications from one client address within the window before
+    # that address is locked out. 0 turns the limit off. Counted in memory,
+    # so per API replica.
+    agent_auth_max_failures: int = 0
+    agent_auth_failure_window_seconds: float = 60
+    agent_auth_lockout_seconds: float = 300
+
+    # Kill switch for confirmations. The file (a mounted ConfigMap key holding
+    # true/false) is read on every confirmation; both must allow writes.
+    agent_writes_enabled: bool = True
+    agent_writes_switch_file: str = ""
+
+    # One `a2a_audit` log event per request and per task decision.
+    agent_audit_log: bool = False
 
     agent_name: str = "ARI On-Call Agent"
 
     commit_author_name: str = "ARI Agent"
     commit_author_email: str = "support@insightfinder.com"
-    agent_public_url: str = "http://localhost:8000"
+    agent_public_url: str = DEFAULT_PUBLIC_URL
 
     sandbox_root: str = "/tmp/ari-agent-sandbox"
 
@@ -142,8 +191,38 @@ class Settings(BaseSettings):
         return self.temporal_interactive_task_queue or f"{self.temporal_task_queue}-interactive"
 
     @property
-    def api_key_set(self) -> set[str]:
-        return {k.strip() for k in self.agent_api_keys.split(",") if k.strip()}
+    def removed_security_settings(self) -> list[str]:
+        """The removed entry-security settings this process was still given."""
+        found = [] if self.agent_auth_mode.strip().lower() in ("", "api_key") else ["AGENT_AUTH_MODE"]
+        found += [
+            name
+            for name, value in (
+                ("AGENT_JWT_PUBLIC_KEYS", self.agent_jwt_public_keys),
+                ("AGENT_JWT_PUBLIC_KEYS_FILE", self.agent_jwt_public_keys_file),
+                ("AGENT_APPROVAL_PUBLIC_KEYS", self.agent_approval_public_keys),
+                ("AGENT_APPROVAL_PUBLIC_KEYS_FILE", self.agent_approval_public_keys_file),
+            )
+            if value.strip()
+        ]
+        return found
+
+    @property
+    def trusted_proxy_cidrs(self) -> list[str]:
+        return _csv(self.agent_trusted_proxy_cidrs)
+
+    @property
+    def entry_security_configured(self) -> bool:
+        """Whether any entry-security setting differs from its default: this is a deployment
+        someone is securing, not a process started with nothing set."""
+        return bool(
+            self.agent_api_keys_file.strip()
+            or self.agent_api_key_ids
+            or self.trusted_proxy_cidrs
+            or self.agent_auth_max_failures > 0
+            or not self.agent_writes_enabled
+            or self.agent_writes_switch_file.strip()
+            or self.agent_audit_log
+        )
 
 
 @lru_cache

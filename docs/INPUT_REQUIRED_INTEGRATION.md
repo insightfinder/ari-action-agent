@@ -186,36 +186,31 @@ looks at it — see `docs/design.md` §5b).
 - **Resolves correctly** → `execute_action` runs, and the completed Task
   (now back to `TASK_STATE_COMPLETED`/`TASK_STATE_FAILED`, whichever the
   trigger actually resulted in) carries an `action_result` artifact.
-- **The id doesn't resolve** (typo, wrong task_id, already handled, or an
-  in-memory task store lost it across a process restart) → the Task goes
-  straight to `TASK_STATE_FAILED` with a message explaining why, rather
-  than silently falling through to normal planning. Don't retry the same
-  confirm blindly — if it didn't resolve once, it won't resolve again;
-  ask the agent to propose the action fresh instead.
+- **The id doesn't resolve** (a typo, or an id of another task) → the
+  confirmation is refused with a message explaining why; nothing runs, and
+  the task stays at `TASK_STATE_INPUT_REQUIRED` with its proposal
+  unchanged. A task the server no longer has (an in-memory task store after
+  a process restart) is HTTP 404 `TASK_NOT_FOUND`. Don't retry the same
+  confirm blindly — if it didn't resolve once, it won't resolve again.
 - **More than 30 minutes passed** since the proposal → rejected as stale
   (`execute_action`'s own check, independent of and in addition to the
   confirm mechanism itself) — same "propose it again" recovery.
-- **Sending a plain "yes" instead of the structured field does
+- **Sending a plain "yes" instead of the structured field confirms
   nothing** — there is no code path that turns free text into a
   confirmation of either action. This is deliberate (`docs/design.md`
-  §5b's layer 3) — if your integration only sends text, the proposed
-  action will simply never execute, and the task will just stay at
-  `INPUT_REQUIRED`.
+  §5b's layer 3). The text is an ordinary message: it starts another run on
+  the task, and when that run ends (`COMPLETED` or `FAILED`) the task is
+  closed and the proposal can no longer be confirmed. Send only the
+  structured field, or nothing.
 
 ## 6. Declining
 
 Use the standard A2A operation: `POST /tasks/{id}:cancel` (already
 documented in `docs/DEVELOPER_GUIDE.md` §6) — this *is* the decline
-signal, no new field or endpoint needed. Verified live against a real
-Temporal dev server, using the actual `AriAgentExecutor.cancel()` code
-(not just the raw Temporal client): calling it against a task_id whose
-run already completed with `needs_approval` produces a clean
-`TASK_STATE_CANCELED` status update, with no exception — even though the
-underlying Temporal workflow execution itself finished normally rather
-than being "still running and blocked" (an earlier version of this
-section assumed cancelling that would fail; it doesn't, and the earlier
-claim that there's no decline signal at all was simply wrong — worth
-saying plainly rather than quietly editing away).
+signal, no new field or endpoint needed. The paused task becomes
+`TASK_STATE_CANCELED`, although the underlying Temporal workflow execution
+has already finished normally (with `needs_approval`) and has nothing left
+to stop.
 
 ```
 POST /tasks/{task_id}:cancel
@@ -231,37 +226,35 @@ cancel). These are two independent state machines by design — the A2A
 Task's status is what any caller actually observes, and that's the one
 `:cancel` updates.
 
-**One real edge case, also verified live:** cancelling a `task_id` that
-was **never started at all** (a typo, or the wrong id entirely) behaves
-differently — it raises rather than silently succeeding
-(`temporalio.service.RPCError: workflow not found for ID: ...`). Since
-`AriAgentExecutor.cancel()` has no try/except around this, a bogus
-`task_id` will surface as an error rather than a clean cancellation.
-This is pre-existing behavior of the general `:cancel` operation (not
-specific to the confirm-gate work), and only matters if your integration
-might call cancel against an id it never actually got back from a real
-`message/send` — the ids you'd use for a real decline always came from
-a real paused task, so this shouldn't come up in normal use.
+Cancelling a `task_id` the server does not know (a typo, or the wrong id
+entirely) is HTTP 404 `TASK_NOT_FOUND`.
 
 ## 7. Edge cases worth knowing about
 
 - **A second, unrelated message on the same paused `task_id`** (not a
   confirm — some other question or request) is accepted normally and
-  runs an ordinary new planning turn; it doesn't automatically continue
-  or cancel the pending proposal, which just keeps waiting.
-- **Sending the same `confirm_pending_action` twice**, after the first
-  one already resolved the task to a terminal state, will very likely
-  be refused outright at the SDK level (a terminal-state task refuses a
-  further `message/send` for that `task_id`) — verified this refusal
-  exists for the general terminal-state case, but the exact behavior for
-  two *concurrent* confirms racing each other before either completes
-  has not been specifically verified. Don't rely on a specific outcome
-  here: send one confirm and wait for its result before considering a
-  retry.
-- **This only works within one running server process.** `InMemoryTaskStore`
-  doesn't persist across a restart — a paused task lost to a restart
-  can't be resumed; you'd get the "could not find a pending action"
-  failure from §5 if you tried.
+  runs an ordinary new planning turn. It does not confirm the pending
+  proposal, and when that turn ends the task (`COMPLETED` or `FAILED`),
+  the proposal can no longer be confirmed. Ask unrelated things in a new
+  task.
+- **Sending the same `confirm_pending_action` twice** runs the change
+  once. The confirmation is recorded on the task before the change
+  starts, and what the repeat gets depends on when it arrives:
+  - while the task still waits, or at the same moment as the first one
+    at the same API process: it is refused with "This confirmation was
+    refused and nothing was changed: this pending action has already
+    been confirmed once.", and the task is not failed;
+  - while the change is running: it starts nothing and is answered with
+    the task as it is;
+  - after the task ended: the A2A SDK refuses it (HTTP 400, "terminal
+    state").
+
+  Wait for the answer to the first confirmation instead of sending it
+  again. The rare case of a confirmation recorded but never started is
+  in [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md), section 11.
+- **A paused task survives a server restart only with a persistent task
+  store** (`TASK_STORE_ROOT`). With the in-memory store it is lost, and a
+  confirmation of it is HTTP 404 `TASK_NOT_FOUND`.
 - **Once declined (cancelled), it's final** — `TASK_STATE_CANCELED` is a
   terminal state, so a later confirm attempt against that same `task_id`
   will be refused, not silently re-open the proposal. Propose it again
@@ -274,7 +267,7 @@ a real paused task, so this shouldn't come up in normal use.
 | Pause mechanism | Hard: real `TASK_STATE_INPUT_REQUIRED` | None: the task completes |
 | How you confirm | Structured `confirm_pending_action: {"id": ...}` field, same `task_id` | Nothing to confirm |
 | Who decides it's a confirmation | Deterministic server-side artifact lookup, no LLM | — |
-| Free-text "yes" alone | Does nothing | — |
+| Free-text "yes" alone | Confirms nothing (an ordinary message, see §5) | — |
 
 See `docs/design.md` §5b for the design behind the hard gate.
 

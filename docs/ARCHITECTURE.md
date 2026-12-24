@@ -38,11 +38,13 @@ src/
     meta.py
 
   k8s_agent/           the Kubernetes agent kind — same shape, no opencode
-    capabilities/      find_workload, check_health, query_resources, propose_change, apply_approved_change
+    capabilities/      find_workload, check_health, query_resources, read_resources, propose_change, apply_approved_change
     actions/           one spec per kind of change (operations, drift, verify, tier); registry in __init__.py
-    tools/             catalog.py (every kind: REST path, view, table row), client.py (in-cluster
-                        ServiceAccount, one generic request path), read.py, write.py, rollout.py,
-                        views.py + redact.py (what may leave the cluster), pure rule modules
+    tools/             catalog.py (the kinds with a view of their own), discovery.py (every other kind the
+                        API server serves), client.py (in-cluster ServiceAccount, one generic request path),
+                        read.py, kube_read.py (kubectl's reads), write.py, operations.py (sealed
+                        operations), rollout.py, views.py + redact.py (what may leave the cluster), pure
+                        rule modules
     schemas.py
     meta.py
 
@@ -149,6 +151,18 @@ whatever it actually is). In the order you'd naturally hit them:
   - `planner_description`, `planner_domain_guidance`,
     `planner_fallback_steps` — steer the shared planner
     (`common/planner.py`) without it knowing anything about this kind.
+    `planner_retries` (default 0) asks the model again that many times
+    when its answer is not a plan, before the fallback steps run.
+  - `default_step_policy` — `(plan, options) -> steps`, applied to the
+    planner's answer for what prompt wording alone cannot guarantee. A
+    policy with a third parameter also gets the request's prompt (the k8s
+    kind uses it to keep a plan to what the request asks for).
+  - `prompt_view` — a function that returns what of the step results goes
+    into the response step's prompt, for a kind whose results can be too
+    large for one. `None` (the default): all of them.
+  - `version` — the Agent Card's `version`, the version of this kind's
+    contract with its callers. Raise it when what a caller sends or reads
+    changes.
   - `respond_domain_note` — one clause slotted into the shared `respond`
     capability's system prompt.
   - `artifacts` — `{"artifact_name": "capability.result_key"}` — which

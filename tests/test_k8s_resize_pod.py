@@ -97,10 +97,13 @@ async def test_a_resize_back_to_the_template_value_has_nothing_to_persist(cluste
     assert "already holds these values" in pa["persistence"]["reason"]
 
 
-async def test_memory_is_refused_in_place_unless_the_container_restarts_for_it(cluster):
-    result = await _propose(cluster, "resize pod checkout-1 in place: memory limit 3Gi", _MEM_LIMIT)
-    assert "memory resizePolicy NotRequired" in result["refusal"]["reason"]
-    assert "pending_action" not in result
+async def test_memory_without_a_restart_policy_is_proposed_with_a_risk(cluster):
+    # Memory without RestartContainer is a risk, not a refusal: only what the API server itself rejects is refused
+    # (tests/test_k8s_features.py, per version).
+    _set_limits(cluster, memory="2Gi")
+    pa = (await _propose(cluster, "resize pod checkout-1 in place: memory limit 3Gi", _MEM_LIMIT))["pending_action"]
+    [risk] = [r for r in pa["risks"] if "memory resizePolicy NotRequired" in r["message"]]
+    assert risk["level"] == "medium" and "without a restart" in risk["message"] and pa["risk_tier"] == "medium"
 
 
 async def test_memory_with_restart_container_is_proposed_as_medium(cluster):
@@ -151,11 +154,14 @@ async def test_an_old_kubelet_on_the_pods_node_is_refused(cluster):
     assert "runs kubelet v1.32.4-eks-1" in result["refusal"]["reason"]
 
 
-async def test_a_request_increase_must_fit_the_pods_own_node(cluster):
+async def test_a_request_increase_beyond_the_pods_own_node_is_proposed_as_a_high_risk(cluster):
     # node-a: 7910m allocatable, 910m (ds-a) + 500m (checkout-1) + 500m (worker-1) requested -> 6000m free.
     change = _change(action="resize_pod", pod="checkout-1", container="app", resources={"requests": {"cpu": {"value": "7", "quote": "cpu request 7"}}, "limits": {"cpu": {"value": "7", "quote": "cpu limit 7"}}})
-    result = await _propose(cluster, "resize pod checkout-1 in place: cpu request 7, cpu limit 7", change)
-    assert "node-a has 6 cpu left unrequested" in result["refusal"]["reason"]
+    pa = (await _propose(cluster, "resize pod checkout-1 in place: cpu request 7, cpu limit 7", change))["pending_action"]
+    assert pa["resources"] == {"requests": {"cpu": "7"}, "limits": {"cpu": "7"}}  # as asked, not lowered to what fits
+    [pending] = [r for r in pa["risks"] if "node-a has 6 cpu left unrequested" in r["message"]]
+    assert pending["level"] == "high" and "pending" in pending["message"]
+    assert pa["risk_tier"] == "high"
 
 
 async def test_a_qos_class_change_is_refused(cluster):
@@ -305,22 +311,47 @@ async def test_naming_a_pod_without_asking_for_in_place_plans_the_deployment_cha
     assert pa["action"] == "set_resources" and pa["target"]["kind"] == "Deployment"
 
 
-async def test_a_cluster_below_the_version_floor_is_refused_even_when_it_serves_resize(cluster):
-    cluster.server_git_version = "v1.34.12-eks-91f89a9"  # prod today: pods/resize served as beta
-    result = await _propose(cluster, "resize pod checkout-1 in place: cpu limit 2", _CPU_LIMIT)
-    assert "only from 1.35" in result["refusal"]["reason"] and "v1.34.12" in result["refusal"]["reason"]
+async def test_a_1_34_cluster_that_serves_resize_is_proposed(cluster):
+    # Was refused by a hard-coded 1.35 floor. 1.33-1.34 serve pods/resize as beta, on by default: this fake answers
+    # no metrics, so the static table says so (tests/test_k8s_features.py has the per-version matrix).
+    cluster.server_git_version = "v1.34.12-eks-91f89a9"  # prod today
+    pa = (await _propose(cluster, "resize pod checkout-1 in place: cpu limit 2", _CPU_LIMIT))["pending_action"]
+    shown = pa["snapshot"]["features"]
+    assert shown["api_server"]["source"] == "static" and shown["api_server"]["stage"] == "beta" and shown["api_server"]["enabled"] is True
 
 
-async def test_a_kubelet_below_the_floor_is_refused(cluster):
+async def test_a_1_34_kubelet_is_allowed_where_its_beta_gate_is_on_by_default(cluster):
+    # Was refused by a hard-coded 1.35 floor.
     node_a = next(n for n in cluster.objects["Node"] if n["metadata"]["name"] == "node-a")
     node_a["status"]["nodeInfo"]["kubeletVersion"] = "v1.34.2-eks-1"
-    result = await _propose(cluster, "resize pod checkout-1 in place: cpu limit 2", _CPU_LIMIT)
-    assert "runs kubelet v1.34.2-eks-1" in result["refusal"]["reason"]
+    pa = (await _propose(cluster, "resize pod checkout-1 in place: cpu limit 2", _CPU_LIMIT))["pending_action"]
+    assert pa["snapshot"]["features"]["kubelet"]["stage"] == "beta" and pa["snapshot"]["features"]["kubelet"]["version"] == "1.34"
 
 
 async def test_a_cpu_resize_without_restart_has_no_startup_estimate(cluster):
     pa = (await _propose(cluster, "resize pod checkout-1 in place: cpu limit 2", _CPU_LIMIT))["pending_action"]
     assert pa["estimated_seconds_per_pod_to_ready"] is None
+
+
+async def test_the_qos_class_counts_the_init_containers(cluster):
+    """With an init container that states nothing the pod is Burstable whatever the resized container has."""
+    _set_policy(cluster)
+    _pod(cluster)["spec"]["initContainers"] = [{"name": "migrate", "image": "m:1", "resources": {}}]
+    change = _change(
+        action="resize_pod", pod="checkout-1", container="app",
+        resources={"limits": {"cpu": {"value": "500m", "quote": "cpu limit 500m"}, "memory": {"value": "1Gi", "quote": "memory limit 1Gi"}}},
+    )
+    result = await _propose(cluster, "resize pod checkout-1 in place: cpu limit 500m, memory limit 1Gi", change)
+    assert "QoS class" not in (result.get("refusal") or {}).get("reason", ""), result
+
+
+async def test_a_resize_in_place_when_the_window_ends_is_succeeded_with_a_note(cluster, monkeypatch):
+    from k8s_agent.tools import rollout
+
+    monkeypatch.setattr(rollout, "STABILITY_SECONDS", 45)
+    limits = _pod(cluster)["status"]["containerStatuses"][0]["resources"]["limits"]
+    done = await rollout.wait_resize("shop", "checkout-1", "app", {"limits": dict(limits)}, "uid-checkout-1", 0)
+    assert done["status"] == "succeeded" and "the wait window ended" in done["note"], done
 
 
 async def test_wait_resize_waits_for_the_expected_restart(cluster):
@@ -348,6 +379,31 @@ async def test_wait_resize_waits_for_the_expected_restart(cluster):
         ("resize the checkout-1 pod: cpu limit 2", True),
         ("checkout-1 was OOMKilled; set the memory limit of deployment checkout to 3Gi", False),
         ("set the cpu limit of checkout to 2", False),
+        # Ruled out, or not about a resize at all.
+        ("don't resize checkout-1 in place, set the memory limit of checkout to 3Gi", False),
+        ("set the memory limit of checkout to 3Gi, not in place", False),
+        ("set the memory limit of checkout to 3Gi rather than in place", False),
+        ("set the memory limit of checkout to 3Gi in place of 2Gi", False),
+        ("don't roll the pods, resize checkout-1 in place", True),
+        ("do not restart checkout-1 but resize it in place", True),
+        ("change checkout-1 in place; do not restart it", True),
+        # A negation of something else, or a request put as a question.
+        ("Don't restart the pod - resize checkout-1 in place, memory limit to 3Gi", True),
+        ("Don't restart the pod — resize checkout-1 in place, memory limit to 3Gi", True),
+        ("Avoid a restart by resizing pod checkout-1 in place: memory limit to 3Gi", True),
+        ("Can't you set checkout-1's memory limit to 3Gi in place?", True),
+        ("why don't you resize checkout-1 in place", True),
+        ("do not change checkout-1 in place - set the memory limit of checkout to 3Gi", False),
+        ("avoid resizing checkout-1 in place, set the memory limit of checkout to 3Gi", False),
+        ("never resize checkout-1 in place", False),
+        ("Why not resize checkout-1 in place? memory limit to 3Gi", True),
+        ("why don't we resize checkout-1 in place", True),
+        ("I don't want a rollout, just an in-place resize of checkout-1", True),
+        ("Avoid a rollout with an in-place resize of checkout-1", True),
+        ("Avoid an in-place resize; set checkout's memory limit to 3Gi", False),
+        ("Rather than an in-place resize, set checkout's memory limit to 3Gi", False),
+        ("set checkout's memory limit to 3Gi with a rollout, not with an in-place resize", False),
+        ("In-place resize is not supported here, so set checkout's memory limit to 3Gi", False),
     ],
 )
 async def test_asks_in_place(prompt, expected):

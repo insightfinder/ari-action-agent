@@ -56,3 +56,17 @@ def test_agent_card_defaults_to_oncall_for_an_unknown_agent_kind():
     card = build_agent_card(Settings(agent_kind="something-typoed"))
 
     assert {s.id for s in card.skills} == {"code_analysis_fix"}
+
+
+def test_agent_card_version_is_the_agent_kinds_contract_version():
+    assert build_agent_card(Settings(agent_kind="oncall")).version == "0.1.0"
+    assert build_agent_card(Settings(agent_kind="k8s")).version == "0.2.0"
+
+
+def test_agent_card_asks_for_an_api_key_and_nothing_else_for_every_kind():
+    for kind in ("oncall", "k8s"):
+        card = build_agent_card(Settings(agent_kind=kind))
+
+        assert set(card.security_schemes) == {"apiKeyAuth"}
+        assert [set(requirement.schemes) for requirement in card.security_requirements] == [{"apiKeyAuth"}]
+        assert list(card.capabilities.extensions) == []
