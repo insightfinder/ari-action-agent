@@ -29,6 +29,8 @@ jobs:
             image: docker.io/insightfinderinc/ari-chat-gateway
           - dockerfile: Dockerfile.jenkins
             image: docker.io/insightfinderinc/ari-jenkins-agent-worker
+          - dockerfile: Dockerfile.cve
+            image: docker.io/insightfinderinc/ari-cve-agent-worker
       fail-fast: false
     env:
       IMAGE_NAME: ${{ matrix.image }}

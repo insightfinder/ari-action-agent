@@ -28,6 +28,7 @@ _AGENT_PACKAGES = {
     "oncall": "ari_oncall_agent",
     "jenkins": "jenkins_agent",
     "k8s": "k8s_agent",
+    "cve": "cve_agent",
 }
 
 
@@ -71,6 +72,10 @@ class AgentMeta:
     # (plan, options) -> steps; a policy with a third parameter also receives the request's prompt.
     default_step_policy: Optional[Callable[[Plan, dict], list[Step]] | Callable[[Plan, dict, str], list[Step]]] = None
     direct_capabilities: tuple[str, ...] = ()
+    # Builds the whole plan from the request's config, for a kind whose steps
+    # never vary: plan_task then makes no planner LLM call at all. Raises
+    # ValueError for a request it cannot act on.
+    fixed_plan: Optional[Callable[[dict], Plan]] = None
     # Whether planner.py lists the installed Agent Skills (`available_skills`)
     # in the planner's request. False for a kind with no `run_skill`
     # capability: it could only plan a step that does not exist here, and the
