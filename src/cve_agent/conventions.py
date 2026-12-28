@@ -4,7 +4,7 @@ summarized away by a planner. They live here so every fix gets all of them."""
 
 _COMMENT = (
     "Add a comment immediately above the change naming the CVE or GHSA ids it fixes, where the vulnerable "
-    "version came from, and why this version was chosen. Name only ids listed in this request."
+    "version came from, and why this version was chosen. Name only ids listed in this request, each with the package it is listed for."
 )
 
 CONVENTIONS = {
@@ -15,8 +15,9 @@ CONVENTIONS = {
         "2. If it only arrives transitively, add an <exclusion> on the dependency that drags it in and an explicit "
         "top-level <dependency> pinned to the target version.\n"
         "3. Keep an artifact family on one release. When the package belongs to a family that ships a BOM or has "
-        "other members pinned in this file (jackson, netty, jetty, grpc, log4j), move the BOM import and every "
-        "member's explicit <version> to the same release, even when only one member is listed.\n"
+        "other members pinned in this file (jackson, netty, jetty, grpc, log4j, tomcat), move the BOM import "
+        "and every member's explicit <version> to the same release, even when only one member is listed. The same "
+        "goes for every package listed above as released together.\n"
         "4. jackson-annotations is versioned without a patch number: 2.23 goes with 2.23.1.\n"
         f"5. {_COMMENT} When a comment already explains that pin, extend it instead of adding a second one."
     ),

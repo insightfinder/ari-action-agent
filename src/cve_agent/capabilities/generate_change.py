@@ -32,6 +32,9 @@ def _instruction(triage: dict, failure: str | None) -> str:
     ]
     for item in triage["packages"]:
         lines.append(f"- {item['package']}: move to exactly {item['target_version']} (fixes {', '.join(item['ids'])})")
+        if item["family"]:
+            lines.append(f"  Released together with it, so move to {item['target_version']} as well: "
+                         f"{', '.join(item['family'])}")
     lines += ["", "Rules:", CONVENTIONS[triage["kind"]], "",
               f"Edit only these files: {', '.join(sorted(allowed_files(triage['manifest'], triage['kind'])))}. "
               "Do not use any other version, change any other dependency, or touch source code."]
@@ -73,7 +76,8 @@ def check_change(triage: dict, before: dict, after: dict, changed: list[str], di
         if kind not in UNPINNED_KINDS:
             try:
                 versions = pinned_versions(after, kind, package)
-                left = family_stragglers(before, after, kind, package, target)
+                left = family_stragglers(
+                    before, after, kind, package, target, item["current_version"], item["family"])
             except UNPARSEABLE as exc:
                 return [f"{triage['manifest']} can no longer be parsed: {exc}"]
             if not versions:

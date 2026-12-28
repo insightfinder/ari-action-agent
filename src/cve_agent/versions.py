@@ -44,6 +44,10 @@ def major_minor(version: str) -> str:
     return ".".join(numbers[:2])
 
 
+def major(version: str) -> str:
+    return major_minor(version).split(".")[0]
+
+
 def split_fixed(fixed: str) -> list[str]:
     """Scanners list one fixed release per maintained line: "2.21.6, 2.23.1"."""
     return [part.strip() for part in str(fixed or "").split(",") if part.strip()]
@@ -76,7 +80,7 @@ def choose_fixed(current: str, fixed: str) -> str:
     newer = [r for r in releases if not current or compare(r, current) > 0] or releases
     for same in (
         [r for r in newer if major_minor(r) == major_minor(current)],
-        [r for r in newer if major_minor(r).split(".")[0] == major_minor(current).split(".")[0]],
+        [r for r in newer if major(r) == major(current)],
         newer,
     ):
         if same:

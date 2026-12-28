@@ -17,7 +17,7 @@ from common.capabilities_base import StepContext, StepRefused  # noqa: E402
 from common.settings import get_settings  # noqa: E402
 from cve_agent.capabilities import clone_repo, generate_change, publish_pr, respond, triage, verify  # noqa: E402
 from cve_agent.request import InvalidRequest, parse_request  # noqa: E402
-from test_cve_manifests import pom  # noqa: E402
+from test_cve_manifests import KAFKA, STREAMS, kafka_pom, pom  # noqa: E402
 
 REPO = "https://github.com/acme/app"
 CORE = "com.fasterxml.jackson.core:jackson-core"
@@ -188,6 +188,56 @@ async def test_an_incomplete_open_pull_request_does_not_cover_it(head):
     assert result["incomplete_prs"] == [f"{REPO}/pull/7"]
 
 
+def _kafka_triage(files, pulls=None, released=None):
+    """`released`: package -> publish time of its 4.3.2, None when there is none."""
+    config = _config("test")
+    config["cve"]["cves"] = [{"cve": CVE, "severity": "CRITICAL", "package": KAFKA, "current_version": "3.9.2",
+                              "fixed_version": "4.3.2"}]
+    times = {KAFKA: 1_000_000.0, STREAMS: 1_000_060.0, **(released or {})}
+    return triage.run(_ctx("triage", config, maven_release_time=AsyncMock(side_effect=lambda name, _: times[name]),
+                           **_github(files, pulls)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streams, status", [("3.8.1", "fix_needed"), ("4.3.2", "nothing_to_fix")])
+async def test_a_pull_request_that_splits_kafka_does_not_cover_it(streams, status):
+    pulls = {("test", "open"): [_pull(7, f"Fix {CVE}", "sha7")]}
+    result = await _kafka_triage({"test": kafka_pom(), "sha7": kafka_pom("4.3.2", streams)}, pulls)
+    assert result["status"] == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("released, family", [
+    ({}, [STREAMS]),
+    ({STREAMS: 1_000_000.0 + 90 * 86400}, []),
+    ({STREAMS: None}, []),
+    ({KAFKA: None}, []),
+])
+async def test_the_family_is_what_was_published_together(released, family):
+    result = await _kafka_triage({"test": kafka_pom()}, released=released)
+    assert result["packages"][0]["family"] == family
+
+
+@pytest.mark.asyncio
+async def test_the_family_reaches_the_instruction_the_check_and_the_pull_request():
+    plan = await _kafka_triage({"test": kafka_pom()})
+    assert f"move to 4.3.2 as well: {STREAMS}" in generate_change._instruction(plan, None)
+    problems = generate_change.check_change(plan, kafka_pom(), kafka_pom("4.3.2"), ["pom.xml"], "")
+    assert f"{STREAMS} 3.8.1" in " ".join(problems)
+    ctx = _publish_ctx()
+    ctx.results["triage"] = plan
+    assert f"together with `{KAFKA}`, as one release: `{STREAMS}`" in publish_pr.pull_body(ctx)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_maven_central_read_is_not_taken_for_no_family():
+    ctx = _ctx("triage", {**_config("test"), "cve": {**_config("test")["cve"], "cves": [
+        {"cve": CVE, "package": KAFKA, "current_version": "3.9.2", "fixed_version": "4.3.2"}]}},
+        maven_release_time=AsyncMock(side_effect=RuntimeError("503")), **_github({"test": kafka_pom()}))
+    with pytest.raises(RuntimeError, match="503"):
+        await triage.run(ctx)
+
+
 @pytest.mark.asyncio
 async def test_an_open_pull_request_at_another_version_than_test_does_not_cover_it():
     pulls = {("staging", "open"): [_pull(7, f"Fix {CVE}", "sha7")]}
@@ -212,7 +262,7 @@ def _plan(**extra):
     return {"status": "fix_needed", "branch": "staging", "manifest": "pom.xml", "kind": "maven",
             "incomplete_prs": [], "closed_prs": [],
             "packages": [{"package": CORE, "ids": [CVE], "severity": "MEDIUM", "target_version": "2.23.1",
-                          "version_source": "test", "example": "",
+                          "version_source": "test", "example": "", "current_version": "2.22.4", "family": [],
                           "branches": [{"branch": "test", "state": "merged", "version": "2.23.1", "pr": None}]}],
             "report": {"repo": "acme/app", "branch": "staging", "manifest": "pom.xml", "findings": [
                 {"package": CORE, "cves": [CVE], "status": "to_fix", "current_version": "2.22.4", "target_version": "2.23.1"}]},

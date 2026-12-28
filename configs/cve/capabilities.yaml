@@ -6,7 +6,7 @@ capabilities:
   triage:
     module: cve_agent.capabilities.triage
     description: Decide what still needs fixing on the branch and at which version, from GitHub alone.
-    tools: [github_get_file, github_list_pulls]
+    tools: [github_get_file, github_list_pulls, maven_release_time]
     retry:
       max_attempts: 3
       backoff_seconds: 10
@@ -43,7 +43,7 @@ capabilities:
   publish_pr:
     module: cve_agent.capabilities.publish_pr
     description: Push the fix and open its pull request.
-    tools: [github_get_file, github_list_pulls, git_changed_files, git_head_subject, git_add, git_commit, git_push, github_create_pr]
+    tools: [github_get_file, github_list_pulls, maven_release_time, git_changed_files, git_head_subject, git_add, git_commit, git_push, github_create_pr]
     retry:
       max_attempts: 3
       backoff_seconds: 5

@@ -7160,6 +7160,29 @@ Added 2026-12-23, second live run and the build result (images 2612231157-test):
   the step's result itself; only `passed` may be read as "it builds".
 - Not verified live yet: the new reply and artifact, and a run that opens a pull request.
 
+Added 2026-12-28, first pull request, and families found instead of listed:
+- Verified live on test (images 2612231348-test): the reply with `Build: passed`; a run that opened
+  AI-WatchTower-Backend 1048 in 1m42s; the same request again, which named 1048 and opened nothing.
+- InfrastructureCore pull requests 18871 and 18874 (on-call agent) raised kafka-clients and left kafka-streams at
+  3.8.1. This kind would have done the same, because `org.apache.kafka` was not a listed family.
+- For Maven a family is now also every package of the same group that Maven Central published within a day of the
+  target release (`Repository.family_members`, `tools/maven_central.py`). Sharing a group and a version number is not
+  enough: commons-text and commons-csv both have a 1.10.0, 126 days apart. Real families measured: minutes at most.
+- `LOCKSTEP_FAMILIES` stays for what this cannot find: families across several groups, and jackson-annotations, whose
+  version string differs. This replaces the 2026-12-22 note that families are only listed.
+- When the fix changes the major version, a member on any release of the old major moves too (kafka-streams 3.8.1 is
+  not 3.9.2). Within one major a mix the branch already had is left alone, so a small fix does not grow.
+- A package the manifest did not pin is compared by the scanner's `current_version`, so raising a transitive
+  openhtmltopdf-core also takes the openhtmltopdf-pdfbox entry along.
+- The family is named in the model's instruction, enforced by the check after the edit, and listed in the pull request.
+- Maven Central is asked only when such a candidate exists. A failed read fails the step, as a GitHub read does; it is
+  not taken for "no family". A release Central does not have is not a member.
+- `kafka.version` is the Spring Boot property for kafka.
+- Checked read-only with `triage` on the real repositories: kafka-streams is found on InfrastructureCore test and
+  staging, langchain4j and langchain4j-open-ai for langchain4j-ollama (not langchain4j-chroma), nothing for commons-text.
+- Not verified: a live run with a family found this way, and whether InfrastructureCore compiles with kafka 4.2.2.
+- Known gap: npm, Go and Python packages have no family check.
+
 Verified: new unit tests (tests/test_cve_*.py) on Python 3.12, on main's code and on staging's; every other test file
 gives the same result with and without the change on Windows. `triage` and the edit check were run read-only against
 the real InfrastructureCore, with test, staging and dev set back to the commits before their jackson fixes: 18797 and
