@@ -8,21 +8,25 @@ import yaml
 
 from common.capabilities_base import StepContext
 
-from ..manifests import UNPINNED_KINDS, excerpt, family_stragglers, files_to_read, pinned_versions
+from ..manifests import UNPINNED_KINDS, excerpt, family_candidates, family_stragglers, files_to_read, pinned_versions
 from ..request import CveRequest, PackageFix, parse_request, reference_order
 
 _OPEN_PAGES = 5
+# One release publishes all its artifacts within minutes. Unrelated projects of a
+# group that reach the same version number do so months apart.
+_SAME_RELEASE_SECONDS = 86400
 UNPARSEABLE = (ET.ParseError, json.JSONDecodeError, yaml.YAMLError)
 
 
 class Repository:
-    """The reads one triage makes, each file and list fetched once."""
+    """The reads one triage makes, each fetched once."""
 
     def __init__(self, ctx: StepContext, request: CveRequest):
         self._ctx = ctx
         self._request = request
         self._files: dict = {}
         self._pulls: dict = {}
+        self._released: dict = {}
 
     async def manifest(self, ref: str, slug: str | None = None) -> dict[str, str] | None:
         key = (slug or self._request.slug, ref)
@@ -42,6 +46,26 @@ class Repository:
                 self._ctx.config["repo"], self._request.slug, base, state, _OPEN_PAGES if state == "open" else 1
             )
         return self._pulls[key]
+
+    async def _release_time(self, package: str, version: str) -> float | None:
+        key = (package, version)
+        if key not in self._released:
+            self._released[key] = await self._ctx.tool("maven_release_time")(package, version)
+        return self._released[key]
+
+    async def family_members(self, base: dict[str, str], fix: PackageFix, version: str) -> list[str]:
+        """Packages the branch still has on the old release and that were
+        published together with `version` of this one."""
+        names = family_candidates(base, self._request.kind, fix.package, fix.current_version, version)
+        published = await self._release_time(fix.package, version) if names else None
+        if published is None:
+            return []
+        members = []
+        for name in names:
+            other = await self._release_time(name, version)
+            if other is not None and abs(other - published) <= _SAME_RELEASE_SECONDS:
+                members.append(name)
+        return members
 
 
 def _mentions(pull: dict, fix: PackageFix) -> bool:
@@ -72,8 +96,10 @@ async def _pull_version(
     None when it does not fix the package or splits the package's family."""
     texts = await repository.manifest(pull["head_sha"], pull["head_repo"])
     version = _fixed_version(texts, request.kind, fix)
-    if version and base and family_stragglers(base, texts, request.kind, fix.package, version):
-        return None
+    if version and base:
+        members = await repository.family_members(base, fix, version)
+        if family_stragglers(base, texts, request.kind, fix.package, version, fix.current_version, members):
+            return None
     return version
 
 
@@ -166,6 +192,8 @@ async def run(ctx: StepContext) -> dict:
         packages.append({
             "package": fix.package, "ids": fix.ids, "severity": fix.severity, "target_version": target,
             "version_source": source, "branches": states, "example": example,
+            "current_version": fix.current_version,
+            "family": await repository.family_members(current, fix, target),
         })
     report += [{"cves": [cve], "status": "no_fix_released"} for cve in request.unfixable]
 

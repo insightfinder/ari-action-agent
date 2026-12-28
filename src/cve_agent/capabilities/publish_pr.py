@@ -62,6 +62,10 @@ def pull_body(ctx: StepContext) -> str:
         source = f"`{item['version_source']}` branch" if item["version_source"] else "advisory"
         lines.append(f"| `{item['package']}` | {item['target_version']} | {item['severity']} | "
                      f"{', '.join(item['ids'])} | {source} |")
+    for item in triage["packages"]:
+        if item["family"]:
+            lines += ["", f"Moved to {item['target_version']} together with `{item['package']}`, as one release: "
+                      + ", ".join(f"`{name}`" for name in item["family"])]
     states = []
     for item in triage["packages"]:
         for state in item["branches"]:

@@ -5,7 +5,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from cve_agent.manifests import allowed_files, family_stragglers, kind_for, normalize, pinned_versions  # noqa: E402
+from cve_agent.manifests import (  # noqa: E402
+    allowed_files, family_candidates, family_stragglers, kind_for, normalize, pinned_versions,
+)
 from cve_agent.versions import choose_fixed, compare, remediates  # noqa: E402
 
 
@@ -78,6 +80,59 @@ def test_a_separately_versioned_member_is_not_a_straggler():
     assert family_stragglers(pom(), after, "maven", "io.netty:netty-codec", "4.1.141.Final") == []
 
 
+KAFKA = "org.apache.kafka:kafka-clients"
+
+
+def kafka_pom(clients="3.9.2", streams="3.8.1"):
+    entry = "<dependency><groupId>org.apache.kafka</groupId><artifactId>{}</artifactId><version>{}</version></dependency>"
+    unrelated = ("<dependency><groupId>org.testcontainers</groupId><artifactId>kafka</artifactId>"
+                 "<version>1.19.8</version></dependency>")
+    entries = entry.format("kafka-clients", clients) + entry.format("kafka-streams", streams) + unrelated
+    return {"pom.xml": f"<project><dependencies>{entries}</dependencies></project>"}
+
+
+STREAMS = "org.apache.kafka:kafka-streams"
+
+
+def _kafka_left(before, after, target, current="3.9.2"):
+    members = family_candidates(before, "maven", KAFKA, current, target)
+    return family_stragglers(before, after, "maven", KAFKA, target, current, members)
+
+
+def test_a_new_major_takes_members_on_any_release_of_the_old_one():
+    # insightfinder/InfrastructureCore pull requests 18871 and 18874 left kafka-streams at 3.8.1.
+    assert family_candidates(kafka_pom(), "maven", KAFKA, "3.9.2", "4.3.2") == [STREAMS]
+    assert _kafka_left(kafka_pom(), kafka_pom("4.3.2"), "4.3.2") == [f"{STREAMS} 3.8.1"]
+    assert _kafka_left(kafka_pom(), kafka_pom("4.3.2", "4.3.2"), "4.3.2") == []
+
+
+def test_a_mix_the_branch_already_had_is_left_alone_within_one_major():
+    assert _kafka_left(kafka_pom(), kafka_pom("3.9.3"), "3.9.3") == []
+    assert _kafka_left(kafka_pom("3.9.2", "3.9.2"), kafka_pom("3.9.3", "3.9.2"), "3.9.3") == [f"{STREAMS} 3.9.2"]
+
+
+def test_a_candidate_that_is_not_a_member_is_not_reported():
+    assert family_stragglers(kafka_pom(), kafka_pom("4.3.2"), "maven", KAFKA, "4.3.2", "3.9.2", []) == []
+
+
+def test_a_package_that_was_only_transitive_is_compared_by_the_scanned_version():
+    core, pdfbox = "io.github.openhtmltopdf:openhtmltopdf-core", "io.github.openhtmltopdf:openhtmltopdf-pdfbox"
+    before = {"pom.xml": "<project><dependencies><dependency><groupId>io.github.openhtmltopdf</groupId>"
+              "<artifactId>openhtmltopdf-pdfbox</artifactId><version>1.1.97</version></dependency></dependencies></project>"}
+    assert family_candidates(before, "maven", core, "1.1.97", "1.2.12") == [pdfbox]
+    assert family_candidates(before, "maven", core, "", "1.2.12") == []
+
+
+def test_listed_families_and_other_ecosystems_need_no_lookup():
+    assert family_candidates(pom(), "maven", "com.fasterxml.jackson.core:jackson-core", "2.22.4", "2.23.1") == []
+    assert family_candidates({"go.mod": "module m"}, "gomod", "golang.org/x/net", "v0.1.0", "v0.2.0") == []
+
+
+def test_a_separately_versioned_member_stays_out_of_a_new_major_too():
+    after = {"pom.xml": pom()["pom.xml"].replace("4.1.137.Final", "5.0.1.Final")}
+    assert family_stragglers(pom(), after, "maven", "io.netty:netty-codec", "5.0.1.Final") == []
+
+
 BOOT_POM = """<project xmlns="http://maven.apache.org/POM/4.0.0">
   <parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>{boot}</version></parent>
   <properties>{properties}</properties>
@@ -117,6 +172,22 @@ def test_a_property_left_behind_is_reported():
     split = boot_pom(databind="<version>2.21.10</version>")
     assert family_stragglers(before, split, "maven", JACKSON_2, "2.21.10") == ["property jackson-2-bom.version 2.21.7"]
     assert family_stragglers(before, boot_pom("2.21.10"), "maven", JACKSON_2, "2.21.10") == []
+
+
+def test_the_kafka_property_is_read_and_checked():
+    def boot(version, streams=""):
+        texts = boot_pom(databind="<version>2.21.10</version>")["pom.xml"]
+        extra = f"<dependency><groupId>org.apache.kafka</groupId><artifactId>kafka-streams</artifactId>{streams}</dependency>"
+        return {"pom.xml": texts.replace("<properties>", f"<properties><kafka.version>{version}</kafka.version>")
+                .replace("</dependencies>", extra + "</dependencies>")}
+
+    assert pinned_versions(boot("3.9.2"), "maven", KAFKA) == ["3.9.2"]
+    assert _kafka_left(boot("3.9.2"), boot("4.3.2"), "4.3.2") == []
+    pinned = "<version>3.8.1</version>"
+    assert _kafka_left(boot("3.9.2", pinned), boot("4.3.2", pinned), "4.3.2") == [f"{STREAMS} 3.8.1"]
+    explicit = {"pom.xml": boot("3.9.2")["pom.xml"].replace(
+        "</dependencies>", kafka_pom("4.3.2", "4.3.2")["pom.xml"].split("<dependencies>")[1].split("</project>")[0])}
+    assert _kafka_left(boot("3.9.2"), explicit, "4.3.2") == ["property kafka.version 3.9.2"]
 
 
 def test_go_pins():

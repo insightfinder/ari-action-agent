@@ -11,16 +11,16 @@ import xml.etree.ElementTree as ET
 
 import yaml
 
-from .versions import compare, major_minor
+from .versions import compare, major, major_minor
 
 KINDS = ("maven", "gomod", "npm", "pip", "dockerfile", "imagejar")
 # Kinds whose fix is not "package X pinned at version Y", so nothing can be
 # read back from the file.
 UNPINNED_KINDS = ("dockerfile", "imagejar")
 
-# Maven groups released together, where a mix of releases breaks at runtime.
-# Listed, not inferred from the groupId: dev.langchain4j, for example, versions
-# its integrations separately from its core.
+# Families that span several Maven groups, or whose members do not all carry the
+# same version string (jackson-annotations). A family within one group needs no
+# entry: triage finds its members by when Maven Central published them.
 LOCKSTEP_FAMILIES = {
     "com.fasterxml.jackson": "jackson",
     "tools.jackson": "jackson 3",
@@ -39,6 +39,7 @@ _SPRING_BOOT_PROPERTIES = {
     "netty.version": "io.netty",
     "jetty.version": "org.eclipse.jetty",
     "tomcat.version": "org.apache.tomcat.embed",
+    "kafka.version": "org.apache.kafka",
     "log4j2.version": "org.apache.logging.log4j",
     "logback.version": "ch.qos.logback",
     "hibernate-validator.version": "org.hibernate.validator",
@@ -104,25 +105,52 @@ def pinned_versions(texts: dict[str, str], kind: str, package: str) -> list[str]
     return reader(texts, package) if reader else []
 
 
-def family_stragglers(before: dict[str, str], after: dict[str, str], kind: str, package: str, target: str) -> list[str]:
-    """Members of a lockstep family left on the release the package moved away
-    from. Members that already versioned separately (netty-tcnative) are not
-    reported, because they never shared that release."""
-    family = family_of(package) if kind == "maven" else None
-    if not family:
-        return []
-    old = set(pinned_versions(before, kind, package))
+def _left_behind(before: dict[str, str], package: str, current: str, target: str):
+    """Whether a version is one the package is moving away from: the same
+    release or, when it moves to a new major version, anywhere on the old
+    major. `current` stands in when the manifest did not pin the package."""
+    old = set(pinned_versions(before, "maven", package)) or ({current} if current else set())
     old |= {major_minor(version) for version in old}
+    old_majors = {major(version) for version in old} - {major(target)}
+    return lambda version: compare(version, target) < 0 and (version in old or major(version) in old_majors)
+
+
+def family_candidates(before: dict[str, str], kind: str, package: str, current: str, target: str) -> list[str]:
+    """Packages of the same Maven group that would be left behind if they
+    belong to the package's family. Sharing a group does not prove that
+    (commons-text and commons-csv do), so the caller has to check each one."""
+    if kind != "maven" or family_of(package):
+        return []
+    group = package.split(":", 1)[0]
+    left_behind = _left_behind(before, package, current, target)
+    return sorted({
+        name for name, version in _maven_entries(before)
+        if name != package and name.split(":", 1)[0] == group and version and left_behind(version)
+    })
+
+
+def family_stragglers(
+    before: dict[str, str], after: dict[str, str], kind: str, package: str, target: str,
+    current: str = "", members: list[str] | tuple = (),
+) -> list[str]:
+    """Family members the change leaves behind. The family is a listed one or
+    `members`, the candidates found to be released together with the package.
+    Members that already versioned separately (netty-tcnative) are not
+    reported, because they never shared a release with it."""
+    if kind != "maven":
+        return []
+    family, group = family_of(package), package.split(":", 1)[0]
+    left_behind = _left_behind(before, package, current, target)
     left = [
-        f"property {name} {version}" for name, group, version in _spring_boot_overrides(after)
-        if family_of(group) == family and version in old and compare(version, target) < 0
+        f"property {name} {version}" for name, managed, version in _spring_boot_overrides(after)
+        if (family_of(managed) == family if family else managed == group) and left_behind(version)
     ]
     for name, version in _maven_entries(after):
-        if family_of(name) != family or not version or compare(version, target) >= 0:
+        if not version or not (family_of(name) == family if family else name in members):
             continue
         if name.endswith(":jackson-annotations") and version == major_minor(target):
             continue
-        if version in old:
+        if left_behind(version):
             left.append(f"{name} {version}")
     return left
 

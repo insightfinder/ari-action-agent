@@ -9,6 +9,10 @@ tools:
     module: cve_agent.tools.github_read
     function: list_pulls
 
+  maven_release_time:
+    module: cve_agent.tools.maven_central
+    function: release_time
+
   git_file_at_head:
     module: cve_agent.tools.workdir
     function: file_at_head
