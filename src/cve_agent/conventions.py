@@ -62,10 +62,3 @@ CONVENTIONS = {
         f"4. {_COMMENT}"
     ),
 }
-
-BUILD_CHECKS = {
-    "maven": "compile the main and test classes without running tests (for example `mvn -q -B test-compile`)",
-    "gomod": "run `go build ./...` and `go vet ./...`",
-    "npm": "install from the lock file and run the project's type check or build script",
-    "pip": "check that the requirements resolve together (for example `python3 -m pip install --dry-run -r <file>`)",
-}

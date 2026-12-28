@@ -188,12 +188,13 @@ async def run(ctx: StepContext) -> dict:
         for pull in await repository.pulls(request.branch, "closed"):
             if not pull["merged"] and _mentions(pull, fix):
                 rejected[pull["number"]] = pull["url"]
-        report.append({**entry, "status": "to_fix"})
+        family = await repository.family_members(current, fix, target)
+        report.append({**entry, "status": "to_fix", **({"moved_together": family} if family else {})})
         packages.append({
             "package": fix.package, "ids": fix.ids, "severity": fix.severity, "target_version": target,
             "version_source": source, "branches": states, "example": example,
             "current_version": fix.current_version,
-            "family": await repository.family_members(current, fix, target),
+            "family": family,
         })
     report += [{"cves": [cve], "status": "no_fix_released"} for cve in request.unfixable]
 

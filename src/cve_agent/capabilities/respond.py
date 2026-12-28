@@ -14,7 +14,10 @@ def _finding(entry: dict) -> str:
         return head + f"already fixed at {entry['target_version']} on this branch; the image only needs a rebuild."
     if entry["status"] == "open_pr":
         return head + f"already covered by an open pull request, {entry['pr']}"
-    return head + f"{entry['current_version'] or 'unpinned'} -> {entry['target_version']}"
+    text = f"{entry['current_version'] or 'unpinned'} -> {entry['target_version']}"
+    if entry.get("moved_together"):
+        text += f", together with {', '.join(entry['moved_together'])}"
+    return head + text
 
 
 def _outcome(ctx: StepContext) -> str:
@@ -42,15 +45,20 @@ def _build(ctx: StepContext) -> str | None:
     """What the build said about the edit, or None when nothing was edited."""
     if (ctx.results.get("generate_change") or {}).get("status") != "changed":
         return None
-    status = (ctx.results.get("verify") or {}).get("status", "skipped")
-    if status == "inconclusive":
-        opened = (ctx.results.get("publish_pr") or {}).get("pr")
-        return ("Build: did not finish, so the change is not verified."
-                + (" Check the pull request's CI." if opened else ""))
-    return {
-        "passed": "Build: passed with this change. The test suite was not run.",
-        "failed": "Build: failed with this change.",
-    }.get(status, "Build: not run.")
+    verify = ctx.results.get("verify") or {}
+    status, detail = verify.get("status", "skipped"), verify.get("detail", "")
+    errors = [f"  - {error[:300]}" for error in verify.get("errors", [])[:5]]
+    if status == "passed":
+        return "Build: passed with this change. No test was run."
+    if status == "failed":
+        return "\n".join([f"Build: failed with this change. {detail}".strip(), *errors])
+    if status == "already_broken":
+        return "\n".join([f"Build: this branch did not build before the change either. {detail}", *errors])
+    if status == "skipped":
+        return "Build: not run."
+    opened = (ctx.results.get("publish_pr") or {}).get("pr")
+    return (f"Build: did not finish, so the change is not verified. {detail}".strip()
+            + (" Check the pull request's CI." if opened else ""))
 
 
 async def run(ctx: StepContext) -> dict:
