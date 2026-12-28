@@ -25,6 +25,18 @@ tools:
     module: cve_agent.tools.workdir
     function: refresh_lock
 
+  build_project:
+    module: cve_agent.tools.build
+    function: build_project
+
+  add_baseline:
+    module: cve_agent.tools.build
+    function: add_baseline
+
+  remove_baseline:
+    module: cve_agent.tools.build
+    function: remove_baseline
+
   repo_cache_and_clone:
     module: ari_oncall_agent.tools.repo_cache
     function: ensure_cache_and_clone

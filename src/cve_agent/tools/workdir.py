@@ -16,10 +16,17 @@ _GIT_TIMEOUT_SECONDS = 30
 _LOCK_TIMEOUT_SECONDS = 600
 
 
-async def _run(workdir: str, *args: str, timeout: float, home: str | None = None) -> tuple[int, str, str]:
+class CommandTimeout(RuntimeError):
+    pass
+
+
+async def run(
+    workdir: str, *args: str, timeout: float, home: str | None = None, env: dict[str, str] | None = None
+) -> tuple[int, str, str]:
     """Repository settings (.npmrc, .git/config) steer these commands, so they
     get neither the worker's secrets nor, where sandbox users exist, its uid."""
-    env = {k: v for k, v in os.environ.items() if k not in SERVICE_SECRET_ENV}
+    child_home = home or (env or {}).get("HOME") or "/nonexistent"
+    env = {k: v for k, v in {**os.environ, **(env or {})}.items() if k not in SERVICE_SECRET_ENV}
     if home:
         os.makedirs(home, exist_ok=True)
         env["HOME"] = home
@@ -31,7 +38,7 @@ async def _run(workdir: str, *args: str, timeout: float, home: str | None = None
     if sandboxed:
         if home:
             sandbox_user.adopt(home)
-        env = sandbox_user.child_env(env, home=home or "/nonexistent")
+        env = sandbox_user.child_env(env, home=child_home)
         extra = sandbox_user.subprocess_kwargs()
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -44,7 +51,10 @@ async def _run(workdir: str, *args: str, timeout: float, home: str | None = None
         stdout, stderr = await asyncio.wait_for(subprocess_watch.communicate(proc), timeout=timeout)
     except asyncio.TimeoutError:
         proc.kill()
-        raise RuntimeError(f"{' '.join(args[:3])} timed out after {timeout:g}s") from None
+        raise CommandTimeout(f"{' '.join(args[:3])} timed out after {timeout:g}s") from None
+    except asyncio.CancelledError:
+        proc.kill()
+        raise
     finally:
         if sandboxed:
             await sandbox_user.reap()
@@ -52,12 +62,12 @@ async def _run(workdir: str, *args: str, timeout: float, home: str | None = None
 
 
 async def file_at_head(workdir: str, path: str) -> str | None:
-    code, out, _ = await _run(workdir, "git", "show", f"HEAD:{path}", timeout=_GIT_TIMEOUT_SECONDS)
+    code, out, _ = await run(workdir, "git", "show", f"HEAD:{path}", timeout=_GIT_TIMEOUT_SECONDS)
     return out if code == 0 else None
 
 
 async def head_subject(workdir: str) -> str:
-    _, out, _ = await _run(workdir, "git", "log", "-1", "--format=%s", timeout=_GIT_TIMEOUT_SECONDS)
+    _, out, _ = await run(workdir, "git", "log", "-1", "--format=%s", timeout=_GIT_TIMEOUT_SECONDS)
     return out.strip()
 
 
@@ -76,7 +86,7 @@ async def refresh_lock(workdir: str, folder: str, kind: str) -> str | None:
         return None
     # Beside the checkout, so the tool's cache never shows up as a change.
     home = os.path.join(os.path.dirname(os.path.abspath(workdir)), ".lock-home")
-    code, out, err = await _run(cwd, *command, timeout=_LOCK_TIMEOUT_SECONDS, home=home)
+    code, out, err = await run(cwd, *command, timeout=_LOCK_TIMEOUT_SECONDS, home=home)
     if code == 0:
         return None
     return f"`{' '.join(command)}` failed: {redact_secrets((err or out)[-1500:])}"

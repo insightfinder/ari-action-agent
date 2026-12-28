@@ -226,6 +226,7 @@ async def test_the_family_reaches_the_instruction_the_check_and_the_pull_request
     assert f"{STREAMS} 3.8.1" in " ".join(problems)
     ctx = _publish_ctx()
     ctx.results["triage"] = plan
+    assert f"3.9.2 -> 4.3.2, together with {STREAMS}" in (await respond.run(ctx))["message"]
     assert f"together with `{KAFKA}`, as one release: `{STREAMS}`" in publish_pr.pull_body(ctx)
 
 
@@ -351,14 +352,104 @@ async def test_rounds_share_the_step_deadline(tmp_path, monkeypatch):
     assert deadlines == [1200, 700]
 
 
+@pytest.mark.parametrize("diff, lines", [
+    ("-    <version>1</version>\n-    <a/>\n+     <version>2</version>\n+     <a/>", ["    <a/>"]),
+    ("-    <version>1</version>\n+    <version>2</version>\n+    <a/>", []),
+])
+def test_lines_that_only_moved_sideways_are_found(diff, lines):
+    assert generate_change.reindented(diff) == lines
+
+
 @pytest.mark.asyncio
-async def test_verify_builds_without_running_the_test_suite(tmp_path):
-    opencode = AsyncMock(return_value={"text": "RESULT: PASS", "trace": {}})
+@pytest.mark.parametrize("second", ["", "-  <a/>\n+   <a/>"])
+async def test_a_shifted_edit_is_corrected_once_and_never_refused(tmp_path, monkeypatch, second):
+    monkeypatch.setattr(generate_change, "merge_traces", lambda a, b: a)
+    ctx, calls = _change_ctx(tmp_path, [COMMENTED] * 3)
+    ctx = replace(ctx, tools={**ctx.tools, "git_diff": AsyncMock(side_effect=["-  <a/>\n+   <a/>", second])})
+    assert (await generate_change.run(ctx))["status"] == "changed"
+    assert len(calls) == 2 and "original indentation" in calls[1][0]
+
+
+# --- build -------------------------------------------------------------------
+
+BROKEN_TEST = "[ERROR] {root}/src/test/java/ATest.java:[354,12] constructor A cannot be applied to given types;"
+NEW_ERROR = "[ERROR] {root}/src/main/java/K.java:[7,3] cannot find symbol"
+TEST_GOAL = "[ERROR] Failed to execute goal org.apache.maven.plugins:maven-compiler-plugin:3.13.0:testCompile (x) on project app"
+
+
+async def _verify(after, before=None, deadline=1200):
+    """`after` / `before`: (status, output) of the build with and without the change."""
+    builds, tools = [], {"add_baseline": AsyncMock(return_value="/w/baseline"), "remove_baseline": AsyncMock()}
+
+    async def build_project(url, workdir, manifest, kind, timeout):
+        builds.append(workdir)
+        status, output = after if len(builds) == 1 else before
+        return {"status": status, "command": "mvn test-compile", "output": output.replace("{root}", workdir)}
+
     ctx = _ctx("verify", results={"triage": _plan(), "generate_change": {"status": "changed", "changed_files": ["pom.xml"]},
-                                  "clone_repo": {"cloned_path": str(tmp_path)}}, opencode=opencode)
-    result = await verify.run(ctx)
-    assert result["status"] == "passed" and result["build"] == {"status": "passed"}
-    assert "Do not run the test suite" in opencode.await_args.args[1]
+                                  "clone_repo": {"cloned_path": os.getcwd()}}, build_project=build_project, **tools)
+    result = await verify.run(replace(ctx, step_deadline_seconds=deadline))
+    assert tools["remove_baseline"].await_count == tools["add_baseline"].await_count == len(builds) - 1
+    return result
+
+
+@pytest.mark.asyncio
+async def test_a_build_that_succeeds_needs_no_comparison():
+    result = await _verify(("ok", ""))
+    assert result["status"] == result["build"]["status"] == "passed"
+
+
+@pytest.mark.asyncio
+async def test_a_branch_that_did_not_compile_before_is_not_called_passed():
+    # insightfinder/InfrastructureCore test, 2026-12-28: the model said RESULT: PASS here.
+    output = f"{BROKEN_TEST}\n{TEST_GOAL}"
+    result = await _verify(("error", output), ("error", output))
+    assert result["status"] == "already_broken" and "failure" not in result
+    assert result["errors"] == ["src/test/java/ATest.java:354 constructor A cannot be applied to given types;"]
+    assert "The main sources compile" in result["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before", [("ok", ""), ("error", BROKEN_TEST)])
+async def test_only_what_the_change_broke_is_sent_back(before):
+    result = await _verify(("error", f"{BROKEN_TEST}\n{NEW_ERROR}"), before)
+    assert result["status"] == "failed"
+    assert "src/main/java/K.java:7 cannot find symbol" in result["errors"]
+    assert any("ATest" in error for error in result["errors"]) == (before[0] == "ok")
+
+
+@pytest.mark.asyncio
+async def test_a_target_version_that_does_not_exist_is_the_changes_fault():
+    missing = "[ERROR] Could not find artifact io.netty:netty-codec:jar:9.9.9 in central"
+    result = await _verify(("error", missing), ("error", BROKEN_TEST))
+    assert result["status"] == "failed" and result["errors"] == ["cannot resolve io.netty:netty-codec:jar:9.9.9"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before, status", [(BROKEN_TEST, "failed"), ("[ERROR] unknown lifecycle phase", "already_broken")])
+async def test_a_failure_that_names_no_line_is_only_known_when_the_branch_fails_alike(before, status):
+    assert (await _verify(("error", "[ERROR] The build could not read 1 project"), ("error", before)))["status"] == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after, before, deadline", [
+    (("timeout", ""), None, 1200), (("killed", ""), None, 1200), (("error", NEW_ERROR), None, 90),
+    (("error", NEW_ERROR), ("timeout", ""), 1200),
+])
+async def test_a_build_without_a_verdict_is_unfinished(after, before, deadline):
+    result = await _verify(after, before, deadline)
+    # Not "inconclusive" or "failed": those send the run back to edit the manifest again.
+    assert result["status"] == "unfinished"
+
+
+@pytest.mark.parametrize("line, error", [
+    ("./cmd/main.go:12:3: undefined: foo", "cmd/main.go:12 undefined: foo"),
+    ("vet: ./a.go:3:1: bad", "a.go:3 bad"),
+    ("src/a.ts(12,5): error TS2322: no", "src/a.ts:12 error TS2322: no"),
+    ("\x1b[96msrc/a.ts\x1b[0m:12:5 - error TS2322: no", "src/a.ts:12 error TS2322: no"),
+])
+def test_errors_of_other_ecosystems(line, error):
+    assert verify.build_errors(line, "/w/repo") == [error]
 
 
 # --- publish ---------------------------------------------------------------
@@ -429,6 +520,19 @@ async def test_a_checkout_without_the_change_is_never_pushed():
     ctx.tools["git_push"].assert_not_awaited()
 
 
+@pytest.mark.parametrize("status, text, approval", [
+    ("passed", "compiles with this change", "passed"), ("skipped", "Not built", "skipped"),
+    ("already_broken", "did not build before this change either", "inconclusive"),
+    ("unfinished", "not verified", "inconclusive"), ("inconclusive", "not verified", "inconclusive"),
+])
+def test_the_pull_request_says_what_the_build_showed(status, text, approval):
+    ctx = _publish_ctx()
+    ctx.results["verify"] = {"status": status, "detail": "D", "errors": ["ATest.java:354 x"]}
+    body = publish_pr.pull_body(ctx)
+    assert text in body and ("ATest.java:354" in body) == (status == "already_broken")
+    assert publish_pr._approval_verification(ctx)["status"] == approval
+
+
 # --- skipping and replying ---------------------------------------------------
 
 @pytest.mark.asyncio
@@ -455,6 +559,7 @@ async def test_the_reply_names_the_pull_request_or_the_reason():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status,expected", [
     ("passed", "Build: passed"), ("failed", "Build: failed"), ("skipped", "Build: not run"),
+    ("already_broken", "did not build before the change either"), ("unfinished", "Build: did not finish"),
     ("inconclusive", "Build: did not finish"), (None, "Build: not run")])
 async def test_the_reply_states_the_build_result_without_a_pull_request(status, expected):
     results = {"triage": _plan(), "generate_change": {"status": "changed"}, "publish_pr": {"status": "skipped"}}

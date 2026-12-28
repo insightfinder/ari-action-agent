@@ -101,6 +101,15 @@ def check_change(triage: dict, before: dict, after: dict, changed: list[str], di
     return list(dict.fromkeys(problems))
 
 
+def reindented(diff: str) -> list[str]:
+    """Lines the edit changed in nothing but their indentation."""
+    lines = diff.splitlines()
+    removed = [line[1:] for line in lines if line.startswith("-") and not line.startswith("---")]
+    added = [line[1:] for line in lines if line.startswith("+") and not line.startswith("+++")]
+    exact, stripped = set(added), {line.strip() for line in added}
+    return [line for line in removed if line.strip() and line not in exact and line.strip() in stripped]
+
+
 async def run(ctx: StepContext) -> dict:
     if nothing_to_fix(ctx):
         return {"status": "skipped"}
@@ -143,6 +152,13 @@ async def run(ctx: StepContext) -> dict:
         problems = check_change(triage, before, _read(repo_dir, paths), changed, diff)
         if lock_error:
             problems.append(lock_error)
+        shifted = reindented(diff)
+        enough = not left or left - (time.monotonic() - started) > 2 * _MIN_ROUND_SECONDS
+        if not problems and shifted and attempt == 0 and enough:
+            # Worth one correction, never worth refusing the fix.
+            problems = [f"{len(shifted)} lines only changed their indentation, for example `{shifted[0].strip()}`. "
+                        "Restore the original indentation of every line whose content did not change, and give new "
+                        "lines the same indentation as their neighbours."]
         if not problems:
             return {"status": "changed", "changed_files": changed, "diff": diff, "trace": trace}
         if not changed and kind in UNPINNED_KINDS:

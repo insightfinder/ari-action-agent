@@ -30,11 +30,12 @@ capabilities:
 
   verify:
     module: cve_agent.capabilities.verify
-    description: Build the project with the change.
-    tools: [opencode]
+    description: Build the project with the change and, when that fails, without it.
+    tools: [build_project, add_baseline, remove_baseline]
     timeout_seconds: 1200
-    # A build that fails twice ends the run without a pull request. One that
-    # cannot finish continues, and the pull request says it is not verified.
+    # A build the change breaks twice ends the run without a pull request. One
+    # that cannot finish, or that fails without the change too, continues, and
+    # the pull request says so.
     on_failure:
       goto: generate_change
       max_attempts: 1

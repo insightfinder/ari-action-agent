@@ -47,11 +47,23 @@ def head_branch(triage: dict, request_id: str) -> str:
 
 
 def _verification(ctx: StepContext) -> str:
-    status = (ctx.results.get("verify") or {}).get("status", "skipped")
-    return {
-        "passed": "The project was built with this change and compiled. The test suite was not run; see this pull request's CI.",
-        "skipped": "Not built by the agent.",
-    }.get(status, "**The build did not finish, so this change is not verified.** Check this pull request's CI.")
+    verify = ctx.results.get("verify") or {}
+    status, detail = verify.get("status", "skipped"), verify.get("detail", "")
+    if status == "passed":
+        return f"The project compiles with this change: {detail} No test was run; see this pull request's CI."
+    if status == "skipped":
+        return "Not built by the agent."
+    if status == "already_broken":
+        errors = [f"- `{error[:300]}`" for error in verify.get("errors", [])[:5]]
+        return "\n".join([f"**This branch did not build before this change either.** {detail}", *errors])
+    return f"**The build did not finish, so this change is not verified.** {detail} Check this pull request's CI."
+
+
+def _approval_verification(ctx: StepContext) -> dict:
+    """The approval card knows the on-call kind's statuses only."""
+    verify = ctx.results.get("verify") or {}
+    status = verify.get("status", "skipped")
+    return {"status": status if status in ("passed", "skipped") else "inconclusive", "detail": verify.get("detail", "")}
 
 
 def pull_body(ctx: StepContext) -> str:
@@ -154,7 +166,7 @@ async def run(ctx: StepContext) -> dict:
             "body": body,
             "changed_files": change["changed_files"],
             "key_hunks": redact_secrets(key_hunks(change["diff"])),
-            "verification": {"status": (ctx.results.get("verify") or {}).get("status", "skipped"), "detail": ""},
+            "verification": _approval_verification(ctx),
             "branch_pushed": True,
             "created_at": datetime.now(timezone.utc).isoformat(),
         },

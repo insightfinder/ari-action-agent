@@ -9267,6 +9267,27 @@ Added 2026-12-28, first pull request, and families found instead of listed:
 - Not verified: a live run with a family found this way, and whether InfrastructureCore compiles with kafka 4.2.2.
 - Known gap: npm, Go and Python packages have no family check.
 
+Added 2026-12-28, the build result no longer comes from a model:
+- InfrastructureCore 18879 (kafka-clients and kafka-streams 4.2.2, the first family found by publish time) was right,
+  but its text said the project was built and compiled. Its CI failed at testCompile
+  (ConsolidationDampeningProcessorTest:354), as it had for 18874. `verify` was told to compile the test classes, met
+  that error, and still ended with `RESULT: PASS`, which was all the step read.
+- `verify` now runs fixed commands itself (`tools/build.py`) and reads the exit code; it makes no model call. The
+  on-call kind's `verify` still trusts that line.
+- When the build fails, the branch is built once more without the edit, in a second worktree beside the checkout, and
+  the errors are compared. `failed` is only what the edit broke, and only that goes back to `generate_change`.
+  `already_broken` (the branch did not build before either) and `unfinished` (no time, killed, nothing to compare)
+  still open the pull request, which says so. They are separate names because the workflow sends `failed` and
+  `inconclusive` back to `generate_change`.
+- Jars kept in the repository (InsightfinderSDK, IFUtility) are installed when Maven reports them missing, by file
+  name, as the repository's CI does.
+- `reserve_build_cache_home` takes a repository URL only where the sandbox users exist (not on main yet).
+- The reply and the `cve_report` artifact now name the packages moved together (`moved_together`). An edit that only
+  shifts indentation is sent back once, never refused.
+- Checked in the test worker with this code on InfrastructureCore test and kafka 4.2.2: `already_broken`, the same
+  line as CI, two builds of 180 s each, run as the sandbox user. Not verified: a complete run of the deployed agent, a
+  change that breaks the build live, and the Go, npm and Python commands against real projects.
+
 Verified: new unit tests (tests/test_cve_*.py) on Python 3.12, on main's code and on staging's; every other test file
 gives the same result with and without the change on Windows. `triage` and the edit check were run read-only against
 the real InfrastructureCore, with test, staging and dev set back to the commits before their jackson fixes: 18797 and
