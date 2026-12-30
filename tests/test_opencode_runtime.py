@@ -220,6 +220,32 @@ async def test_run_opencode_extra_env_overrides_state_isolation_defaults(tmp_pat
     assert captured_env["XDG_DATA_HOME"] == "/custom/data"
 
 
+@pytest.mark.asyncio
+async def test_run_opencode_starts_with_the_plugin_install_already_satisfied(tmp_path, monkeypatch):
+    # What opencode 1.18.31's Npm.install checks before it installs.
+    seen = []
+
+    async def fake_create_subprocess_exec(*args, **kwargs):
+        config_dir = Path(kwargs["env"]["XDG_CONFIG_HOME"]) / "opencode"
+        lock = json.loads((config_dir / "package-lock.json").read_text())
+        seen.append((config_dir / "node_modules").is_dir() and lock["packages"][""]["dependencies"])
+        return _FakeProcess()
+
+    monkeypatch.setattr("common.opencode_runtime.asyncio.create_subprocess_exec", fake_create_subprocess_exec)
+
+    await run_opencode(_ctx(str(tmp_path)), "investigate", "ari-analyze")
+    await run_opencode(_ctx(str(tmp_path)), "investigate", "ari-analyze")
+
+    assert seen == [{"@opencode-ai/plugin": "*"}] * 2
+
+
+def test_a_config_home_that_cannot_be_written_does_not_stop_the_run(tmp_path):
+    blocker = tmp_path / "config"
+    blocker.write_text("not a directory")
+
+    opencode_runtime.skip_plugin_install(str(blocker))
+
+
 def test_the_worker_image_runs_an_init_as_pid_1():
     # opencode spawns its own `git` children. When an activity is cancelled
     # or times out and opencode goes away, any still running are orphaned

@@ -101,6 +101,25 @@ _OPENCODE_DEADLINE_MARGIN_SECONDS = float(os.getenv("OPENCODE_DEADLINE_MARGIN_SE
 _OPENCODE_MIN_TIMEOUT_SECONDS = 60.0
 
 
+def skip_plugin_install(config_home: str) -> None:
+    """Keeps opencode from installing `@opencode-ai/plugin` (types for custom
+    plugins, unused here) at every start. The install runs npm inside
+    opencode's own process and, without an npm cache, blocks its event loop
+    at full CPU for about five minutes, so a finished build goes unnoticed.
+    There is no switch for it; it is skipped when `node_modules` exists and
+    the lockfile lists the package."""
+    config_dir = os.path.join(config_home, "opencode")
+    lockfile = os.path.join(config_dir, "package-lock.json")
+    try:
+        os.makedirs(os.path.join(config_dir, "node_modules"), exist_ok=True)
+        with open(lockfile, "x", encoding="utf-8") as handle:
+            json.dump({"lockfileVersion": 3, "packages": {"": {"dependencies": {"@opencode-ai/plugin": "*"}}}}, handle)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        logger.warning("opencode_plugin_install_not_skipped", error=str(exc))
+
+
 def _subprocess_deadline(ctx) -> float:
     """How long this opencode call may sit in `communicate()` before it is
     treated as deadlocked and killed."""
@@ -531,6 +550,7 @@ async def run_opencode(
     opencode_state_dir = os.path.join(ctx.workspace, ".opencode-state")
     os.makedirs(opencode_state_dir, exist_ok=True)
     skills.prepare(opencode_config_home(ctx.workspace))
+    skip_plugin_install(opencode_config_home(ctx.workspace))
     base_env = {
         **os.environ,
         "XDG_DATA_HOME": os.path.join(opencode_state_dir, "data"),

@@ -46,6 +46,13 @@ src/
     schemas.py
     meta.py
 
+  cve_agent/           the CVE agent kind — fixed plan; reuses the on-call kind's git, opencode and verify code
+    capabilities/      triage, clone_repo, generate_change, verify, publish_pr, respond
+    tools/             github_read.py (files and pull requests over REST), workdir.py (lock files, git reads)
+    request.py         validates the request; which branches decide the version
+    manifests.py       reads pinned versions out of pom.xml, go.mod, package.json, requirements files
+    versions.py, conventions.py, schemas.py, meta.py
+
   api/                 thin deployable entrypoints only, zero agent-specific logic
     main.py             `uvicorn api.main:app` — the A2A/FastAPI process
     worker.py           `python -m api.worker` — the Temporal worker process
@@ -54,11 +61,13 @@ configs/
   oncall/capabilities.yaml, tools.yaml     declarative registries for that kind
   jenkins/capabilities.yaml, tools.yaml    same, for the Jenkins kind
   k8s/capabilities.yaml, tools.yaml        same, for the Kubernetes kind
+  cve/capabilities.yaml, tools.yaml        same, for the CVE kind
 
 Dockerfile.api          shared API image — used by every agent kind's API deployment
 Dockerfile.oncall       the on-call agent's worker image (git + go/java/maven + opencode)
 Dockerfile.jenkins      the Jenkins agent's worker image (opencode only, no git/build tools)
 Dockerfile.k8s          the Kubernetes agent's worker image (no shell tooling, non-root)
+Dockerfile.cve          the CVE agent's worker image (the on-call toolchain plus pnpm)
 
 docs/
   design.md                        current-state architecture reference
@@ -156,6 +165,11 @@ whatever it actually is). In the order you'd naturally hit them:
   - `confirm_capability` — only set this if the kind has a
     human-in-the-loop confirm gate like Jenkins' `trigger_build` (see
     `docs/design.md` §5b); otherwise leave it `None` (the default).
+  - `fixed_plan` — set it when this kind's steps never vary: a function
+    from the request's config to the whole `Plan`. `plan_task` then makes
+    no planner LLM call, so nothing in a request can be summarized away or
+    reordered (the cve kind does this). Raise `ValueError` for a request
+    the kind cannot act on. Leave it `None` for a planned kind.
   - `planner_skills` — set `False` if the kind has no `run_skill`
     capability, so its planner is not shown the installed Agent Skills
     (the jenkins and k8s kinds do this). Defaults to `True`.

@@ -372,7 +372,11 @@ class AriAgentWorkflow:
                         break
                     final_status = "failed" if on_failure["then"] == "fail_needs_human" else on_failure["then"]
                     break
-                i = next(idx for idx, s in enumerate(steps) if s["capability"] == on_failure["goto"])
+                target = next(idx for idx, s in enumerate(steps) if s["capability"] == on_failure["goto"])
+                # A loop inside the one that starts over gets its attempts back.
+                for inner in steps[target:i]:
+                    loop_attempts.pop(inner["capability"], None)
+                i = target
                 continue
 
             i += 1

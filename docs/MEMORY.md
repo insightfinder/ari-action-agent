@@ -7113,3 +7113,149 @@ the live e2e on test will run it), deployed image.
   stayed critical with cause `autoscaler_cannot_help` (max node group size reached), and the e2e crash, OOM and
   bad-image fixtures were all found. Still not verified: the reply model's wording and the write scenarios under
   the 0.3.22 policy (both need the live run).
+
+## 2026-12-22 - New agent kind `cve`: fixes scanner findings with a fixed plan (II-26473)
+
+- Why its own kind: CVE findings went to the on-call agent as prose. Its planner replaced that prose with a short
+  `params.instruction` for `generate_change`, so the rules (same version on every branch, whole artifact family) were
+  lost, and the prose was also cut at 8,000 characters upstream. InfrastructureCore pull requests 18797 and 18823
+  moved jackson-core/databind to 2.23.1 and left jackson-annotations at 2.22.
+- `AgentMeta.fixed_plan` (new, optional): the plan comes from a function of the config and `plan_task` makes no LLM
+  call. Other kinds are unaffected. This was preferred over a planner policy, which would still pay for, and depend
+  on, a planner answer that is then thrown away.
+- Everything that can be decided from files is (`triage`, the check after the edit, title, body, reply). The model
+  only writes the edit and runs the build. An open pull request counts as covering a finding by the content of its
+  head commit, not by title or author, so a wrong one cannot block the right one.
+- Lockstep families are a list in `manifests.py`, not derived from the groupId: dev.langchain4j versions its
+  integrations apart from its core.
+- A pom under the Spring Boot parent can pin a package by overriding the parent's property (`jackson-2-bom.version`)
+  with no entry of its own. `manifests.py` lists those properties; without it, AI-WatchTower-Backend pull request 1024
+  (visa branch, correct) was judged incomplete and would have been opened a second time.
+- The step names `clone_repo`, `generate_change` and `verify` equal the on-call kind's because the opencode agent,
+  build cache and lost-sandbox re-clone are chosen by those names. Renaming one silently loses that.
+- `verify` compiles only. The full InfrastructureCore suite outlasts the step, and reports failures the branch had.
+- `tools/workdir.py` uses `common/sandbox_user.py` when the branch has it (II-25859; staging and test do, main does
+  not yet). Drop the ImportError fallback once main has it.
+
+Added 2026-12-23, after the first live run on test (chart oncallari 0.3.27, images 2612230324-test):
+- The first `skip_pr` run (AI-WatchTower-Backend staging, tomcat-embed-core 11.0.27 to 11.0.29) completed in 11m17s
+  with the expected two-line pom.xml change. About ten of those minutes were opencode at full CPU doing nothing useful.
+- Cause: opencode 1.18.31 installs `@opencode-ai/plugin` into its config directory at every start (`config.ts`,
+  `npm.ts`), in process and with no switch. Our config directory is new for each request, and the sandboxed path
+  (II-25859) also gives each request a new HOME, so there is never an npm cache. Meanwhile the event loop is blocked:
+  a finished mvn stayed a zombie until the install ended. This affects every kind that runs opencode.
+- `common/opencode_runtime.skip_plugin_install` writes what opencode checks before it installs. Recheck
+  `Npm.install` when raising the opencode version: if the check changes, the stall returns silently.
+- Measured in the test worker pod with a stand-in model server, cpu per 5 s: without an npm cache 87-136% and still
+  going after 62 s; with one, about 30 s of it; with the install skipped, 2% from the tenth second on.
+- Ruled out before that: size of the models.dev catalog, file watcher, default plugins, fff search, snapshots.
+- Still to do: the reply of a `skip_pr` run does not say whether the build passed.
+
+Added 2026-12-23, second live run and the build result (images 2612231157-test):
+- The same `skip_pr` request with the install skipped completed in 2m41s instead of 11m17s, with the same upgrade:
+  `generate_change` took 17s (279s before) and `verify` 138s (about 390s), two builds of about a minute each.
+- That reply did not say how the build went, which closes the "Still to do" above: the reply now states it whenever a
+  file was edited, and it no longer points at a pull request's CI when no pull request was opened.
+- New artifact `build` (`verify.build`). It is absent when Temporal cuts `verify` off, because the workflow then writes
+  the step's result itself; only `passed` may be read as "it builds".
+- Not verified live yet: the new reply and artifact, and a run that opens a pull request.
+
+Added 2026-12-28, first pull request, and families found instead of listed:
+- Verified live on test (images 2612231348-test): the reply with `Build: passed`; a run that opened
+  AI-WatchTower-Backend 1048 in 1m42s; the same request again, which named 1048 and opened nothing.
+- InfrastructureCore pull requests 18871 and 18874 (on-call agent) raised kafka-clients and left kafka-streams at
+  3.8.1. This kind would have done the same, because `org.apache.kafka` was not a listed family.
+- For Maven a family is now also every package of the same group that Maven Central published within a day of the
+  target release (`Repository.family_members`, `tools/maven_central.py`). Sharing a group and a version number is not
+  enough: commons-text and commons-csv both have a 1.10.0, 126 days apart. Real families measured: minutes at most.
+- `LOCKSTEP_FAMILIES` stays for what this cannot find: families across several groups, and jackson-annotations, whose
+  version string differs. This replaces the 2026-12-22 note that families are only listed.
+- When the fix changes the major version, a member on any release of the old major moves too (kafka-streams 3.8.1 is
+  not 3.9.2). Within one major a mix the branch already had is left alone, so a small fix does not grow.
+- A package the manifest did not pin is compared by the scanner's `current_version`, so raising a transitive
+  openhtmltopdf-core also takes the openhtmltopdf-pdfbox entry along.
+- The family is named in the model's instruction, enforced by the check after the edit, and listed in the pull request.
+- Maven Central is asked only when such a candidate exists. A failed read fails the step, as a GitHub read does; it is
+  not taken for "no family". A release Central does not have is not a member.
+- `kafka.version` is the Spring Boot property for kafka.
+- Checked read-only with `triage` on the real repositories: kafka-streams is found on InfrastructureCore test and
+  staging, langchain4j and langchain4j-open-ai for langchain4j-ollama (not langchain4j-chroma), nothing for commons-text.
+- Not verified: a live run with a family found this way, and whether InfrastructureCore compiles with kafka 4.2.2.
+- Known gap: npm, Go and Python packages have no family check.
+
+Added 2026-12-28, the build result no longer comes from a model:
+- InfrastructureCore 18879 (kafka-clients and kafka-streams 4.2.2, the first family found by publish time) was right,
+  but its text said the project was built and compiled. Its CI failed at testCompile
+  (ConsolidationDampeningProcessorTest:354), as it had for 18874. `verify` was told to compile the test classes, met
+  that error, and still ended with `RESULT: PASS`, which was all the step read.
+- `verify` now runs fixed commands itself (`tools/build.py`) and reads the exit code; it makes no model call. The
+  on-call kind's `verify` still trusts that line.
+- When the build fails, the branch is built once more without the edit, in a second worktree beside the checkout, and
+  the errors are compared. `failed` is only what the edit broke, and only that goes back to `generate_change`.
+  `already_broken` (the branch did not build before either) and `unfinished` (no time, killed, nothing to compare)
+  still open the pull request, which says so. They are separate names because the workflow sends `failed` and
+  `inconclusive` back to `generate_change`.
+- Jars kept in the repository (InsightfinderSDK, IFUtility) are installed when Maven reports them missing, by file
+  name, as the repository's CI does.
+- `reserve_build_cache_home` takes a repository URL only where the sandbox users exist (not on main yet).
+- The reply and the `cve_report` artifact now name the packages moved together (`moved_together`). An edit that only
+  shifts indentation is sent back once, never refused.
+- Checked in the test worker with this code on InfrastructureCore test and kafka 4.2.2: `already_broken`, the same
+  line as CI, two builds of 180 s each, run as the sandbox user. Not verified: a complete run of the deployed agent, a
+  change that breaks the build live, and the Go, npm and Python commands against real projects.
+
+Added 2026-12-30, one pull request for each group of related packages:
+- Asked for by the user when the pull requests of the old flow were reopened: one pull request with every finding of a
+  branch can only be merged or reverted as a whole, so one bad upgrade holds back the others.
+- `cve_agent/groups.py` decides the groups from the request alone, before GitHub is read, because the plan is made
+  then. Related: a shared advisory id, a listed family, or the same Maven group / npm scope with the same current or
+  fixed version. A shared Maven group alone is not enough (commons-text and commons-csv).
+- The steps `triage` to `publish_pr` run once per group. `next_group` returns `inconclusive`, which is only the status
+  the workflow's `on_failure: goto` acts on, to go back to `triage`. A loop was chosen over repeating the steps in the
+  plan: `goto` finds the first step of a name, and `results` holds one result per step name.
+- Because of that last point a step can see an earlier group's result. Each step's result carries its `group`;
+  read it through `groups.of_current_group` wherever a leftover would matter (the build failure sent to the model, the
+  reply). The workflow writes the result of an interrupted `verify` itself, without that number.
+- `workflow.py` (all kinds): when a step sends the run back, the attempt counters of the steps in between start again.
+  Without it the second group had no second edit after a failed build. No other kind has one loop inside another.
+- With several groups, `generate_change` and `verify` report a final failure (`refused`, `rejected`) instead of ending
+  the run; `conclude` fails the task when every attempted group failed. A request with one group plans the same five
+  steps and behaves as before.
+- Each later group is cloned into `group-<n>/` of the workspace and the previous checkout is deleted.
+- `manifests.changed_elsewhere` rejects an edit that adds, removes or moves any dependency outside the group (Maven,
+  npm, pip; not Go, where `go mod tidy` raises others). Seen live the same day with one package per request: cron pull
+  request 32 (certifi) took an oauthlib line over from main's excerpt, and on InfrastructureCore langchain4j-chroma,
+  which has its own beta releases, was set to langchain4j's 1.11.14, which does not exist for it.
+- Limits: all groups share the 3000 s budget. A worker killed during `generate_change` still ends the run. With
+  `require_approval` only the first group is proposed. The reply lists what was not reached; sending the request again
+  continues, because opened pull requests count as covered.
+- Pull requests of one branch edit the same file, so merging one can put the next in conflict.
+- Verified: whole runs through the real workflow and steps with stand-in tools (tests/test_cve_groups.py), each of four
+  deliberate defects caught by them; every other test file gives the same result with and without the change on Windows.
+- Not verified: a live run with several groups.
+
+Verified: new unit tests (tests/test_cve_*.py) on Python 3.12, on main's code and on staging's; every other test file
+gives the same result with and without the change on Windows. `triage` and the edit check were run read-only against
+the real InfrastructureCore, with test, staging and dev set back to the commits before their jackson fixes: 18797 and
+18823 were judged incomplete, the edits that were merged passed, and the generated titles equal those of 18830-18832.
+The same read-only `triage` on the live AI-WatchTower-Backend (test, staging, dev, visa-sep-30-2026) and
+InfrastructureCore test matched each finding to the right open pull request or to what is already merged.
+Not verified: a run with a live opencode and LLM key, the built image, `refresh_lock` against real go/pnpm projects
+(a go.mod with private modules needs credentials `go mod tidy` does not get here), and the sandboxed path on Linux.
+
+Checked against earlier entries before the first deploy:
+- The correction rounds in `generate_change` now share one step deadline. Each opencode call is bounded by the whole
+  step's (see 2026-09-25), so a second or third round could have been killed by Temporal with nothing reported.
+- `verify` asks for at most three build commands, as the on-call kind does since 2026-12-08 (II-25920), but not for
+  `mvn -o` first: a version that was just raised is not in the local cache yet, so the offline build would always fail.
+
+Deployment (prepared 2026-12-22, not deployed):
+- charts: oncallari 0.3.27 adds `ariCveAgent`, the on-call kind's shape (repo and build cache PVCs, 6Gi worker,
+  the II-25859 securityContext) with `-cve-` in every resource name. `helm template` of the on-call, k8s and action
+  releases with test's values is unchanged.
+- test-fluxcd: release `ari-cve` (`fullnameOverride: ari`, so ari-cve-api and ari-cve-worker, in-cluster only) and
+  Temporal namespace `cve-ari-agent`. It reuses test's on-call payload key and agent API key Secrets.
+- The Jenkins publish job lists its Dockerfiles by hand; `Dockerfile.cve` has to be added there per branch. The
+  GitHub workflow that also lists it is disabled.
+- Order: this code, then the image build, then the chart, then test-fluxcd. An API image without this code does not
+  fail on `AGENT_KIND=cve`: `agent_meta._agent_package` falls back to the on-call kind.
