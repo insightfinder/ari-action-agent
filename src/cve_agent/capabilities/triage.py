@@ -8,6 +8,7 @@ import yaml
 
 from common.capabilities_base import StepContext
 
+from ..groups import current_index, per_group, related_groups
 from ..manifests import UNPINNED_KINDS, excerpt, family_candidates, family_stragglers, files_to_read, pinned_versions
 from ..request import CveRequest, PackageFix, parse_request, reference_order
 
@@ -160,6 +161,7 @@ async def covering_pull(
     return None, incomplete
 
 
+@per_group
 async def run(ctx: StepContext) -> dict:
     request = parse_request(ctx.config)
     repository = Repository(ctx, request)
@@ -167,8 +169,9 @@ async def run(ctx: StepContext) -> dict:
     if current is None:
         raise RuntimeError(f"triage: {request.manifest} does not exist on {request.branch} of {request.slug}")
 
+    index, groups = current_index(ctx.results), related_groups(request)
     report, packages, incomplete, rejected = [], [], {}, {}
-    for fix in request.fixes:
+    for fix in groups[index] if index < len(groups) else []:
         entry = {
             "package": fix.package, "cves": fix.ids, "severity": fix.severity,
             "current_version": ", ".join(_versions(current, request.kind, fix)) or fix.current_version,
@@ -196,7 +199,10 @@ async def run(ctx: StepContext) -> dict:
             "current_version": fix.current_version,
             "family": family,
         })
-    report += [{"cves": [cve], "status": "no_fix_released"} for cve in request.unfixable]
+    if index:
+        report = ctx.results["triage"]["report"]["findings"] + report
+    else:
+        report += [{"cves": [cve], "status": "no_fix_released"} for cve in request.unfixable]
 
     return {
         "status": "fix_needed" if packages else "nothing_to_fix",

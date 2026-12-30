@@ -49,6 +49,31 @@ capabilities:
       max_attempts: 3
       backoff_seconds: 5
 
+  # The two steps below are planned only for a request with several groups of
+  # related packages: each group gets its own pull request.
+  next_group:
+    module: cve_agent.capabilities.next_group
+    description: Go back to triage while groups of related packages remain.
+    # Ends when the groups do; the limit is only a stop.
+    on_failure:
+      goto: triage
+      max_attempts: 1000
+      then: continue
+    retry:
+      max_attempts: 3
+      backoff_seconds: 5
+
+  conclude:
+    module: cve_agent.capabilities.conclude
+    description: Fail the run when every group failed.
+    on_failure:
+      goto: conclude
+      max_attempts: 0
+      then: fail_needs_human
+    retry:
+      max_attempts: 3
+      backoff_seconds: 5
+
   open_approved_pr:
     module: ari_oncall_agent.capabilities.publish_pr
     description: Open the pull request a person approved.

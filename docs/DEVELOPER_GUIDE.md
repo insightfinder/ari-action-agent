@@ -681,7 +681,7 @@ and fixtures: `deploy/k8s-agent-e2e/`; live scenarios:
 ## 11. The CVE agent (`cve` kind)
 
 Fixes known vulnerabilities in one manifest of one branch and opens one pull
-request. A scanner decides what is vulnerable; this agent only repairs. The
+request for each group of related packages. A scanner decides what is vulnerable; this agent only repairs. The
 message text is not used: everything comes from the config `DataPart`.
 
 ```json
@@ -717,9 +717,20 @@ message text is not used: everything comes from the config `DataPart`.
 |---|---|---|
 | `triage` | no | Reads the manifest on the branch, on the branches that decide the version, and on every open pull request that names the package |
 | `clone_repo` | no | Checks out the branch; refuses if it does not exist |
-| `generate_change` | yes | Edits the manifest, then checks versions, artifact family, files touched and ids named; corrected up to twice, otherwise refused |
+| `generate_change` | yes | Edits the manifest, then checks versions, artifact family, files touched, ids named and that no other dependency changed; corrected up to twice, otherwise refused |
 | `verify` | yes | Compiles; does not run the test suite, which the pull request's CI does |
 | `publish_pr` | no | Looks once more for a pull request opened meanwhile, pushes `cve/...`, opens the pull request |
+
+**One pull request, one group.** Packages belong together when they share an
+advisory, are a listed family (jackson, netty, ...), or have the same Maven group
+or npm scope and the same current or fixed version. The OS packages of an image
+are one group. A request with several groups repeats the steps above for each,
+most severe first, with a fresh checkout and an opencode session of its own. A
+group that fails is reported and the next one still runs; the task fails only
+when every attempted group failed. All groups share the run's time limit (50
+minutes, `options.pipeline_budget_seconds`), and with `options.require_approval`
+the run stops at the first pull request to approve. The reply names the groups it
+did not reach; sending the same request again continues with them.
 
 **Which version.** `staging` takes what `test` has, merged or in an open pull
 request; `dev`/`main`/`master` takes what `staging` has, then `test`; any other
@@ -738,10 +749,13 @@ that cannot finish still opens it, marked as not verified.
 
 ### Artifacts
 
-- `pull_request`: `{url, branch}`
+- `pull_request`: `{url, branch}`, the first one opened
+- `fixes`: `{groups: [{packages, cves, status, pr, reason, build}]}`, one entry for
+  each group that was edited, with `status` one of `opened`, `failed`, `duplicate`,
+  `rebuild_only`, `prepared` (`skip_pr`)
 - `cve_report`: `{repo, branch, manifest, findings: [{package, cves, status, ...}]}` with
   `status` one of `to_fix`, `already_fixed`, `open_pr`, `no_fix_released`
-- `build`: `{status}`, one of `passed`, `failed`, `inconclusive`, `skipped`.
+- `build`: of the last group built, `{status}`, one of `passed`, `failed`, `inconclusive`, `skipped`.
   Absent when nothing was edited or the build step was cut off, so only
   `passed` means the change builds. The reply says the same in words
 - `pending_action`, with `options.require_approval`: the task ends in

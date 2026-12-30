@@ -501,7 +501,7 @@ async def test_a_fix_opened_meanwhile_is_not_duplicated():
     pulls = {("staging", "open"): [_pull(8, f"Fix {CVE}", "sha8")]}
     ctx = _publish_ctx(pulls=pulls, files={"staging": pom(), "sha8": FIXED})
     result = await publish_pr.run(ctx)
-    assert result == {"status": "duplicate", "covered_by": f"{REPO}/pull/8"}
+    assert (result["status"], result["covered_by"]) == ("duplicate", f"{REPO}/pull/8")
     ctx.tools["git_push"].assert_not_awaited()
 
 

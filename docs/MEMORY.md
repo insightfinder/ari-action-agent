@@ -7204,6 +7204,36 @@ Added 2026-12-28, the build result no longer comes from a model:
   line as CI, two builds of 180 s each, run as the sandbox user. Not verified: a complete run of the deployed agent, a
   change that breaks the build live, and the Go, npm and Python commands against real projects.
 
+Added 2026-12-30, one pull request for each group of related packages:
+- Asked for by the user when the pull requests of the old flow were reopened: one pull request with every finding of a
+  branch can only be merged or reverted as a whole, so one bad upgrade holds back the others.
+- `cve_agent/groups.py` decides the groups from the request alone, before GitHub is read, because the plan is made
+  then. Related: a shared advisory id, a listed family, or the same Maven group / npm scope with the same current or
+  fixed version. A shared Maven group alone is not enough (commons-text and commons-csv).
+- The steps `triage` to `publish_pr` run once per group. `next_group` returns `inconclusive`, which is only the status
+  the workflow's `on_failure: goto` acts on, to go back to `triage`. A loop was chosen over repeating the steps in the
+  plan: `goto` finds the first step of a name, and `results` holds one result per step name.
+- Because of that last point a step can see an earlier group's result. Each step's result carries its `group`;
+  read it through `groups.of_current_group` wherever a leftover would matter (the build failure sent to the model, the
+  reply). The workflow writes the result of an interrupted `verify` itself, without that number.
+- `workflow.py` (all kinds): when a step sends the run back, the attempt counters of the steps in between start again.
+  Without it the second group had no second edit after a failed build. No other kind has one loop inside another.
+- With several groups, `generate_change` and `verify` report a final failure (`refused`, `rejected`) instead of ending
+  the run; `conclude` fails the task when every attempted group failed. A request with one group plans the same five
+  steps and behaves as before.
+- Each later group is cloned into `group-<n>/` of the workspace and the previous checkout is deleted.
+- `manifests.changed_elsewhere` rejects an edit that adds, removes or moves any dependency outside the group (Maven,
+  npm, pip; not Go, where `go mod tidy` raises others). Seen live the same day with one package per request: cron pull
+  request 32 (certifi) took an oauthlib line over from main's excerpt, and on InfrastructureCore langchain4j-chroma,
+  which has its own beta releases, was set to langchain4j's 1.11.14, which does not exist for it.
+- Limits: all groups share the 3000 s budget. A worker killed during `generate_change` still ends the run. With
+  `require_approval` only the first group is proposed. The reply lists what was not reached; sending the request again
+  continues, because opened pull requests count as covered.
+- Pull requests of one branch edit the same file, so merging one can put the next in conflict.
+- Verified: whole runs through the real workflow and steps with stand-in tools (tests/test_cve_groups.py), each of four
+  deliberate defects caught by them; every other test file gives the same result with and without the change on Windows.
+- Not verified: a live run with several groups.
+
 Verified: new unit tests (tests/test_cve_*.py) on Python 3.12, on main's code and on staging's; every other test file
 gives the same result with and without the change on Windows. `triage` and the edit check were run read-only against
 the real InfrastructureCore, with test, staging and dev set back to the commits before their jackson fixes: 18797 and

@@ -11,6 +11,7 @@ from ari_oncall_agent.protected_branches import is_protected
 from common.capabilities_base import StepContext, StepRefused
 from common.redaction import redact_secrets
 
+from ..groups import current_index, of_current_group, per_group
 from ..manifests import label_for
 from ..request import parse_request
 from .triage import Repository, covering_pull
@@ -43,7 +44,9 @@ def pull_title(triage: dict) -> str:
 
 def head_branch(triage: dict, request_id: str) -> str:
     slug = re.sub(r"[^a-z0-9.]+", "-", f"{_upgrades(triage)[0]}-{triage['branch']}".lower()).strip("-.")
-    return f"cve/{slug[:80]}-{request_id[:8]}"
+    # Two groups can carry the same label (a.x:core and b.y:core).
+    suffix = f"-{triage['group'] + 1}" if triage.get("group") else ""
+    return f"cve/{slug[:80]}-{request_id[:8]}{suffix}"
 
 
 def _verification(ctx: StepContext) -> str:
@@ -119,9 +122,9 @@ async def _covered_meanwhile(ctx: StepContext) -> str | None:
     return url
 
 
-async def run(ctx: StepContext) -> dict:
+async def _publish(ctx: StepContext) -> dict:
     change = ctx.results["generate_change"]
-    if change["status"] != "changed":
+    if change["status"] != "changed" or (ctx.results.get("verify") or {}).get("status") == "rejected":
         return {"status": "skipped"}
     if (ctx.config.get("options") or {}).get("skip_pr"):
         return {"status": "skipped"}
@@ -171,3 +174,40 @@ async def run(ctx: StepContext) -> dict:
             "created_at": datetime.now(timezone.utc).isoformat(),
         },
     }
+
+
+def group_outcome(results: dict, publish: dict) -> dict | None:
+    """What became of the current group, or None when it was never edited."""
+    triage, change = of_current_group(results, "triage"), of_current_group(results, "generate_change")
+    if not triage.get("packages") or change.get("status") in (None, "skipped"):
+        return None
+    verify = of_current_group(results, "verify")
+    outcome = {
+        "packages": [item["package"] for item in triage["packages"]],
+        "cves": sorted({cve for item in triage["packages"] for cve in item["ids"]}),
+    }
+    if change["status"] == "changed":
+        outcome["build"] = verify.get("build") or {"status": verify.get("status", "skipped"), "detail": "", "errors": []}
+    if publish.get("status") == "opened":
+        return {**outcome, "status": "opened", "pr": publish["pr"]["url"]}
+    if publish.get("status") == "duplicate":
+        return {**outcome, "status": "duplicate", "pr": publish["covered_by"]}
+    if change["status"] == "refused":
+        return {**outcome, "status": "failed", "reason": change["failure"]}
+    if verify.get("status") in ("rejected", "failed"):
+        return {**outcome, "status": "failed", "reason": verify.get("detail", "")}
+    return {**outcome, "status": {"changed": "prepared"}.get(change["status"], change["status"])}
+
+
+@per_group
+async def run(ctx: StepContext) -> dict:
+    result = await _publish(ctx)
+    earlier = (ctx.results.get("publish_pr") or {}) if current_index(ctx.results) else {}
+    outcome = group_outcome(ctx.results, result)
+    groups = earlier.get("groups", []) + ([outcome] if outcome else [])
+    if groups:
+        result.update(groups=groups, fixes={"groups": groups})
+    if earlier.get("pr"):
+        # Callers that know one pull request per run get the first.
+        result["pr"] = earlier["pr"]
+    return result

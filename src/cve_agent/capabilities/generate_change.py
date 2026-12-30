@@ -11,10 +11,13 @@ import time
 from dataclasses import replace
 
 from common.capabilities_base import StepContext, StepRefused
+from common.capabilities_registry import get_capability
 from common.opencode_runtime import merge_traces
+from common.redaction import redact_secrets
 
 from ..conventions import CONVENTIONS
-from ..manifests import UNPINNED_KINDS, allowed_files, family_stragglers, files_to_read, pinned_versions
+from ..groups import of_current_group, per_group, several_groups
+from ..manifests import UNPINNED_KINDS, allowed_files, changed_elsewhere, family_stragglers, files_to_read, pinned_versions
 from ..versions import compare
 from .triage import UNPARSEABLE, nothing_to_fix
 
@@ -43,8 +46,8 @@ def _instruction(triage: dict, failure: str | None) -> str:
         if item["example"] and item["example"] not in shown:
             shown.add(item["example"])
             lines += ["", f"Branch {item['version_source']} already has the fix for {item['package']}. Write it the "
-                      "same way here: same entries, operator, position and comment wording. Its lines, for "
-                      "reference only:", "<<<", item["example"], ">>>"]
+                      "same way here: same entries, operator, position and comment wording. Take over nothing "
+                      "about other packages. Its lines, for reference only:", "<<<", item["example"], ">>>"]
     if failure:
         lines += ["", "The build failed after the previous edit. Correct the manifest if the versions are the "
                   f"cause:\n{failure[-6000:]}"]
@@ -89,6 +92,11 @@ def check_change(triage: dict, before: dict, after: dict, changed: list[str], di
         elif kind == "imagejar" and target not in after.get(triage["manifest"], ""):
             problems.append(f"{target} does not appear in {triage['manifest']}.")
 
+    elsewhere = changed_elsewhere(before, after, kind, triage["packages"])
+    if elsewhere:
+        problems.append("Only the packages listed may change. Restore these exactly as they were, or remove them if "
+                        f"you added them: {', '.join(elsewhere)}")
+
     added = "\n".join(line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++"))
     expected = {cve.upper() for item in triage["packages"] for cve in item["ids"]}
     known = expected | {cve.upper() for text in before.values() for cve in _ID.findall(text)}
@@ -110,7 +118,7 @@ def reindented(diff: str) -> list[str]:
     return [line for line in removed if line.strip() and line not in exact and line.strip() in stripped]
 
 
-async def run(ctx: StepContext) -> dict:
+async def _edit(ctx: StepContext) -> dict:
     if nothing_to_fix(ctx):
         return {"status": "skipped"}
     repo_dir = ctx.require_cloned_repo()
@@ -125,7 +133,9 @@ async def run(ctx: StepContext) -> dict:
         if text is not None:
             before[path] = text
 
-    instruction = _instruction(triage, (ctx.results.get("verify") or {}).get("failure"))
+    previous = of_current_group(ctx.results, "generate_change")
+    failure = of_current_group(ctx.results, "verify").get("failure") if previous else None
+    instruction = _instruction(triage, failure)
     trace, problems = None, []
     started = time.monotonic()
     for attempt in range(_MAX_ROUNDS):
@@ -137,10 +147,10 @@ async def run(ctx: StepContext) -> dict:
             break
         if attempt:
             instruction = "Checking your edit found these problems. Fix them:\n- " + "\n- ".join(problems)
-        # None lets the runtime decide: continue the session when this step
-        # runs again after a failed build, start one otherwise.
+        # Continued when this step runs again after a failed build. Another
+        # group starts its own session: it must not see the previous edit.
         round_ctx = replace(ctx, step_deadline_seconds=left)
-        result = await opencode(round_ctx, instruction, continue_session=True if attempt else None)
+        result = await opencode(round_ctx, instruction, continue_session=bool(attempt or previous))
         trace = merge_traces(trace, result["trace"]) if trace else result["trace"]
 
         allowed = allowed_files(manifest, kind)
@@ -160,8 +170,21 @@ async def run(ctx: StepContext) -> dict:
                         "Restore the original indentation of every line whose content did not change, and give new "
                         "lines the same indentation as their neighbours."]
         if not problems:
-            return {"status": "changed", "changed_files": changed, "diff": diff, "trace": trace}
+            return {"status": "changed", "changed_files": changed, "diff": diff, "trace": trace,
+                    "round": previous.get("round", 0) + 1}
         if not changed and kind in UNPINNED_KINDS:
             return {"status": "rebuild_only", "changed_files": [], "trace": trace}
 
     raise StepRefused("the edit still fails its checks, so nothing was published: " + "; ".join(problems))
+
+
+@per_group
+async def run(ctx: StepContext) -> dict:
+    try:
+        return await _edit(ctx)
+    except Exception as exc:
+        # Raising ends the run, and with it the groups that still wait.
+        retry = not isinstance(exc, StepRefused) and (ctx.attempt or 1) < get_capability(ctx.capability).retry.max_attempts
+        if retry or not several_groups(ctx):
+            raise
+        return {"status": "refused", "changed_files": [], "failure": redact_secrets(str(exc))[:2000]}
