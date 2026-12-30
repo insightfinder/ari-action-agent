@@ -155,6 +155,59 @@ def family_stragglers(
     return left
 
 
+def _declared(texts: dict[str, str], kind: str) -> dict[str, list[str]]:
+    """Everything the manifest itself sets a version for, by name."""
+    found: dict[str, list[str]] = {}
+    if kind == "maven":
+        for name, version in _maven_entries(texts):
+            found.setdefault(name, []).append(version)
+        for prop, managed, version in _spring_boot_overrides(texts):
+            found.setdefault(f"{managed}:{prop}", []).append(version)
+    elif kind == "pip":
+        for text in texts.values():
+            for raw in text.splitlines():
+                line = raw.split("#", 1)[0].strip()
+                match = re.match(r"([A-Za-z0-9][\w.-]*)(.*)$", line)
+                if match:
+                    found.setdefault(_canonical(match.group(1)), []).append(re.sub(r"\s+", "", match.group(2)))
+    elif kind == "npm":
+        for path, text in texts.items():
+            if path.endswith("package.json"):
+                data = json.loads(text)
+                blocks = [data.get(section) or {} for section in ("dependencies", "devDependencies", "optionalDependencies")]
+                blocks += [data.get("overrides") or {}, (data.get("pnpm") or {}).get("overrides") or {}]
+            else:
+                blocks = [(yaml.safe_load(text) or {}).get("overrides") or {}]
+            for block in blocks:
+                for key, spec in block.items():
+                    name = re.sub(r"(?<=.)@.*$", "", str(key).rsplit(">", 1)[-1] if "@" not in str(key) else str(key))
+                    found.setdefault(name, []).append(json.dumps(spec, sort_keys=True))
+    return {name: sorted(versions) for name, versions in found.items()}
+
+
+def changed_elsewhere(before: dict[str, str], after: dict[str, str], kind: str, packages: list[dict]) -> list[str]:
+    """Dependencies the edit added, removed or moved although they are neither
+    in `packages` nor released together with one of them. Go is left out:
+    `go mod tidy` raises other modules when the new version needs it."""
+    old, new = _declared(before, kind), _declared(after, kind)
+
+    def belongs(name: str) -> bool:
+        for item in packages:
+            package = item["package"]
+            if name in (package, _canonical(package) if kind == "pip" else package) or name in item["family"]:
+                return True
+            if kind != "maven":
+                continue
+            if family_of(package) and family_of(name) == family_of(package):
+                return True
+            # The project's own BOM or property, newly set to the fixed release.
+            if name.split(":")[0] == package.split(":")[0] and name not in old and set(new[name]) == {item["target_version"]}:
+                return True
+        return False
+
+    return sorted(name for name in old.keys() | new.keys() if old.get(name) != new.get(name) and not belongs(name))
+
+
 def excerpt(texts: dict[str, str], package: str, context: int = 9, limit: int = 140) -> str:
     """The lines around every mention of the package or its family, used to
     show the model how a lower branch wrote the same fix."""
@@ -304,16 +357,17 @@ def _npm_pins(texts: dict[str, str], package: str) -> list[str]:
     return versions
 
 
-def _pip_pins(texts: dict[str, str], package: str) -> list[str]:
-    def canonical(name: str) -> str:
-        return re.sub(r"[-_.]+", "-", name).lower()
+def _canonical(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
 
+
+def _pip_pins(texts: dict[str, str], package: str) -> list[str]:
     versions = []
     for text in texts.values():
         for raw in text.splitlines():
             line = raw.split("#", 1)[0].split(";", 1)[0].strip()
             match = re.match(r"([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*(.*)$", line)
-            if not match or canonical(match.group(1)) != canonical(package):
+            if not match or _canonical(match.group(1)) != _canonical(package):
                 continue
             pin = re.search(r"(?:===?|>=|~=)\s*([\w.+!-]+)", match.group(2))
             if pin:

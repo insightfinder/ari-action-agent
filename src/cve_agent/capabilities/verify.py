@@ -10,6 +10,7 @@ import time
 
 from common.capabilities_base import StepContext
 
+from ..groups import per_group, several_groups
 from ..manifests import UNPINNED_KINDS
 
 # Left for removing the second checkout and reporting before Temporal cuts the step off.
@@ -17,6 +18,7 @@ _MARGIN_SECONDS = 45
 _MIN_BUILD_SECONDS = 60
 _DEFAULT_SECONDS = 1200
 _MAX_ERRORS = 20
+_MAX_EDITS = 2
 _SOURCE = r"\S+?\.(?:java|kts?|groovy|scala|go|tsx?|jsx?|vue|svelte|py|proto)"
 _LOCATED = re.compile(rf"^(?:\[ERROR\]\s+|vet:\s+)?({_SOURCE})(?::\[|:|\()(\d+)(?:[,:]\d+)?[\])]?[:\s-]*(.+)$")
 _UNRESOLVED = re.compile(r"(?:Could not find artifact|Failure to find)\s+([\w.-]+(?::[\w.-]+){2,4})")
@@ -50,6 +52,7 @@ def _result(status: str, detail: str, errors: list[str] = (), **extra) -> dict:
             "build": {"status": status, "detail": detail, "errors": errors[:5]}, **extra}
 
 
+@per_group
 async def run(ctx: StepContext) -> dict:
     if ctx.results["generate_change"]["status"] != "changed":
         return {"status": "skipped"}
@@ -88,7 +91,11 @@ async def run(ctx: StepContext) -> dict:
     # earlier, for a reason that names no source line.
     if before["status"] == "ok" or new or (known and not errors):
         failure = "\n".join([*new[:_MAX_ERRORS], "", _tail(changed["output"])]).strip()
-        return _result("failed", f"`{command}` fails with this change for a reason the branch does not have without it.", new, failure=failure)
+        result = _result("failed", f"`{command}` fails with this change for a reason the branch does not have without it.", new, failure=failure)
+        if ctx.results["generate_change"].get("round", 1) >= _MAX_EDITS and several_groups(ctx):
+            # "failed" would end the run; the other groups still have their turn.
+            result["status"] = "rejected"
+        return result
     detail = f"`{command}` fails on this branch with and without this change"
     detail += ", with the same errors." if errors else "; its output names no source line to compare."
     if kind == "maven" and _TEST_COMPILE.search(changed["output"]):
