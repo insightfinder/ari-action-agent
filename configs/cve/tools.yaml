@@ -13,6 +13,14 @@ tools:
     module: cve_agent.tools.maven_central
     function: release_time
 
+  maven_brought_version:
+    module: cve_agent.tools.maven_central
+    function: brought_version
+
+  maven_parent_manages:
+    module: cve_agent.tools.maven_central
+    function: parent_manages
+
   git_file_at_head:
     module: cve_agent.tools.workdir
     function: file_at_head
@@ -28,6 +36,10 @@ tools:
   build_project:
     module: cve_agent.tools.build
     function: build_project
+
+  resolved_versions:
+    module: cve_agent.tools.build
+    function: resolved_versions
 
   add_baseline:
     module: cve_agent.tools.build

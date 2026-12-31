@@ -98,6 +98,31 @@ async def build_project(repo_url: str, workdir: str, manifest: str, kind: str, t
     return {"status": "ok", "command": " ".join(command), "output": output}
 
 
+async def resolved_versions(
+    repo_url: str, workdir: str, manifest: str, packages: list[str], timeout: float
+) -> dict[str, list[str]] | None:
+    """The versions Maven really uses, whatever the pom suggests. None when it
+    could not say."""
+    if timeout < _MIN_SECONDS:
+        return None
+    async with _cache_home(repo_url) as home:
+        env = {**_build_cache_env(home), "CI": "true"}
+        try:
+            code, out, _ = await run(
+                os.path.join(workdir, os.path.dirname(manifest)), "mvn", "-B", "-ntp", "dependency:tree",
+                f"-Dincludes={','.join(packages)}", timeout=timeout, env=env)
+        except CommandTimeout:
+            return None
+    if code:
+        return None
+    found: dict[str, list[str]] = {}
+    for package in packages:
+        # group:artifact:type[:classifier]:version:scope
+        rows = re.findall(rf"(?<![\w.-]){re.escape(package)}:([\w.:-]+)", out)
+        found[package] = sorted({row.split(":")[-2] for row in rows if row.count(":") >= 2})
+    return found
+
+
 def _baseline_path(workdir: str) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(workdir)), "baseline")
 

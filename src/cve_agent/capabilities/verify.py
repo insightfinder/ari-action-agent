@@ -12,6 +12,7 @@ from common.capabilities_base import StepContext
 
 from ..groups import per_group, several_groups
 from ..manifests import UNPINNED_KINDS
+from ..versions import compare
 
 # Left for removing the second checkout and reporting before Temporal cuts the step off.
 _MARGIN_SECONDS = 45
@@ -52,6 +53,27 @@ def _result(status: str, detail: str, errors: list[str] = (), **extra) -> dict:
             "build": {"status": status, "detail": detail, "errors": errors[:5]}, **extra}
 
 
+def _failed(ctx: StepContext, detail: str, errors: list[str], **extra) -> dict:
+    result = _result("failed", detail, errors, **extra)
+    if ctx.results["generate_change"].get("round", 1) >= _MAX_EDITS and several_groups(ctx):
+        # "failed" would end the run; the other groups still have their turn.
+        result["status"] = "rejected"
+    return result
+
+
+async def _not_carried(ctx: StepContext, timeout: float) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """(what Maven uses of the packages that were not declared, the ones among
+    them that raising their carrier did not move)."""
+    triage, carried = ctx.results["triage"], ctx.results["generate_change"].get("carried") or {}
+    if not carried:
+        return {}, {}
+    resolved = await ctx.tool("resolved_versions")(
+        ctx.config["repo"]["url"], ctx.require_cloned_repo(), triage["manifest"], list(carried), timeout) or {}
+    targets = {item["package"]: item["target_version"] for item in triage["packages"]}
+    return resolved, {name: versions for name, versions in resolved.items()
+                      if any(compare(version, targets[name]) != 0 for version in versions)}
+
+
 @per_group
 async def run(ctx: StepContext) -> dict:
     if ctx.results["generate_change"]["status"] != "changed":
@@ -66,8 +88,15 @@ async def run(ctx: StepContext) -> dict:
     build = ctx.tool("build_project")
     changed = await build(repo_url, repo_dir, manifest, kind, deadline - time.monotonic())
     command = changed["command"]
+    resolved = {}
+    if changed["status"] in ("ok", "error"):
+        resolved, wrong = await _not_carried(ctx, deadline - time.monotonic())
+        if wrong:
+            lines = [f"Maven still uses {name} {', '.join(versions)}. Raising the package that brings it along is not "
+                     "enough: pin it as the rules say." for name, versions in wrong.items()]
+            return _failed(ctx, " ".join(lines), lines, failure="\n".join(lines), not_carried=list(wrong))
     if changed["status"] == "ok":
-        return _result("passed", f"`{command}` succeeded.")
+        return _result("passed", f"`{command}` succeeded.", resolved=resolved)
     if changed["status"] != "error":
         reason = "ran out of time" if changed["status"] == "timeout" else "was killed, most likely for lack of memory"
         return _result("unfinished", f"`{command}` {reason}.", log=_tail(changed["output"]))
@@ -91,13 +120,10 @@ async def run(ctx: StepContext) -> dict:
     # earlier, for a reason that names no source line.
     if before["status"] == "ok" or new or (known and not errors):
         failure = "\n".join([*new[:_MAX_ERRORS], "", _tail(changed["output"])]).strip()
-        result = _result("failed", f"`{command}` fails with this change for a reason the branch does not have without it.", new, failure=failure)
-        if ctx.results["generate_change"].get("round", 1) >= _MAX_EDITS and several_groups(ctx):
-            # "failed" would end the run; the other groups still have their turn.
-            result["status"] = "rejected"
-        return result
+        return _failed(ctx, f"`{command}` fails with this change for a reason the branch does not have without it.", new,
+                       failure=failure)
     detail = f"`{command}` fails on this branch with and without this change"
     detail += ", with the same errors." if errors else "; its output names no source line to compare."
     if kind == "maven" and _TEST_COMPILE.search(changed["output"]):
         detail += " The main sources compile; the test sources do not."
-    return _result("already_broken", detail, errors, log=_tail(changed["output"]))
+    return _result("already_broken", detail, errors, log=_tail(changed["output"]), resolved=resolved)
