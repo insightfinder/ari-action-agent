@@ -6,7 +6,7 @@ capabilities:
   triage:
     module: cve_agent.capabilities.triage
     description: Decide what still needs fixing on the branch and at which version, from GitHub alone.
-    tools: [github_get_file, github_list_pulls, maven_release_time]
+    tools: [github_get_file, github_list_pulls, maven_release_time, maven_brought_version, maven_parent_manages]
     retry:
       max_attempts: 3
       backoff_seconds: 10
@@ -31,7 +31,7 @@ capabilities:
   verify:
     module: cve_agent.capabilities.verify
     description: Build the project with the change and, when that fails, without it.
-    tools: [build_project, add_baseline, remove_baseline]
+    tools: [build_project, resolved_versions, add_baseline, remove_baseline]
     timeout_seconds: 1200
     # A build the change breaks twice ends the run without a pull request. One
     # that cannot finish, or that fails without the change too, continues, and
@@ -44,7 +44,7 @@ capabilities:
   publish_pr:
     module: cve_agent.capabilities.publish_pr
     description: Push the fix and open its pull request.
-    tools: [github_get_file, github_list_pulls, maven_release_time, git_changed_files, git_head_subject, git_add, git_commit, git_push, github_create_pr]
+    tools: [github_get_file, github_list_pulls, maven_release_time, maven_brought_version, maven_parent_manages, git_changed_files, git_head_subject, git_add, git_commit, git_push, github_create_pr]
     retry:
       max_attempts: 3
       backoff_seconds: 5

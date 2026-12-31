@@ -17,7 +17,9 @@ from common.redaction import redact_secrets
 
 from ..conventions import CONVENTIONS
 from ..groups import of_current_group, per_group, several_groups
-from ..manifests import UNPINNED_KINDS, allowed_files, changed_elsewhere, family_stragglers, files_to_read, pinned_versions
+from ..manifests import (
+    UNPINNED_KINDS, allowed_files, changed_elsewhere, excluded_from, family_stragglers, files_to_read, pinned_versions,
+)
 from ..versions import compare
 from .triage import UNPARSEABLE, nothing_to_fix
 
@@ -35,9 +37,14 @@ def _instruction(triage: dict, failure: str | None) -> str:
     ]
     for item in triage["packages"]:
         lines.append(f"- {item['package']}: move to exactly {item['target_version']} (fixes {', '.join(item['ids'])})")
-        if item["family"]:
-            lines.append(f"  Released together with it, so move to {item['target_version']} as well: "
-                         f"{', '.join(item['family'])}")
+        carried_by = item.get("carried_by") or []
+        others = [name for name in item["family"] if name not in carried_by]
+        if carried_by:
+            lines.append(f"  This file does not declare it. {', '.join(carried_by)} brings it along, so change that "
+                         f"version to {item['target_version']} in place, with one short comment above it, and nothing "
+                         f"else: no entry and no <exclusion> for {item['package']}.")
+        if others:
+            lines.append(f"  Released together with it, so move to {item['target_version']} as well: {', '.join(others)}")
     lines += ["", "Rules:", CONVENTIONS[triage["kind"]], "",
               f"Edit only these files: {', '.join(sorted(allowed_files(triage['manifest'], triage['kind'])))}. "
               "Do not use any other version, change any other dependency, or touch source code."]
@@ -83,7 +90,17 @@ def check_change(triage: dict, before: dict, after: dict, changed: list[str], di
                     before, after, kind, package, target, item["current_version"], item["family"])
             except UNPARSEABLE as exc:
                 return [f"{triage['manifest']} can no longer be parsed: {exc}"]
-            if not versions:
+            carried_by = item.get("carried_by") or []
+            if carried_by:
+                if versions:
+                    problems.append(f"Remove the entry for {package}: {', '.join(carried_by)} at {target} brings it along.")
+                excluding = sorted(set(excluded_from(after, package)) - set(excluded_from(before, package)))
+                if excluding:
+                    problems.append(f"Remove the <exclusion> of {package} from {', '.join(excluding)}.")
+                for name in carried_by:
+                    if any(compare(version, target) != 0 for version in pinned_versions(after, kind, name) or ["0"]):
+                        problems.append(f"{name} must be exactly {target}.")
+            elif not versions:
                 problems.append(f"{package} is not pinned; pin it at {target}.")
             elif any(compare(version, target) != 0 for version in versions):
                 problems.append(f"{package} is at {', '.join(versions)}; it must be exactly {target}.")
@@ -134,7 +151,13 @@ async def _edit(ctx: StepContext) -> dict:
             before[path] = text
 
     previous = of_current_group(ctx.results, "generate_change")
-    failure = of_current_group(ctx.results, "verify").get("failure") if previous else None
+    verified = of_current_group(ctx.results, "verify") if previous else {}
+    failure = verified.get("failure")
+    # The build showed that raising the carrier does not reach these.
+    triage = {**triage, "packages": [
+        {**item, "carried_by": []} if item["package"] in verified.get("not_carried", []) else item
+        for item in triage["packages"]]}
+    carried = {item["package"]: item["carried_by"] for item in triage["packages"] if item.get("carried_by")}
     instruction = _instruction(triage, failure)
     trace, problems = None, []
     started = time.monotonic()
@@ -170,7 +193,7 @@ async def _edit(ctx: StepContext) -> dict:
                         "Restore the original indentation of every line whose content did not change, and give new "
                         "lines the same indentation as their neighbours."]
         if not problems:
-            return {"status": "changed", "changed_files": changed, "diff": diff, "trace": trace,
+            return {"status": "changed", "changed_files": changed, "diff": diff, "trace": trace, "carried": carried,
                     "round": previous.get("round", 0) + 1}
         if not changed and kind in UNPINNED_KINDS:
             return {"status": "rebuild_only", "changed_files": [], "trace": trace}

@@ -77,10 +77,20 @@ def pull_body(ctx: StepContext) -> str:
         source = f"`{item['version_source']}` branch" if item["version_source"] else "advisory"
         lines.append(f"| `{item['package']}` | {item['target_version']} | {item['severity']} | "
                      f"{', '.join(item['ids'])} | {source} |")
+    carried = (ctx.results.get("generate_change") or {}).get("carried") or {}
+    resolved = (ctx.results.get("verify") or {}).get("resolved") or {}
     for item in triage["packages"]:
-        if item["family"]:
+        carriers = carried.get(item["package"], [])
+        if carriers:
+            text = (f"`{item['package']}` is not declared in this file. It comes with "
+                    + ", ".join(f"`{name}`" for name in carriers) + f", which is raised to {item['target_version']}.")
+            if resolved.get(item["package"]):
+                text += f" Maven now uses {', '.join(resolved[item['package']])} (`mvn dependency:tree`)."
+            lines += ["", text]
+        others = [name for name in item["family"] if name not in carriers]
+        if others:
             lines += ["", f"Moved to {item['target_version']} together with `{item['package']}`, as one release: "
-                      + ", ".join(f"`{name}`" for name in item["family"])]
+                      + ", ".join(f"`{name}`" for name in others)]
     states = []
     for item in triage["packages"]:
         for state in item["branches"]:

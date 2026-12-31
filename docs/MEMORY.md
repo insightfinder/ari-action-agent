@@ -9318,6 +9318,27 @@ Added 2026-12-30, one pull request for each group of related packages:
   deliberate defects caught by them; every other test file gives the same result with and without the change on Windows.
 - Not verified: a live run with several groups.
 
+Added 2026-12-31, a package the pom does not declare is fixed by raising what brings it:
+- AI-WatchTower-Backend 1053 and 1055-1057 fixed springdoc-openapi-starter-common with an exclusion and a second pin,
+  18 added lines, where raising springdoc-openapi-starter-webmvc-ui from 3.1.1 to 3.3.1 was enough. The user asked why.
+  The rule said to exclude and pin every transitive package, and the check refused an edit without that pin.
+- `carried_by` (triage) names the family members that bring the package at the target version, read from the poms on
+  Maven Central (`brought_version`). Then only their version may change: an entry or exclusion for it is sent back.
+  Exclude and pin stays for a carrier of another project, an existing exclusion, or a version the parent pom sets
+  (`parent_manages`), because that one wins over what a dependency brings.
+- Everything that asks "is it fixed here" had to learn this too (`Repository.fixed_version`): a branch or pull request
+  with only the raised carrier would otherwise count as not fixed and get a second pull request.
+- After the build `resolved_versions` reads `mvn dependency:tree`. When Maven still uses another version, the run goes
+  back once and pins it (`not_carried`). When Maven cannot say, the pull request leaves that sentence out.
+- A branch that pins the package explicitly is not shown to the model as the example; it would copy the pin.
+- Maven Central answers a blocked address with 404 and `Retry-After: 86164`, not 429 (seen 2026-12-31 on a laptop).
+  `release_time` took that for "no such release", which silently drops family members. It is now refused with a clear
+  message. Poms are kept in memory per worker to ask less often. Do not probe Maven Central in loops.
+- Verified: tests/test_cve_carried.py, six deliberate defects caught; triage read-only on AI-WatchTower-Backend staging
+  and dev finds openhtmltopdf-pdfbox as the carrier of openhtmltopdf-core. Other test files fail the same on Windows
+  with and without the change.
+- Not verified: a live run, and `mvn dependency:tree` in the worker.
+
 Verified: new unit tests (tests/test_cve_*.py) on Python 3.12, on main's code and on staging's; every other test file
 gives the same result with and without the change on Windows. `triage` and the edit check were run read-only against
 the real InfrastructureCore, with test, staging and dev set back to the commits before their jackson fixes: 18797 and

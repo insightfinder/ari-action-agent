@@ -9,7 +9,9 @@ import yaml
 from common.capabilities_base import StepContext
 
 from ..groups import current_index, per_group, related_groups
-from ..manifests import UNPINNED_KINDS, excerpt, family_candidates, family_stragglers, files_to_read, pinned_versions
+from ..manifests import (
+    UNPINNED_KINDS, carriers, excerpt, family_candidates, family_stragglers, files_to_read, maven_parent, pinned_versions,
+)
 from ..request import CveRequest, PackageFix, parse_request, reference_order
 
 _OPEN_PAGES = 5
@@ -28,6 +30,7 @@ class Repository:
         self._files: dict = {}
         self._pulls: dict = {}
         self._released: dict = {}
+        self._central: dict = {}
 
     async def manifest(self, ref: str, slug: str | None = None) -> dict[str, str] | None:
         key = (slug or self._request.slug, ref)
@@ -68,6 +71,45 @@ class Repository:
                 members.append(name)
         return members
 
+    async def _ask(self, tool: str, *question: str):
+        key = (tool, *question)
+        if key not in self._central:
+            self._central[key] = await self._ctx.tool(tool)(*question)
+        return self._central[key]
+
+    async def _brought(self, texts: dict[str, str], package: str, version: str | None = None) -> dict[str, str]:
+        """Declared packages that bring `package` along, with the version each
+        one brings; `version` asks as if they were at that release."""
+        found = {}
+        for name, declared in carriers(texts, package).items():
+            brought = await self._ask("maven_brought_version", name, version or declared, package)
+            if brought:
+                found[name] = brought
+        parent = maven_parent(texts) if found else None
+        if parent and await self._ask("maven_parent_manages", *parent, package):
+            return {}
+        return found
+
+    async def fixed_version(self, texts: dict | None, fix: PackageFix) -> str | None:
+        """The version the manifest gives the package, when it has the fix. A
+        package it does not declare has the version its carrier brings."""
+        versions = _versions(texts, self._request.kind, fix)
+        if not versions and texts and self._request.kind == "maven":
+            try:
+                versions = list((await self._brought(texts, fix.package)).values())
+            except UNPARSEABLE:
+                return None
+        if versions and all(fix.is_fixed_by(version) for version in versions):
+            return versions[0]
+        return None
+
+    async def carried_by(self, base: dict[str, str], fix: PackageFix, version: str, family: list[str]) -> list[str]:
+        """The family members that fix an undeclared package by being raised."""
+        if self._request.kind != "maven" or not family or _versions(base, "maven", fix):
+            return []
+        brought = await self._brought(base, fix.package, version)
+        return [name for name in family if brought.get(name) == version]
+
 
 def _mentions(pull: dict, fix: PackageFix) -> bool:
     text = f"{pull['title']}\n{pull['body']}\n{pull['head_ref']}".lower()
@@ -83,11 +125,13 @@ def _versions(texts: dict | None, kind: str, fix: PackageFix) -> list[str]:
         return []
 
 
-def _fixed_version(texts: dict | None, kind: str, fix: PackageFix) -> str | None:
-    versions = _versions(texts, kind, fix)
-    if versions and all(fix.is_fixed_by(version) for version in versions):
-        return versions[0]
-    return None
+def _written(texts: dict[str, str], kind: str, fix: PackageFix) -> str:
+    """The lines in which a branch fixes the package: its own entry, or the
+    one that brings it along."""
+    names = [fix.package]
+    if kind == "maven" and not _versions(texts, kind, fix):
+        names = list(carriers(texts, fix.package)) or names
+    return "\n".join(filter(None, (excerpt(texts, name) for name in names)))
 
 
 async def _pull_version(
@@ -96,7 +140,7 @@ async def _pull_version(
     """The fixed version a pull request brings, read from its own head commit.
     None when it does not fix the package or splits the package's family."""
     texts = await repository.manifest(pull["head_sha"], pull["head_repo"])
-    version = _fixed_version(texts, request.kind, fix)
+    version = await repository.fixed_version(texts, fix)
     if version and base:
         members = await repository.family_members(base, fix, version)
         if family_stragglers(base, texts, request.kind, fix.package, version, fix.current_version, members):
@@ -125,7 +169,7 @@ async def _choose_version(repository: Repository, request: CveRequest, fix: Pack
             texts = await repository.manifest(branch)
             if texts is None:
                 continue
-            version = _fixed_version(texts, request.kind, fix)
+            version = await repository.fixed_version(texts, fix)
             state = {"branch": branch, "state": "merged" if version else "not_fixed", "version": version, "pr": None}
             if not version and count_open:
                 found = await _open_fix(repository, request, branch, fix)
@@ -135,7 +179,7 @@ async def _choose_version(repository: Repository, request: CveRequest, fix: Pack
                     state.update(state="open_pr", version=version, pr=pull["url"])
             states.append(state)
             if version and source is None:
-                chosen, source, example = version, branch, excerpt(texts, fix.package)
+                chosen, source, example = version, branch, _written(texts, request.kind, fix)
             break
     return chosen, source, states, example
 
@@ -176,7 +220,7 @@ async def run(ctx: StepContext) -> dict:
             "package": fix.package, "cves": fix.ids, "severity": fix.severity,
             "current_version": ", ".join(_versions(current, request.kind, fix)) or fix.current_version,
         }
-        done = _fixed_version(current, request.kind, fix)
+        done = await repository.fixed_version(current, fix)
         if done:
             report.append({**entry, "status": "already_fixed", "target_version": done})
             continue
@@ -198,7 +242,13 @@ async def run(ctx: StepContext) -> dict:
             "version_source": source, "branches": states, "example": example,
             "current_version": fix.current_version,
             "family": family,
+            "carried_by": await repository.carried_by(current, fix, target, family),
         })
+    for carried in (item["package"] for item in packages if item["carried_by"]):
+        for item in packages:
+            # That branch pins what does not need a pin; it is no example to follow.
+            if f">{carried.split(':')[-1]}<" in item["example"]:
+                item["example"] = ""
     if index:
         report = ctx.results["triage"]["report"]["findings"] + report
     else:

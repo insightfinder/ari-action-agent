@@ -241,7 +241,13 @@ def _maven_dependencies(element):
         if name in ("build", "reporting", "exclusions"):
             continue
         if name == "dependency":
-            yield {_local(field.tag): (field.text or "").strip() for field in child}
+            entry = {_local(field.tag): (field.text or "").strip() for field in child}
+            entry["excluded"] = [
+                ":".join(next(((part.text or "").strip() for part in item if _local(part.tag) == wanted), "")
+                         for wanted in ("groupId", "artifactId"))
+                for field in child if _local(field.tag) == "exclusions" for item in field if _local(item.tag) == "exclusion"
+            ]
+            yield entry
         else:
             yield from _maven_dependencies(child)
 
@@ -266,8 +272,38 @@ def _maven_parse(texts: dict[str, str]) -> list[dict]:
                 "name": f"{dependency.get('groupId', '')}:{dependency.get('artifactId', '')}",
                 "version": "" if "${" in version else version,
                 "bom": dependency.get("scope") == "import",
+                "excluded": dependency["excluded"],
             })
     return found
+
+
+def carriers(texts: dict[str, str], package: str) -> dict[str, str]:
+    """Declared packages of the same Maven group, with their versions, that may
+    bring `package` along. A listed family is left out: its version comes from
+    a BOM or a property."""
+    if family_of(package):
+        return {}
+    group = package.split(":", 1)[0]
+    return {
+        entry["name"]: entry["version"] for entry in _maven_parse(texts)
+        if entry["name"].startswith(f"{group}:") and entry["name"] != package and entry["version"] and not entry["bom"]
+        and not {package, f"{group}:*", "*:*"} & set(entry["excluded"])
+    }
+
+
+def excluded_from(texts: dict[str, str], package: str) -> list[str]:
+    """Declared packages that exclude `package`."""
+    return sorted(entry["name"] for entry in _maven_parse(texts) if package in entry["excluded"])
+
+
+def maven_parent(texts: dict[str, str]) -> tuple[str, str] | None:
+    for text in texts.values():
+        for child in ET.fromstring(text):
+            if _local(child.tag) == "parent":
+                fields = {_local(field.tag): (field.text or "").strip() for field in child}
+                if fields.get("version") and "${" not in fields["version"]:
+                    return f"{fields.get('groupId')}:{fields.get('artifactId')}", fields["version"]
+    return None
 
 
 def _maven_entries(texts: dict[str, str]) -> list[tuple[str, str]]:
